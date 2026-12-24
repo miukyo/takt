@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="292" height="56" viewBox="0 0 292 56" role="img" aria-labelledby="t d">
+  <title id="t">Download the Windows ARM64 installer</title>
+  <desc id="d">Installer / Windows ARM64 / EXE. Metrolist download badge.</desc>
+  <g aria-hidden="true">
+    <rect width="292" height="56" fill="#121212" />
+    <rect x=".5" y=".5" width="291" height="55" fill="none" stroke="#3A3A3A" />
+    <svg viewBox="0 0 24 24" fill="#F5F5F5" x="16" y="14" width="28" height="28" preserveAspectRatio="xMidYMid meet">
+      <path d="M0,0H11.377V11.372H0ZM12.623,0H24V11.372H12.623ZM0,12.623H11.377V24H0Zm12.623,0H24V24H12.623" fill="#F5F5F5" />
+    </svg>
+    <text x="56" y="23" fill="#A3A3A3" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="10" font-weight="600" letter-spacing="0.06em">INSTALLER</text>
+    <text x="56" y="41" fill="#F5F5F5" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="17" font-weight="700">Windows ARM64</text>
+    <path d="M242.4 16V40" stroke="#3A3A3A" />
+    <text x="267" y="32.5" text-anchor="middle" fill="#F5F5F5" font-family="system-ui, -apple-system, &#39;Segoe UI&#39;, Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">EXE</text>
+  </g>
+</svg>
