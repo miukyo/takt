@@ -205,6 +205,79 @@ func TestEngineQueueAndRepeat(t *testing.T) {
 	}
 }
 
+func TestEngineRestoresSavedQueueAndPosition(t *testing.T) {
+	prefs := domain.LibrarySnapshot{
+		Volume:             0.7,
+		Shuffle:            true,
+		Repeat:             domain.RepeatAll,
+		QueueIndex:         1,
+		PlaybackPositionMs: 45000,
+		Queue: []domain.Track{
+			{ID: "t1", Title: "One", DurationSec: 180},
+			{ID: "t2", Title: "Two", DurationSec: 200},
+			{ID: "t3", Title: "Three", DurationSec: 220},
+		},
+	}
+	eng := NewEngine(nil, nil, prefs)
+	defer eng.Close()
+
+	var changes int
+	var started []string
+	var lastSnap Snapshot
+	eng.SetCallbacks(func(snap Snapshot) {
+		changes++
+		lastSnap = snap
+	}, func(track domain.Track) {
+		started = append(started, track.ID)
+	}, nil)
+
+	snap := eng.Snapshot()
+	if snap.Playing || snap.Buffering || snap.QueueLoading {
+		t.Fatalf("restored queue should start paused and idle: %+v", snap)
+	}
+	if snap.Current == nil || snap.Current.ID != "t2" || snap.QueueIndex != 1 || len(snap.Queue) != 3 {
+		t.Fatalf("unexpected restored queue: %+v", snap)
+	}
+	if snap.Position != 45*time.Second || snap.Duration != 200*time.Second {
+		t.Fatalf("unexpected restored position/duration: pos=%v dur=%v", snap.Position, snap.Duration)
+	}
+	if lastSnap.Current == nil || lastSnap.Current.ID != "t2" || lastSnap.Position != 45*time.Second {
+		t.Fatalf("initial callback snapshot lost restored state: %+v", lastSnap)
+	}
+	if !eng.restored || eng.upNextEnabled {
+		t.Fatalf("expected restored pending state without network up-next fetch: restored=%v upNext=%v", eng.restored, eng.upNextEnabled)
+	}
+
+	eng.Seek(90 * time.Second)
+	if snap := eng.Snapshot(); snap.Position != 90*time.Second {
+		t.Fatalf("seek on restored queue did not update position: %v", snap.Position)
+	}
+	if len(started) != 0 || changes < 2 {
+		t.Fatalf("seek should emit state without starting playback: started=%v changes=%d", started, changes)
+	}
+
+	eng.TogglePlayPause()
+	snap = eng.Snapshot()
+	if eng.restored {
+		t.Fatal("toggle should consume restored paused state")
+	}
+	if snap.Position != 90*time.Second {
+		t.Fatalf("playback did not retain resumed position: %v", snap.Position)
+	}
+	if len(started) != 1 || started[0] != "t2" {
+		t.Fatalf("expected current track start event, got %v", started)
+	}
+
+	eng.Next()
+	snap = eng.Snapshot()
+	if snap.QueueIndex != 2 || snap.Current == nil || snap.Current.ID != "t3" {
+		t.Fatalf("unexpected track after Next: %+v", snap)
+	}
+	if snap.Position != 0 {
+		t.Fatalf("newly selected track should start at 0, got %v", snap.Position)
+	}
+}
+
 func TestRangeReaderMultiChunkCDNReset(t *testing.T) {
 	const total = 2600 * 1024 // >2.5 MB (~2.7 min at 128 kbps)
 	const chunk = 512 * 1024

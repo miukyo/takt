@@ -57,19 +57,19 @@ type Engine struct {
 	yt  *ytmusic.Client
 	art *artwork.Cache
 
-	mu              sync.Mutex
-	activePlayer    *audio.Player
-	activeStream    io.Closer
-	activeStreamErr func() error
-	activeTrack     domain.Track
-	activeProfile   string
-	activeClient    string
-	activeExcluded  map[string]bool
-	recoveryAttempt int
-	activeCancel    context.CancelFunc
-	histReporter    historyReporter
-	activeReport    *playbackSession
-	releaseNowPl    func()
+	mu               sync.Mutex
+	activePlayer     *audio.Player
+	activeStream     io.Closer
+	activeStreamErr  func() error
+	activeTrack      domain.Track
+	activeProfile    string
+	activeClient     string
+	activeExcluded   map[string]bool
+	recoveryAttempt  int
+	activeCancel     context.CancelFunc
+	histReporter     historyReporter
+	activeReport     *playbackSession
+	releaseNowPl     func()
 	offPlayerEnd     func()
 	loadGen          uint64
 	queueGen         uint64
@@ -82,20 +82,23 @@ type Engine struct {
 	upNextCooldown   time.Duration
 	fetchUpNext      upNextFetcherFunc
 	closed           bool
-	ducked          bool
-	preDuckVolume   float64
+	ducked           bool
+	preDuckVolume    float64
 
 	queue          []domain.Track
 	nextQueueUID   uint64
 	queueUIDs      []uint64
 	unshuffledUIDs []uint64
 	index          int
-	buffering  bool
-	lastErr    string
-	volume     float64
-	muted      bool
-	shuffle    bool
-	repeat     domain.RepeatMode
+	restored       bool
+	resumePos      time.Duration
+	loadingPos     time.Duration
+	buffering      bool
+	lastErr        string
+	volume         float64
+	muted          bool
+	shuffle        bool
+	repeat         domain.RepeatMode
 	onChange       func(Snapshot)
 	onTrackNew     func(domain.Track)
 	onPrefs        func(vol float64, shuffle bool, repeat domain.RepeatMode)
@@ -133,6 +136,33 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 	if yt != nil {
 		e.fetchUpNext = e.defaultFetchUpNext
 		e.histReporter = yt
+	}
+	if q := slices.Clone(prefs.Queue); len(q) > 0 {
+		idx := prefs.QueueIndex
+		if idx < 0 {
+			idx = 0
+		} else if idx >= len(q) {
+			idx = len(q) - 1
+		}
+		e.queue = q
+		e.index = idx
+		e.queueUIDs = make([]uint64, len(q))
+		for i := range q {
+			e.nextQueueUID++
+			e.queueUIDs[i] = e.nextQueueUID
+		}
+		e.unshuffledUIDs = slices.Clone(e.queueUIDs)
+		pos := time.Duration(max(prefs.PlaybackPositionMs, 0)) * time.Millisecond
+		if dur := q[idx].DurationSec; dur > 0 {
+			if maxPos := time.Duration(dur) * time.Second; pos > maxPos {
+				pos = maxPos
+			}
+		}
+		e.resumePos = pos
+		e.restored = true
+		if yt != nil {
+			e.upNextEnabled = true
+		}
 	}
 	go e.tickLoop()
 	return e
@@ -236,6 +266,8 @@ func (e *Engine) PlayTrack(track domain.Track, autoRadio bool) {
 	e.queueUIDs = []uint64{uid}
 	e.unshuffledUIDs = []uint64{uid}
 	e.index = 0
+	e.restored = false
+	e.resumePos = 0
 	e.lastErr = ""
 	e.buffering = e.yt != nil
 	gen := e.nextGenLocked()
@@ -294,6 +326,8 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 	e.queueUIDs = uids
 	e.unshuffledUIDs = unshuffled
 	e.index = idx
+	e.restored = false
+	e.resumePos = 0
 	e.shuffle = shuffle
 	e.lastErr = ""
 	e.buffering = e.yt != nil
@@ -323,17 +357,24 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 
 // JumpToQueueIndex plays the track at idx in the active queue.
 func (e *Engine) JumpToQueueIndex(idx int) {
+	e.jumpToQueueIndexAt(idx, 0)
+}
+
+func (e *Engine) jumpToQueueIndexAt(idx int, pos time.Duration) {
 	e.mu.Lock()
-	if idx < 0 || idx >= len(e.queue) {
+	if e.closed || idx < 0 || idx >= len(e.queue) {
 		e.mu.Unlock()
 		return
 	}
 	e.index = idx
+	e.restored = false
+	e.resumePos = 0
 	track := e.queue[idx]
 	e.lastErr = ""
 	e.buffering = e.yt != nil
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
+	e.loadingPos = pos
 	e.maybeFillUpNextLocked()
 	snap := e.snapshotLocked()
 	cb := e.onChange
@@ -346,7 +387,18 @@ func (e *Engine) JumpToQueueIndex(idx int) {
 	if onTrack != nil {
 		onTrack(track)
 	}
-	e.startLoad(gen, track)
+	e.startLoadAt(gen, track, pos, nil, 0)
+}
+
+func (e *Engine) playRestored() {
+	e.mu.Lock()
+	if e.closed || !e.restored || e.index < 0 || e.index >= len(e.queue) {
+		e.mu.Unlock()
+		return
+	}
+	idx, pos := e.index, e.resumePos
+	e.mu.Unlock()
+	e.jumpToQueueIndexAt(idx, pos)
 }
 
 // EnqueueNext inserts track immediately after the currently playing item.
@@ -468,11 +520,16 @@ func (e *Engine) TogglePlayPause() {
 	}
 	idx := e.index
 	buf := e.buffering
+	restored := e.restored
 	e.mu.Unlock()
 
 	if p == nil {
 		if cur != nil && !buf && idx >= 0 {
-			e.JumpToQueueIndex(idx)
+			if restored {
+				e.playRestored()
+			} else {
+				e.JumpToQueueIndex(idx)
+			}
 		}
 		return
 	}
@@ -495,12 +552,19 @@ func (e *Engine) TogglePlayPause() {
 	e.emit()
 }
 
-// Play resumes the active player if loaded.
+// Play resumes the active player if loaded, or starts a restored paused queue.
 func (e *Engine) Play() {
 	e.mu.Lock()
 	p := e.activePlayer
+	restored := e.restored
 	e.mu.Unlock()
-	if p != nil && !p.Playing() {
+	if p == nil {
+		if restored {
+			e.playRestored()
+		}
+		return
+	}
+	if !p.Playing() {
 		pos := p.Position().Seconds()
 		p.Play()
 		e.mu.Lock()
@@ -529,28 +593,45 @@ func (e *Engine) Pause() {
 	}
 }
 
-// Seek moves the active player to d.
+// Seek moves the active player to d, or updates the saved position of a restored queue.
 func (e *Engine) Seek(d time.Duration) {
 	if d < 0 {
 		d = 0
 	}
 	e.mu.Lock()
 	p := e.activePlayer
-	e.mu.Unlock()
-	if p != nil {
-		oldPos := p.Position().Seconds()
-		if dur := p.Duration(); dur > 0 && d > dur {
-			d = dur
+	if p == nil {
+		if e.restored && e.index >= 0 && e.index < len(e.queue) {
+			if dur := e.queue[e.index].DurationSec; dur > 0 {
+				if maxPos := time.Duration(dur) * time.Second; d > maxPos {
+					d = maxPos
+				}
+			}
+			e.resumePos = d
+			snap := e.snapshotLocked()
+			cb := e.onChange
+			e.mu.Unlock()
+			if cb != nil {
+				cb(snap)
+			}
+			return
 		}
-		p.Seek(d)
-		e.mu.Lock()
-		rep := e.activeReport
-		task := rep.onSeekTask(oldPos, d.Seconds())
 		e.mu.Unlock()
-		rep.run(task)
-		mygo.NowPlaying.Sync()
-		e.emit()
+		return
 	}
+	e.mu.Unlock()
+	oldPos := p.Position().Seconds()
+	if dur := p.Duration(); dur > 0 && d > dur {
+		d = dur
+	}
+	p.Seek(d)
+	e.mu.Lock()
+	rep := e.activeReport
+	task := rep.onSeekTask(oldPos, d.Seconds())
+	e.mu.Unlock()
+	rep.run(task)
+	mygo.NowPlaying.Sync()
+	e.emit()
 }
 
 // Next advances to the next track according to shuffle/repeat rules.
@@ -939,6 +1020,7 @@ func (e *Engine) stopActiveLocked() {
 	e.activeClient = ""
 	e.activeExcluded = nil
 	e.recoveryAttempt = 0
+	e.loadingPos = 0
 }
 
 func (e *Engine) startLoad(gen uint64, track domain.Track) {
@@ -965,6 +1047,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 	e.activeTrack = track
 	e.activeExcluded = maps.Clone(excluded)
 	e.recoveryAttempt = attempt
+	e.loadingPos = resumePos
 	e.mu.Unlock()
 
 	go func() {
@@ -1048,6 +1131,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 		}
 		p.SetPrimary(true).SetVolume(effVol)
 		e.activePlayer = p
+		e.loadingPos = 0
 		e.buffering = false
 		e.lastErr = ""
 		e.releaseNowPl = mygo.NowPlaying.Control(p)
@@ -1441,11 +1525,11 @@ func (e *Engine) emit() {
 
 func (e *Engine) snapshotLocked() Snapshot {
 	snap := Snapshot{
-		Buffering:  e.buffering,
-		Volume:     e.volume,
-		Muted:      e.muted,
-		Shuffle:    e.shuffle,
-		Repeat:     e.repeat,
+		Buffering:    e.buffering,
+		Volume:       e.volume,
+		Muted:        e.muted,
+		Shuffle:      e.shuffle,
+		Repeat:       e.repeat,
 		Queue:        slices.Clone(e.queue),
 		QueueIndex:   e.index,
 		QueueLoading: e.upNextFetching,
@@ -1464,6 +1548,10 @@ func (e *Engine) snapshotLocked() Snapshot {
 		if d := e.activePlayer.Duration(); d > 0 {
 			snap.Duration = d
 		}
+	} else if e.restored {
+		snap.Position = e.resumePos
+	} else if e.loadingPos > 0 {
+		snap.Position = e.loadingPos
 	}
 	return snap
 }

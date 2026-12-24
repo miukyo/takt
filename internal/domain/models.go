@@ -14,17 +14,17 @@ type AlbumRef struct {
 
 // Track represents a playable song or podcast episode.
 type Track struct {
-	ID          string      `json:"id"`
-	Title       string      `json:"title"`
-	Artists     []ArtistRef `json:"artists,omitempty"`
-	Album       *AlbumRef   `json:"album,omitempty"`
-	Thumbnail   string      `json:"thumbnail,omitempty"`
-	DurationSec int         `json:"durationSec,omitempty"`
-	Explicit    bool        `json:"explicit,omitempty"`
-	IsEpisode          bool   `json:"isEpisode,omitempty"`
-	SetVideoID         string `json:"setVideoId,omitempty"`
-	LibraryAddToken    string `json:"-"`
-	LibraryRemoveToken string `json:"-"`
+	ID                 string      `json:"id"`
+	Title              string      `json:"title"`
+	Artists            []ArtistRef `json:"artists,omitempty"`
+	Album              *AlbumRef   `json:"album,omitempty"`
+	Thumbnail          string      `json:"thumbnail,omitempty"`
+	DurationSec        int         `json:"durationSec,omitempty"`
+	Explicit           bool        `json:"explicit,omitempty"`
+	IsEpisode          bool        `json:"isEpisode,omitempty"`
+	SetVideoID         string      `json:"setVideoId,omitempty"`
+	LibraryAddToken    string      `json:"-"`
+	LibraryRemoveToken string      `json:"-"`
 }
 
 // ItemKind identifies the type of a browsable or playable shelf item.
@@ -252,6 +252,9 @@ type LibrarySnapshot struct {
 	Favorites              []Track    `json:"favorites"`
 	Recent                 []Track    `json:"recent"`
 	RecentSearches         []string   `json:"recentSearches"`
+	Queue                  []Track    `json:"queue,omitempty"`
+	QueueIndex             int        `json:"queueIndex,omitempty"`
+	PlaybackPositionMs     int64      `json:"playbackPositionMs,omitempty"`
 	Volume                 float64    `json:"volume"`
 	Shuffle                bool       `json:"shuffle"`
 	Repeat                 RepeatMode `json:"repeat"`

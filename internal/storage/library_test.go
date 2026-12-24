@@ -28,7 +28,10 @@ func TestStoreSaveAndLoad(t *testing.T) {
 		Recent: []domain.Track{
 			{ID: "vid2", Title: "Song 2"},
 		},
-		RecentSearches: []string{"ambient", "jazz"},
+		RecentSearches:     []string{"ambient", "jazz"},
+		Queue:              []domain.Track{{ID: "vid2", Title: "Song 2"}, {ID: "vid3", Title: "Song 3"}},
+		QueueIndex:         1,
+		PlaybackPositionMs: 45000,
 	}
 	if err := st.SaveSync(snap); err != nil {
 		t.Fatalf("SaveSync failed: %v", err)
@@ -46,6 +49,32 @@ func TestStoreSaveAndLoad(t *testing.T) {
 	}
 	if len(loaded.RecentSearches) != 2 || loaded.RecentSearches[0] != "ambient" {
 		t.Errorf("unexpected searches: %+v", loaded.RecentSearches)
+	}
+	if len(loaded.Queue) != 2 || loaded.Queue[1].ID != "vid3" || loaded.QueueIndex != 1 || loaded.PlaybackPositionMs != 45000 {
+		t.Errorf("unexpected saved playback queue: %+v", loaded)
+	}
+}
+
+func TestStoreNormalizesInvalidPlaybackState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	st := NewStore(path)
+	if err := st.SaveSync(domain.LibrarySnapshot{
+		Queue:              []domain.Track{{ID: "a"}, {ID: "b"}},
+		QueueIndex:         99,
+		PlaybackPositionMs: -5,
+	}); err != nil {
+		t.Fatalf("SaveSync: %v", err)
+	}
+	loaded := NewStore(path).Load()
+	if loaded.QueueIndex != 1 || loaded.PlaybackPositionMs != 0 || len(loaded.Queue) != 2 {
+		t.Fatalf("invalid playback state not normalized: %+v", loaded)
+	}
+	if err := st.SaveSync(domain.LibrarySnapshot{QueueIndex: 3, PlaybackPositionMs: 9000}); err != nil {
+		t.Fatalf("SaveSync empty queue: %v", err)
+	}
+	loaded = NewStore(path).Load()
+	if loaded.QueueIndex != 0 || loaded.PlaybackPositionMs != 0 || loaded.Queue == nil || len(loaded.Queue) != 0 {
+		t.Fatalf("empty queue playback state not normalized: %+v", loaded)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -47,10 +48,10 @@ type Store struct {
 	searchGen     atomic.Uint64
 	suggestGen    atomic.Uint64
 	lyricsGen     atomic.Uint64
-	browseCont   *pages.PageContinuation
-	searchCont   *pages.PageContinuation
-	loadedInit   atomic.Bool
-	toastFn      func(string)
+	browseCont    *pages.PageContinuation
+	searchCont    *pages.PageContinuation
+	loadedInit    atomic.Bool
+	toastFn       func(string)
 
 	homeCacheMu    sync.RWMutex
 	homeCache      map[string]cachedBrowse
@@ -70,6 +71,9 @@ type Store struct {
 	historyGen     atomic.Uint64
 	historyFetchFn func(context.Context) (ytmusic.HistoryPage, error)
 	sessionRecent  []domain.Track
+
+	playbackSavedPosMs int64
+	playbackSavedAt    time.Time
 
 	playlistMu       sync.Mutex
 	playlistCancel   context.CancelFunc
@@ -287,6 +291,30 @@ func NewStore(
 	}
 	home := domain.Route{Kind: domain.RouteHome, Title: "Home"}
 	defaultInteg := integrations.DefaultConfig()
+	queue := slices.Clone(initial.Queue)
+	queueIndex := initial.QueueIndex
+	var currentTrack *domain.Track
+	positionSec := float64(0)
+	durationSec := float64(0)
+	progress := float64(0)
+	if len(queue) == 0 {
+		queue = []domain.Track{}
+		queueIndex = -1
+	} else {
+		if queueIndex < 0 {
+			queueIndex = 0
+		} else if queueIndex >= len(queue) {
+			queueIndex = len(queue) - 1
+		}
+		t := queue[queueIndex]
+		currentTrack = &t
+		positionSec = float64(max(initial.PlaybackPositionMs, 0)) / 1000
+		durationSec = float64(max(t.DurationSec, 0))
+		if durationSec > 0 {
+			positionSec = min(positionSec, durationSec)
+			progress = positionSec / durationSec
+		}
+	}
 	st := &Store{
 		YT:      yt,
 		Player:  eng,
@@ -362,19 +390,19 @@ func NewStore(
 		DetailLoading: ui.NewSignal(false),
 		DetailErr:     ui.NewSignal(""),
 
-		CurrentTrack: ui.NewSignalFunc[*domain.Track](nil, nil),
+		CurrentTrack: ui.NewSignalFunc[*domain.Track](currentTrack, nil),
 		Playing:      ui.NewSignal(false),
 		Buffering:    ui.NewSignal(false),
 		PlayerErr:    ui.NewSignal(""),
-		PositionSec:  ui.NewSignal(0.0),
-		DurationSec:  ui.NewSignal(0.0),
-		Progress:     ui.NewSignal(0.0),
+		PositionSec:  ui.NewSignal(positionSec),
+		DurationSec:  ui.NewSignal(durationSec),
+		Progress:     ui.NewSignal(progress),
 		Volume:       ui.NewSignal(vol),
 		Muted:        ui.NewSignal(false),
 		Shuffle:      ui.NewSignal(initial.Shuffle),
 		Repeat:       ui.NewSignal(initial.Repeat),
-		Queue:        ui.NewSignalFunc([]domain.Track{}, nil),
-		QueueIndex:   ui.NewSignal(-1),
+		Queue:        ui.NewSignalFunc(queue, nil),
+		QueueIndex:   ui.NewSignal(queueIndex),
 		QueueLoading: ui.NewSignal(false),
 		Lyrics:       ui.NewSignalFunc(domain.LyricsData{}, nil),
 		LyricsState:  ui.NewSignalFunc(amlyrics.State{}, nil),
@@ -731,7 +759,22 @@ func (s *Store) IsFavoritePeek(videoID string) bool {
 	return false
 }
 
+const playbackPositionSaveInterval = 5 * time.Second
+
+func sameQueueIDs(a, b []domain.Track) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) applySnapshot(snap player.Snapshot) {
+	queueChanged := s.QueueIndex.Peek() != snap.QueueIndex || !sameQueueIDs(s.Queue.Peek(), snap.Queue)
 	s.CurrentTrack.Set(snap.Current)
 	s.Playing.Set(snap.Playing)
 	s.Buffering.Set(snap.Buffering)
@@ -759,16 +802,53 @@ func (s *Store) applySnapshot(snap player.Snapshot) {
 	s.QueueIndex.Set(snap.QueueIndex)
 	s.QueueLoading.Set(snap.QueueLoading)
 	s.forwardPlaybackToIntegrations(snap)
+	if queueChanged {
+		s.persistCurrent()
+		return
+	}
+	posMs := max(snap.Position.Milliseconds(), 0)
+	if posMs == s.playbackSavedPosMs {
+		return
+	}
+	if snap.Playing && !s.playbackSavedAt.IsZero() && time.Since(s.playbackSavedAt) < playbackPositionSaveInterval {
+		return
+	}
+	s.persistCurrent()
+}
+
+// FlushPlayback persists the latest queue and playhead position, including on app exit.
+func (s *Store) FlushPlayback() {
+	s.persistCurrent()
 }
 
 func (s *Store) persistCurrent() {
 	if s.Storage == nil {
 		return
 	}
+	queue := slices.Clone(s.Queue.Peek())
+	queueIndex := s.QueueIndex.Peek()
+	pos := s.PositionSec.Peek()
+	if s.Player != nil {
+		ps := s.Player.Snapshot()
+		queue = slices.Clone(ps.Queue)
+		queueIndex = ps.QueueIndex
+		pos = ps.Position.Seconds()
+	}
+	posMs := max(int64(pos*1000), 0)
+	if len(queue) == 0 {
+		queue = []domain.Track{}
+		queueIndex = 0
+		posMs = 0
+	} else if queueIndex < 0 || queueIndex >= len(queue) {
+		queueIndex = 0
+	}
 	snap := domain.LibrarySnapshot{
 		Favorites:              slices.Clone(s.Favorites.Peek()),
 		Recent:                 slices.Clone(s.Recent.Peek()),
 		RecentSearches:         slices.Clone(s.RecentSearches.Peek()),
+		Queue:                  queue,
+		QueueIndex:             queueIndex,
+		PlaybackPositionMs:     posMs,
 		Volume:                 s.Volume.Peek(),
 		Shuffle:                s.Shuffle.Peek(),
 		Repeat:                 s.Repeat.Peek(),
@@ -777,5 +857,7 @@ func (s *Store) persistCurrent() {
 		HideLyricsTranslations: !s.LyricsShowTranslations.Peek(),
 		LyricsProviderOrder:    slices.Clone(s.LyricsProviderOrder.Peek()),
 	}
+	s.playbackSavedPosMs = posMs
+	s.playbackSavedAt = time.Now()
 	s.Storage.SaveAsync(snap)
 }

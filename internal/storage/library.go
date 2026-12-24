@@ -50,6 +50,7 @@ func defaultSnapshot() domain.LibrarySnapshot {
 		Favorites:      []domain.Track{},
 		Recent:         []domain.Track{},
 		RecentSearches: []string{},
+		Queue:          []domain.Track{},
 	}
 }
 
@@ -162,6 +163,22 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	if len(out.RecentSearches) > MaxRecentSearches {
 		out.RecentSearches = out.RecentSearches[:MaxRecentSearches]
 	}
+	if out.Queue == nil {
+		out.Queue = []domain.Track{}
+	}
+	if len(out.Queue) == 0 {
+		out.QueueIndex = 0
+		out.PlaybackPositionMs = 0
+	} else {
+		if out.QueueIndex < 0 {
+			out.QueueIndex = 0
+		} else if out.QueueIndex >= len(out.Queue) {
+			out.QueueIndex = len(out.Queue) - 1
+		}
+		if out.PlaybackPositionMs < 0 {
+			out.PlaybackPositionMs = 0
+		}
+	}
 	if out.Volume < 0 || out.Volume > 1 {
 		out.Volume = 0.85
 	}
@@ -183,6 +200,10 @@ func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	if in.RecentSearches != nil {
 		out.RecentSearches = make([]string, len(in.RecentSearches))
 		copy(out.RecentSearches, in.RecentSearches)
+	}
+	if in.Queue != nil {
+		out.Queue = make([]domain.Track, len(in.Queue))
+		copy(out.Queue, in.Queue)
 	}
 	if in.LyricsProviderOrder != nil {
 		out.LyricsProviderOrder = make([]string, len(in.LyricsProviderOrder))

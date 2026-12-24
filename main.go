@@ -53,6 +53,7 @@ func main() {
 	defer st.CancelPendingAuth()
 	defer eng.Close()
 	defer yt.Close()
+	defer st.FlushPlayback()
 
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(appui.BuildMenuWithUpdateItem(st, updater.MenuItem()))

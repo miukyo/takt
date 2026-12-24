@@ -13,6 +13,8 @@ import (
 
 	"takt/internal/auth"
 	"takt/internal/domain"
+	"takt/internal/player"
+	"takt/internal/storage"
 	"takt/internal/ytmusic"
 )
 
@@ -525,6 +527,62 @@ func TestFavoritesLikedMusicSyncAndToggle(t *testing.T) {
 	st.SignOut()
 	if st.FavoritesSyncedAt.Peek() != 0 || st.FavoritesSyncing.Peek() {
 		t.Fatal("expected Favorites sync reset on SignOut")
+	}
+}
+
+func TestPlaybackQueueAndPositionPersistAcrossRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	lib := storage.NewStore(path)
+	saved := domain.LibrarySnapshot{Volume: 0.65}
+	eng := player.NewEngine(nil, nil, saved)
+	st := NewStore(nil, eng, nil, lib, saved)
+	st.SetPoster(func(fn func()) { fn() }, nil)
+
+	tracks := []domain.Track{
+		{ID: "a", Title: "First", DurationSec: 180},
+		{ID: "b", Title: "Second", DurationSec: 200},
+		{ID: "c", Title: "Third", DurationSec: 220},
+	}
+	eng.PlayTracks(tracks, 1, false)
+	if tr := st.CurrentTrack.Peek(); tr == nil || tr.ID != "b" || st.QueueIndex.Peek() != 1 || len(st.Queue.Peek()) != 3 {
+		t.Fatalf("state did not observe playing queue: track=%+v index=%d queue=%+v", tr, st.QueueIndex.Peek(), st.Queue.Peek())
+	}
+	lib.Close()
+	eng.Close()
+
+	loaded := storage.NewStore(path).Load()
+	if len(loaded.Queue) != 3 || loaded.Queue[0].ID != "a" || loaded.Queue[1].ID != "b" || loaded.Queue[2].ID != "c" || loaded.QueueIndex != 1 {
+		t.Fatalf("queue was not persisted: %+v", loaded)
+	}
+
+	// Reopen with the saved queue and seek while still in the restored paused state.
+	eng2 := player.NewEngine(nil, nil, loaded)
+	lib2 := storage.NewStore(path)
+	st2 := NewStore(nil, eng2, nil, lib2, loaded)
+	st2.SetPoster(func(fn func()) { fn() }, nil)
+	if tr := st2.CurrentTrack.Peek(); tr == nil || tr.ID != "b" {
+		t.Fatalf("restored state current track = %+v, want b", tr)
+	}
+	if st2.Playing.Peek() || st2.QueueIndex.Peek() != 1 || st2.DurationSec.Peek() != 200 {
+		t.Fatalf("unexpected restored playback state: playing=%v index=%d duration=%v", st2.Playing.Peek(), st2.QueueIndex.Peek(), st2.DurationSec.Peek())
+	}
+	eng2.Seek(42 * time.Second)
+	if st2.PositionSec.Peek() != 42 {
+		t.Fatalf("restored seek position = %v, want 42", st2.PositionSec.Peek())
+	}
+	st2.FlushPlayback()
+	lib2.Close()
+	eng2.Close()
+
+	loaded2 := storage.NewStore(path).Load()
+	if loaded2.QueueIndex != 1 || len(loaded2.Queue) != 3 || loaded2.PlaybackPositionMs != 42000 {
+		t.Fatalf("playback position was not persisted: %+v", loaded2)
+	}
+	eng3 := player.NewEngine(nil, nil, loaded2)
+	defer eng3.Close()
+	snap := eng3.Snapshot()
+	if snap.Current == nil || snap.Current.ID != "b" || snap.Position != 42*time.Second || snap.Playing {
+		t.Fatalf("engine did not restore queue/position paused: %+v", snap)
 	}
 }
 
