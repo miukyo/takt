@@ -60,53 +60,19 @@ func FullView(st *state.Store) {
 						if tb.Height > 0 {
 							padTop = max(tb.Height*0.32, 12)
 						}
-						padRight := float32(20)
-						if tb.Right > 0 {
-							padRight = tb.Right + 14
+						padLeft := float32(16)
+						if tb.Left > 0 {
+							padLeft = tb.Left + 10
 						}
 						return s.Of(
 							s.Position(s.Absolute),
 							s.Top(padTop),
-							s.Right(padRight),
+							s.Left(padLeft),
 							s.Align(s.Center),
-							s.Gap(8),
+							s.Gap(12),
 						)
 					})).
 					Children(func() {
-						topBarTabIcon := func(idx int, label string, ic *ui.SVG) {
-							ui.ButtonBase().
-								Style(
-									s.Width(34),
-									s.Height(34),
-									s.Radius(17),
-									s.Align(s.Center),
-									s.Justify(s.Center),
-									s.Cursor(s.CursorPointer),
-									ui.Animate(theme.IconBtnTransition),
-									s.Hover(s.Scale(1.06)),
-									s.Pressed(s.Scale(0.91)),
-									s.Dynamic(func() s.Attr {
-										if st.FullViewTab.Get() == idx {
-											return s.Background(s.RGBA(255, 255, 255, 0.26))
-										}
-										return s.Of(s.Background(s.RGBA(255, 255, 255, 0.12)), s.Hover(s.Background(s.RGBA(255, 255, 255, 0.20))))
-									}),
-								).
-								Label("Full View " + label).
-								Tooltip(label).
-								OnClick(func() { st.FullViewTab.Set(idx) }).
-								Children(func() {
-									ui.Icon(ic).Style(s.Width(16), s.Height(16), s.Dynamic(func() s.Attr {
-										if st.FullViewTab.Get() == idx {
-											return s.TextColor(s.RGBA(255, 255, 255, 0.98))
-										}
-										return s.TextColor(s.RGBA(255, 255, 255, 0.72))
-									}))
-								})
-						}
-						topBarTabIcon(0, "Lyrics", icons.Lyrics)
-						topBarTabIcon(1, "Up Next", icons.Queue)
-
 						ui.ButtonBase().
 							Style(
 								s.Width(34),
@@ -125,6 +91,33 @@ func FullView(st *state.Store) {
 							Children(func() {
 								ui.Icon(icons.ChevronDown).Style(s.Width(18), s.Height(18), s.TextColor(s.RGBA(255, 255, 255, 0.94)))
 							})
+						topBarTabIcon := func(idx int, label string, ic *ui.SVG) {
+							ui.ButtonBase().
+								Style(
+									s.Width(20),
+									s.Height(20),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Cursor(s.CursorPointer),
+									ui.Animate(theme.IconBtnTransition),
+									s.Hover(s.Scale(1.06)),
+									s.Pressed(s.Scale(0.91)),
+								).
+								Label("Full View " + label).
+								Tooltip(label).
+								OnClick(func() { st.FullViewTab.Set(idx) }).
+								Children(func() {
+									ui.Icon(ic).Style(s.Width(16), s.Height(16), s.Dynamic(func() s.Attr {
+										if st.FullViewTab.Get() == idx {
+											return s.TextColor(s.RGBA(255, 255, 255, 0.98))
+										}
+										return s.TextColor(s.RGBA(255, 255, 255, 0.72))
+									}))
+								})
+						}
+						topBarTabIcon(0, "Lyrics", icons.Lyrics)
+						topBarTabIcon(1, "Up Next", icons.Queue)
+
 					})
 			})
 	})

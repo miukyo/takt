@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 
 	"takt/internal/artwork"
@@ -22,6 +23,7 @@ import (
 )
 
 func main() {
+	mygo.Use(updater.Plugin)
 	if err := fonts.Register(); err != nil {
 		log.Printf("register font: %v", err)
 	}
@@ -52,7 +54,7 @@ func main() {
 	defer yt.Close()
 
 	mygo.App.WhenReady(func() {
-		mygo.App.SetMenu(appui.BuildMenu(st))
+		mygo.App.SetMenu(appui.BuildMenuWithUpdateItem(st, updater.MenuItem()))
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "Takt",
 			Width:           1220,

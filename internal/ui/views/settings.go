@@ -2,11 +2,13 @@ package views
 
 import (
 	"fmt"
-	"os"
+	// "os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -173,6 +175,27 @@ func renderGeneralSettings(st *state.Store) {
 					})
 				})
 			}
+		})
+
+		// cfgDir := ""
+		// if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		// 	cfgDir = filepath.Join(dir, "takt")
+		// }
+		settingsCard("About Takt", func() {
+			settingsRow("Takt", "Native Go desktop YouTube Music client built with MyGo.", nil)
+			settingsDivider()
+			version := mygo.App.Version()
+			if version == "" {
+				version = "Development"
+			}
+			settingsRow("Version", version, func() {
+				components.SecondaryButton("Check for Updates", icons.Refresh, updater.CheckForUpdates).
+					Style(s.Height(30), s.Padding(0, 12))
+			})
+			// if cfgDir != "" {
+			// 	settingsDivider()
+			// 	settingsRow("Config Folder", cfgDir, nil)
+			// }
 		})
 	})
 }
@@ -659,10 +682,6 @@ func renderIntegrationsSettings(st *state.Store) {
 }
 
 func renderStorageCacheSettings(st *state.Store) {
-	cfgDir := ""
-	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		cfgDir = filepath.Join(dir, "takt")
-	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
 		settingsCard("Disk Caches", func() {
 			settingsRow("Artwork Cache", "Downloaded album covers stored locally for fast browsing.", func() {
@@ -702,13 +721,6 @@ func renderStorageCacheSettings(st *state.Store) {
 			})
 		})
 
-		settingsCard("About Takt", func() {
-			settingsRow("Takt", "Native Go desktop YouTube Music client built with MyGo.", nil)
-			if cfgDir != "" {
-				settingsDivider()
-				settingsRow("Config Folder", cfgDir, nil)
-			}
-		})
 	})
 }
 

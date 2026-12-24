@@ -9,48 +9,65 @@ import (
 
 // BuildMenu constructs the native application menu bar mirroring toolbar and navigation actions.
 func BuildMenu(st *state.Store) *mygo.Menu {
+	return buildMenu(st, nil)
+}
+
+// BuildMenuWithUpdateItem constructs the native menu and inserts the updater's
+// check-for-updates item after Settings.
+func BuildMenuWithUpdateItem(st *state.Store, updateItem *mygo.MenuItem) *mygo.Menu {
+	return buildMenu(st, updateItem)
+}
+
+func buildMenu(st *state.Store, updateItem *mygo.MenuItem) *mygo.Menu {
+	fileItems := []*mygo.MenuItem{
+		{
+			Label:       "Open URL…",
+			Accelerator: "CmdOrCtrl+O",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				st.Post(func() { st.OpenURLDialog.Set(true) })
+			},
+		},
+		{
+			Label:       "New Playlist…",
+			Accelerator: "CmdOrCtrl+Shift+N",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				st.Post(st.OpenCreatePlaylistDialog)
+			},
+		},
+		{
+			Label: "Account / Sign In…",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				st.Post(st.OpenAuthDialog)
+			},
+		},
+		{
+			Label:       "Settings…",
+			Accelerator: "CmdOrCtrl+,",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				st.Post(func() { st.OpenSettings(0) })
+			},
+		},
+	}
+	if updateItem != nil {
+		fileItems = append(fileItems, updateItem)
+	}
+	fileItems = append(fileItems,
+		&mygo.MenuItem{
+			Label:       "Search",
+			Accelerator: "CmdOrCtrl+F",
+			Click: func(*mygo.MenuItem, *mygo.Window) {
+				st.Post(func() { st.Navigate(domain.Route{Kind: domain.RouteSearch, Title: "Search"}) })
+			},
+		},
+		mygo.Separator(),
+		&mygo.MenuItem{Role: mygo.RoleClose},
+	)
+
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Role: mygo.RoleAppMenu},
 		{
-			Label: "File",
-			Submenu: []*mygo.MenuItem{
-				{
-					Label:       "Open URL…",
-					Accelerator: "CmdOrCtrl+O",
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						st.Post(func() { st.OpenURLDialog.Set(true) })
-					},
-				},
-				{
-					Label:       "New Playlist…",
-					Accelerator: "CmdOrCtrl+Shift+N",
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						st.Post(st.OpenCreatePlaylistDialog)
-					},
-				},
-				{
-					Label: "Account / Sign In…",
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						st.Post(st.OpenAuthDialog)
-					},
-				},
-				{
-					Label:       "Settings…",
-					Accelerator: "CmdOrCtrl+,",
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						st.Post(func() { st.OpenSettings(0) })
-					},
-				},
-				{
-					Label:       "Search",
-					Accelerator: "CmdOrCtrl+F",
-					Click: func(*mygo.MenuItem, *mygo.Window) {
-						st.Post(func() { st.Navigate(domain.Route{Kind: domain.RouteSearch, Title: "Search"}) })
-					},
-				},
-				mygo.Separator(),
-				{Role: mygo.RoleClose},
-			},
+			Label:   "File",
+			Submenu: fileItems,
 		},
 		{Role: mygo.RoleEditMenu},
 		{

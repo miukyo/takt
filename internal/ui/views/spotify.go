@@ -190,7 +190,7 @@ func renderSpotifyPlaylistDetail(st *state.Store) {
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-				for i, tr := range pl.Tracks {
+				for _, tr := range pl.Tracks {
 					dur := ""
 					if tr.DurationMs > 0 {
 						sec := tr.DurationMs / 1000
@@ -204,7 +204,7 @@ func renderSpotifyPlaylistDetail(st *state.Store) {
 						s.Radius(10),
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
 					).Children(func() {
-						ui.Text(fmt.Sprintf("%d", i+1)).Style(theme.Caption, s.Width(28), s.TextAlign(s.End), s.NoShrink(true))
+						// ui.Text(fmt.Sprintf("%d", i+1)).Style(theme.Caption, s.Width(28), s.TextAlign(s.End), s.NoShrink(true))
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 							ui.Text(tr.Title).Style(theme.CardTitle, s.SingleLine(true))
 							ui.Text(tr.ArtistsLine()).Style(theme.Caption, s.SingleLine(true))

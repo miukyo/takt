@@ -1,8 +1,12 @@
 {
-  "name": "takt",
-  "identifier": "com.example.takt",
+  "name": "Takt",
+  "identifier": "com.takt.app",
   "version": "0.1.0",
   "out": "build",
+  "updates": {
+    "publicKey": "yb5S6OVmoNpCr7pBbszsTxFnqgzYw1JnZQG5Gdy4el0=",
+    "github": "miukyo/takt"
+  },
   "ios": { "minimumSystemVersion": "17.0" },
   "android": { "minSdk": 26 }
 }
