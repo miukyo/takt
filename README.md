@@ -85,7 +85,7 @@
 <h3>macOS</h3>
 <p><sub>macOS 15+ · unsigned, so you need to trust it on first launch</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-darwin-arm64.tar.gz"><img alt="Download the macOS DMG for Apple silicon" src=".github/badges/macos-apple-silicon.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-arm64.dmg"><img alt="Download the macOS DMG for Apple silicon" src=".github/badges/macos-apple-silicon.svg"></a>
   <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-amd64.dmg"><img alt="Download the macOS DMG for Intel" src=".github/badges/macos-intel.svg"></a>
 </p>
 
