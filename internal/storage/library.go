@@ -1,0 +1,194 @@
+package storage
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"takt/internal/domain"
+)
+
+const (
+	MaxRecentTracks   = 100
+	MaxRecentSearches = 15
+)
+
+// Store persists user library state and playback preferences as JSON on disk.
+type Store struct {
+	path string
+
+	mu    sync.Mutex
+	dirty bool
+	saved chan struct{}
+	snap  domain.LibrarySnapshot
+}
+
+// NewDefaultStore creates a Store rooted in os.UserConfigDir()/takt/library.json.
+func NewDefaultStore() *Store {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		dir = "."
+	}
+	return NewStore(filepath.Join(dir, "takt", "library.json"))
+}
+
+// NewStore creates a Store writing to an explicit file path.
+func NewStore(path string) *Store {
+	return &Store{
+		path: path,
+		snap: defaultSnapshot(),
+	}
+}
+
+func defaultSnapshot() domain.LibrarySnapshot {
+	return domain.LibrarySnapshot{
+		Volume:         0.85,
+		Favorites:      []domain.Track{},
+		Recent:         []domain.Track{},
+		RecentSearches: []string{},
+	}
+}
+
+// Path returns the backing JSON file path.
+func (s *Store) Path() string { return s.path }
+
+// Load reads and normalizes the snapshot from disk. Missing or corrupt files return defaults.
+func (s *Store) Load() domain.LibrarySnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		s.snap = defaultSnapshot()
+		return cloneSnapshot(s.snap)
+	}
+	var loaded domain.LibrarySnapshot
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		s.snap = defaultSnapshot()
+		return cloneSnapshot(s.snap)
+	}
+	loaded = normalizeSnapshot(loaded)
+	s.snap = loaded
+	return cloneSnapshot(s.snap)
+}
+
+// SaveAsync schedules an atomic background write of snap without blocking the caller.
+func (s *Store) SaveAsync(snap domain.LibrarySnapshot) {
+	s.mu.Lock()
+	s.snap = normalizeSnapshot(snap)
+	s.dirty = true
+	if s.saved == nil {
+		s.saved = make(chan struct{})
+		go s.flushLoop()
+	}
+	s.mu.Unlock()
+}
+
+// SaveSync writes snap immediately and atomically to disk.
+func (s *Store) SaveSync(snap domain.LibrarySnapshot) error {
+	s.mu.Lock()
+	s.snap = normalizeSnapshot(snap)
+	toWrite := cloneSnapshot(s.snap)
+	s.dirty = false
+	s.mu.Unlock()
+	return writeAtomic(s.path, toWrite)
+}
+
+func (s *Store) flushLoop() {
+	for {
+		s.mu.Lock()
+		if !s.dirty {
+			ch := s.saved
+			s.saved = nil
+			close(ch)
+			s.mu.Unlock()
+			return
+		}
+		toWrite := cloneSnapshot(s.snap)
+		s.dirty = false
+		s.mu.Unlock()
+
+		_ = writeAtomic(s.path, toWrite)
+	}
+}
+
+func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
+	out := cloneSnapshot(in)
+	if out.Favorites == nil {
+		out.Favorites = []domain.Track{}
+	}
+	if out.Recent == nil {
+		out.Recent = []domain.Track{}
+	}
+	if len(out.Recent) > MaxRecentTracks {
+		out.Recent = out.Recent[:MaxRecentTracks]
+	}
+	if out.RecentSearches == nil {
+		out.RecentSearches = []string{}
+	}
+	if len(out.RecentSearches) > MaxRecentSearches {
+		out.RecentSearches = out.RecentSearches[:MaxRecentSearches]
+	}
+	if out.Volume < 0 || out.Volume > 1 {
+		out.Volume = 0.85
+	}
+	// Preserve an explicitly saved 0 volume only if the JSON had favorites/recent/etc.;
+	// otherwise default is handled by defaultSnapshot.
+	return out
+}
+
+func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
+	out := in
+	if in.Favorites != nil {
+		out.Favorites = make([]domain.Track, len(in.Favorites))
+		copy(out.Favorites, in.Favorites)
+	}
+	if in.Recent != nil {
+		out.Recent = make([]domain.Track, len(in.Recent))
+		copy(out.Recent, in.Recent)
+	}
+	if in.RecentSearches != nil {
+		out.RecentSearches = make([]string, len(in.RecentSearches))
+		copy(out.RecentSearches, in.RecentSearches)
+	}
+	if in.LyricsProviderOrder != nil {
+		out.LyricsProviderOrder = make([]string, len(in.LyricsProviderOrder))
+		copy(out.LyricsProviderOrder, in.LyricsProviderOrder)
+	}
+	return out
+}
+
+func writeAtomic(path string, snap domain.LibrarySnapshot) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".takt-lib-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		// On Windows os.Rename may fail if destination exists on older filesystems; replace safely.
+		_ = os.Remove(path)
+		if err2 := os.Rename(tmpName, path); err2 != nil {
+			_ = os.Remove(tmpName)
+			return err2
+		}
+	}
+	return nil
+}

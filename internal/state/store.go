@@ -1,0 +1,781 @@
+package state
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+	"github.com/miukyo/innertubex/pages"
+
+	"takt/internal/artwork"
+	"takt/internal/auth"
+	"takt/internal/cache"
+	"takt/internal/domain"
+	"takt/internal/integrations"
+	"takt/internal/integrations/discord"
+	"takt/internal/integrations/scrobble"
+	"takt/internal/integrations/spotify"
+	"takt/internal/player"
+	"takt/internal/storage"
+	"takt/internal/ytmusic"
+	"takt/plugins/amlyrics"
+)
+
+// Store holds all reactive UI signals and coordinates background service calls.
+type Store struct {
+	YT        *ytmusic.Client
+	Player    *player.Engine
+	Art       *artwork.Cache
+	Storage   *storage.Store
+	AuthStore *auth.Store
+
+	postMu sync.RWMutex
+	postFn func(func())
+
+	winMu sync.RWMutex
+	win   *mygo.Window
+
+	cancelMu      sync.Mutex
+	navCancel     context.CancelFunc
+	searchCancel  context.CancelFunc
+	suggestCancel context.CancelFunc
+	lyricsCancel  context.CancelFunc
+	navGen        atomic.Uint64
+	searchGen     atomic.Uint64
+	suggestGen    atomic.Uint64
+	lyricsGen     atomic.Uint64
+	browseCont   *pages.PageContinuation
+	searchCont   *pages.PageContinuation
+	loadedInit   atomic.Bool
+	toastFn      func(string)
+
+	homeCacheMu    sync.RWMutex
+	homeCache      map[string]cachedBrowse
+	homeCacheOrder []string
+
+	authMu            sync.Mutex
+	authCancel        context.CancelFunc
+	webViewCancel     func()
+	authGen           atomic.Uint64
+	webViewLoginFn    func(*mygo.Window, func(string), func(auth.WebViewLoginResult, error)) func()
+	browserDiscoverFn func(context.Context) []domain.BrowserProfile
+	browserReadFn     func(context.Context, string) (string, string, error)
+	closeBrowserFn    func(context.Context, string, string) error
+
+	historyMu      sync.Mutex
+	historyCancel  context.CancelFunc
+	historyGen     atomic.Uint64
+	historyFetchFn func(context.Context) (ytmusic.HistoryPage, error)
+	sessionRecent  []domain.Track
+
+	playlistMu       sync.Mutex
+	playlistCancel   context.CancelFunc
+	playlistGen      atomic.Uint64
+	playlistFetchFn  func(context.Context, string) ([]domain.PlaylistSummary, error)
+	ownedPlaylistIDs map[string]struct{}
+
+	favoritesMu      sync.Mutex
+	favoritesCancel  context.CancelFunc
+	favoritesGen     atomic.Uint64
+	favoritesFetchFn func(context.Context) ([]domain.Track, error)
+	likeVideoFn      func(context.Context, string) error
+	unlikeVideoFn    func(context.Context, string) error
+	favToggleGen     map[string]uint64
+
+	libraryMu           sync.Mutex
+	libraryCancel       context.CancelFunc
+	libraryGen          atomic.Uint64
+	libAlbumsFetchFn    func(context.Context) ([]domain.LibraryAlbum, error)
+	libArtistsFetchFn   func(context.Context) ([]domain.LibraryArtist, error)
+	libSongsFetchFn     func(context.Context) ([]domain.Track, error)
+	subscribeArtistFn   func(context.Context, string) error
+	unsubscribeArtistFn func(context.Context, string) error
+	addAlbumLibFn       func(context.Context, string) error
+	removeAlbumLibFn    func(context.Context, string) error
+	editSongLibFn       func(context.Context, string) error
+	resolveSongTokensFn func(context.Context, string) (string, string, error)
+
+	lyricsFetcherMu sync.RWMutex
+	amLyricsFetcher *amlyrics.Fetcher
+
+	integMu            sync.Mutex
+	integStore         *integrations.Store
+	integCfg           integrations.Config
+	discordRPC         *discord.Client
+	scrobbler          *scrobble.Manager
+	spotifyClient      *spotify.Client
+	spotifyToken       spotify.TokenInfo
+	spotifyClientToken string
+	spotifyLoginCancel func()
+	lastfmPollCancel   context.CancelFunc
+	spotifyHarvestFn   func(context.Context, string, string) (spotify.TokenInfo, error)
+	spotifyLoginFn     func(*mygo.Window, func(string), func(string, string, bool, error)) func()
+	spotifyCookieFn    func(context.Context, string) (string, string, string, error)
+	openExternalFn     func(string) error
+
+	// Authentication / Account
+	AuthDialog           *ui.Signal[bool]
+	Account              *ui.Signal[*domain.AccountInfo]
+	AuthBusy             *ui.Signal[bool]
+	AuthStatus           *ui.Signal[string]
+	AuthErr              *ui.Signal[string]
+	BrowserProfiles      *ui.Signal[[]domain.BrowserProfile]
+	BrowserScanning      *ui.Signal[bool]
+	BrowserScanned       *ui.Signal[bool]
+	CloseBrowserOnImport *ui.Signal[bool]
+	LockedBrowserProfile *ui.Signal[*domain.BrowserProfile]
+	HistorySyncing       *ui.Signal[bool]
+	HistorySyncErr       *ui.Signal[string]
+	HistorySyncedAt      *ui.Signal[int64]
+	FavoritesSyncing     *ui.Signal[bool]
+	FavoritesSyncErr     *ui.Signal[string]
+	FavoritesSyncedAt    *ui.Signal[int64]
+
+	// Navigation
+	SidebarID        *ui.Signal[string]
+	Route            *ui.Signal[domain.Route]
+	History          *ui.Signal[[]domain.Route]
+	HistoryIdx       *ui.Signal[int]
+	SidebarCollapsed *ui.Signal[bool]
+	InspectorOpen    *ui.Signal[bool]
+	InspectorTab     *ui.Signal[int] // 0 = Up Next, 1 = Lyrics
+	FullViewOpen     *ui.Signal[bool]
+	FullViewTab      *ui.Signal[int] // 0 = Lyrics, 1 = Up Next
+	OpenURLDialog    *ui.Signal[bool]
+	OpenURLInput     *ui.Signal[string]
+
+	// Browse views (Home, Charts, Moods, generic Browse)
+	BrowseData        *ui.Signal[domain.BrowseData]
+	BrowseLoading     *ui.Signal[bool]
+	BrowseLoadingMore *ui.Signal[bool]
+	BrowseHasMore     *ui.Signal[bool]
+	BrowseErr         *ui.Signal[string]
+
+	// Search
+	SearchQuery       *ui.Signal[string]
+	SearchScope       *ui.Signal[int]
+	SearchResults     *ui.Signal[[]domain.Section]
+	SearchLoading     *ui.Signal[bool]
+	SearchLoadingMore *ui.Signal[bool]
+	SearchErr         *ui.Signal[string]
+	SearchHasMore     *ui.Signal[bool]
+	SearchSuggestions *ui.Signal[[]string]
+	SearchSubmitted   *ui.Signal[string]
+
+	// Detail views
+	AlbumData     *ui.Signal[*domain.AlbumDetail]
+	ArtistData    *ui.Signal[*domain.ArtistDetail]
+	PlaylistData  *ui.Signal[*domain.PlaylistDetail]
+	PodcastData   *ui.Signal[*domain.PodcastDetail]
+	DetailLoading *ui.Signal[bool]
+	DetailErr     *ui.Signal[string]
+
+	// Playback
+	CurrentTrack *ui.Signal[*domain.Track]
+	Playing      *ui.Signal[bool]
+	Buffering    *ui.Signal[bool]
+	PlayerErr    *ui.Signal[string]
+	PositionSec  *ui.Signal[float64]
+	DurationSec  *ui.Signal[float64]
+	Progress     *ui.Signal[float64]
+	Volume       *ui.Signal[float64]
+	Muted        *ui.Signal[bool]
+	Shuffle      *ui.Signal[bool]
+	Repeat       *ui.Signal[domain.RepeatMode]
+	Queue        *ui.Signal[[]domain.Track]
+	QueueIndex   *ui.Signal[int]
+	QueueLoading *ui.Signal[bool]
+	Lyrics       *ui.Signal[domain.LyricsData]
+	LyricsState  *ui.Signal[amlyrics.State]
+
+	// Local Preferences & Synced Library
+	Favorites       *ui.Signal[[]domain.Track]
+	Recent          *ui.Signal[[]domain.Track]
+	RecentSearches  *ui.Signal[[]string]
+	LibraryFilter   *ui.Signal[string]
+	LibraryAlbums   *ui.Signal[[]domain.LibraryAlbum]
+	LibraryArtists  *ui.Signal[[]domain.LibraryArtist]
+	LibrarySongs    *ui.Signal[[]domain.Track]
+	LibrarySyncing  *ui.Signal[bool]
+	LibrarySyncErr  *ui.Signal[string]
+	LibrarySyncedAt *ui.Signal[int64]
+
+	// Synced Playlists & Dialogs
+	PlaylistsSectionOpen      *ui.Signal[bool]
+	UserPlaylists             *ui.Signal[[]domain.PlaylistSummary]
+	PlaylistsSyncing          *ui.Signal[bool]
+	PlaylistsSyncErr          *ui.Signal[string]
+	PlaylistsSyncedAt         *ui.Signal[int64]
+	PlaylistPickerOpen        *ui.Signal[bool]
+	PlaylistPickerTrack       *ui.Signal[*domain.Track]
+	PlaylistPickerSourceID    *ui.Signal[string]
+	PlaylistPickerSourceTitle *ui.Signal[string]
+	PlaylistPickerNewName     *ui.Signal[string]
+	PlaylistCreateOpen        *ui.Signal[bool]
+	PlaylistCreateTitle       *ui.Signal[string]
+	PlaylistCreateDesc        *ui.Signal[string]
+	PlaylistEditOpen          *ui.Signal[bool]
+	PlaylistEditID            *ui.Signal[string]
+	PlaylistEditTitle         *ui.Signal[string]
+	PlaylistEditDesc          *ui.Signal[string]
+	PlaylistEditConfirmDelete *ui.Signal[bool]
+	PlaylistManageBusy        *ui.Signal[bool]
+	PlaylistManageErr         *ui.Signal[string]
+
+	// App Settings
+	SettingsCategory       *ui.Signal[int] // 0=General, 1=Playback & Lyrics, 2=Integrations, 3=Storage & Cache
+	Appearance             *ui.Signal[string]
+	LyricsBlur             *ui.Signal[bool]
+	LyricsShowTranslations *ui.Signal[bool]
+	LyricsProviderOrder    *ui.Signal[[]string]
+	ArtworkCacheBytes      *ui.Signal[int64]
+	LyricsCacheBytes       *ui.Signal[int64]
+
+	// Integrations & Spotify
+	IntegrationsStatus       *ui.Signal[string]
+	IntegrationsErr          *ui.Signal[string]
+	IntegrationsBusy         *ui.Signal[bool]
+	SpotifyConnected         *ui.Signal[bool]
+	SpotifyDisplayName       *ui.Signal[string]
+	SpotifySpDcInput         *ui.Signal[string]
+	SpotifyURLInput          *ui.Signal[string]
+	SpotifyPlaylists         *ui.Signal[[]spotify.PlaylistSummary]
+	SpotifyActivePlaylist    *ui.Signal[*spotify.PlaylistDetail]
+	SpotifyLoading           *ui.Signal[bool]
+	SpotifyErr               *ui.Signal[string]
+	SpotifyImportBusy        *ui.Signal[bool]
+	SpotifyImportProgress    *ui.Signal[string]
+	DiscordEnabled           *ui.Signal[bool]
+	DiscordAppID             *ui.Signal[string]
+	DiscordActivityType      *ui.Signal[int]
+	DiscordStatusDisplayType *ui.Signal[int]
+	DiscordShowWhenPaused    *ui.Signal[bool]
+	DiscordShowListenButton  *ui.Signal[bool]
+	DiscordConnected         *ui.Signal[bool]
+	DiscordLastErr           *ui.Signal[string]
+	LastFMEnabled            *ui.Signal[bool]
+	LastFMAPIKey             *ui.Signal[string]
+	LastFMAPISecret          *ui.Signal[string]
+	LastFMUsername           *ui.Signal[string]
+	LastFMPolling            *ui.Signal[bool]
+	ListenBrainzEnabled      *ui.Signal[bool]
+	ListenBrainzToken        *ui.Signal[string]
+	ListenBrainzUsername     *ui.Signal[string]
+	ListenBrainzBaseURL      *ui.Signal[string]
+	ScrobblePendingCount     *ui.Signal[int]
+}
+
+type cachedBrowse struct {
+	data domain.BrowseData
+	cont *pages.PageContinuation
+}
+
+// NewStore constructs a reactive Store initialized from saved library preferences.
+func NewStore(
+	yt *ytmusic.Client,
+	eng *player.Engine,
+	art *artwork.Cache,
+	store *storage.Store,
+	initial domain.LibrarySnapshot,
+) *Store {
+	vol := initial.Volume
+	if vol <= 0 && len(initial.Favorites) == 0 && len(initial.Recent) == 0 {
+		vol = 0.85
+	}
+	home := domain.Route{Kind: domain.RouteHome, Title: "Home"}
+	defaultInteg := integrations.DefaultConfig()
+	st := &Store{
+		YT:      yt,
+		Player:  eng,
+		Art:     art,
+		Storage: store,
+
+		homeCache:        make(map[string]cachedBrowse),
+		ownedPlaylistIDs: make(map[string]struct{}),
+		favToggleGen:     make(map[string]uint64),
+		amLyricsFetcher:  amlyrics.NewFetcher(amlyrics.FetcherConfig{CacheDir: cache.DefaultDir("lyrics"), ProviderOrder: initial.LyricsProviderOrder}),
+
+		integCfg:         defaultInteg,
+		spotifyClient:    &spotify.Client{},
+		spotifyHarvestFn: spotify.HarvestSpotifyToken,
+		spotifyLoginFn:   spotify.OpenSpotifyLogin,
+		spotifyCookieFn:  auth.ReadBrowserSpotifyCookie,
+		openExternalFn:   mygo.Shell.OpenExternal,
+
+		webViewLoginFn:    auth.OpenWebViewLogin,
+		browserDiscoverFn: auth.DiscoverBrowserProfiles,
+		browserReadFn:     auth.ReadBrowserCookieHeader,
+		closeBrowserFn:    auth.CloseBrowserProcesses,
+
+		AuthDialog:           ui.NewSignal(false),
+		Account:              ui.NewSignalFunc[*domain.AccountInfo](nil, nil),
+		AuthBusy:             ui.NewSignal(false),
+		AuthStatus:           ui.NewSignal(""),
+		AuthErr:              ui.NewSignal(""),
+		BrowserProfiles:      ui.NewSignalFunc([]domain.BrowserProfile{}, nil),
+		BrowserScanning:      ui.NewSignal(false),
+		BrowserScanned:       ui.NewSignal(false),
+		CloseBrowserOnImport: ui.NewSignal(false),
+		LockedBrowserProfile: ui.NewSignalFunc[*domain.BrowserProfile](nil, nil),
+		HistorySyncing:       ui.NewSignal(false),
+		HistorySyncErr:       ui.NewSignal(""),
+		HistorySyncedAt:      ui.NewSignal(int64(0)),
+		FavoritesSyncing:     ui.NewSignal(false),
+		FavoritesSyncErr:     ui.NewSignal(""),
+		FavoritesSyncedAt:    ui.NewSignal(int64(0)),
+
+		SidebarID:        ui.NewSignal("home"),
+		Route:            ui.NewSignal(home),
+		History:          ui.NewSignalFunc([]domain.Route{home}, slices.Equal),
+		HistoryIdx:       ui.NewSignal(0),
+		SidebarCollapsed: ui.NewSignal(false),
+		InspectorOpen:    ui.NewSignal(false),
+		InspectorTab:     ui.NewSignal(0),
+		FullViewOpen:     ui.NewSignal(false),
+		FullViewTab:      ui.NewSignal(0),
+		OpenURLDialog:    ui.NewSignal(false),
+		OpenURLInput:     ui.NewSignal(""),
+
+		BrowseData:        ui.NewSignalFunc(domain.BrowseData{Title: "Home"}, nil),
+		BrowseLoading:     ui.NewSignal(false),
+		BrowseLoadingMore: ui.NewSignal(false),
+		BrowseHasMore:     ui.NewSignal(false),
+		BrowseErr:         ui.NewSignal(""),
+
+		SearchQuery:       ui.NewSignal(""),
+		SearchScope:       ui.NewSignal(0),
+		SearchResults:     ui.NewSignalFunc([]domain.Section{}, nil),
+		SearchLoading:     ui.NewSignal(false),
+		SearchLoadingMore: ui.NewSignal(false),
+		SearchErr:         ui.NewSignal(""),
+		SearchHasMore:     ui.NewSignal(false),
+		SearchSuggestions: ui.NewSignalFunc([]string{}, slices.Equal),
+		SearchSubmitted:   ui.NewSignal(""),
+
+		AlbumData:     ui.NewSignalFunc[*domain.AlbumDetail](nil, nil),
+		ArtistData:    ui.NewSignalFunc[*domain.ArtistDetail](nil, nil),
+		PlaylistData:  ui.NewSignalFunc[*domain.PlaylistDetail](nil, nil),
+		PodcastData:   ui.NewSignalFunc[*domain.PodcastDetail](nil, nil),
+		DetailLoading: ui.NewSignal(false),
+		DetailErr:     ui.NewSignal(""),
+
+		CurrentTrack: ui.NewSignalFunc[*domain.Track](nil, nil),
+		Playing:      ui.NewSignal(false),
+		Buffering:    ui.NewSignal(false),
+		PlayerErr:    ui.NewSignal(""),
+		PositionSec:  ui.NewSignal(0.0),
+		DurationSec:  ui.NewSignal(0.0),
+		Progress:     ui.NewSignal(0.0),
+		Volume:       ui.NewSignal(vol),
+		Muted:        ui.NewSignal(false),
+		Shuffle:      ui.NewSignal(initial.Shuffle),
+		Repeat:       ui.NewSignal(initial.Repeat),
+		Queue:        ui.NewSignalFunc([]domain.Track{}, nil),
+		QueueIndex:   ui.NewSignal(-1),
+		QueueLoading: ui.NewSignal(false),
+		Lyrics:       ui.NewSignalFunc(domain.LyricsData{}, nil),
+		LyricsState:  ui.NewSignalFunc(amlyrics.State{}, nil),
+
+		Favorites:       ui.NewSignalFunc(slices.Clone(initial.Favorites), nil),
+		Recent:          ui.NewSignalFunc(slices.Clone(initial.Recent), nil),
+		RecentSearches:  ui.NewSignalFunc(slices.Clone(initial.RecentSearches), slices.Equal),
+		LibraryFilter:   ui.NewSignal(""),
+		LibraryAlbums:   ui.NewSignalFunc([]domain.LibraryAlbum{}, nil),
+		LibraryArtists:  ui.NewSignalFunc([]domain.LibraryArtist{}, nil),
+		LibrarySongs:    ui.NewSignalFunc([]domain.Track{}, nil),
+		LibrarySyncing:  ui.NewSignal(false),
+		LibrarySyncErr:  ui.NewSignal(""),
+		LibrarySyncedAt: ui.NewSignal(int64(0)),
+
+		PlaylistsSectionOpen:      ui.NewSignal(true),
+		UserPlaylists:             ui.NewSignalFunc([]domain.PlaylistSummary{}, nil),
+		PlaylistsSyncing:          ui.NewSignal(false),
+		PlaylistsSyncErr:          ui.NewSignal(""),
+		PlaylistsSyncedAt:         ui.NewSignal(int64(0)),
+		PlaylistPickerOpen:        ui.NewSignal(false),
+		PlaylistPickerTrack:       ui.NewSignalFunc[*domain.Track](nil, nil),
+		PlaylistPickerSourceID:    ui.NewSignal(""),
+		PlaylistPickerSourceTitle: ui.NewSignal(""),
+		PlaylistPickerNewName:     ui.NewSignal(""),
+		PlaylistCreateOpen:        ui.NewSignal(false),
+		PlaylistCreateTitle:       ui.NewSignal(""),
+		PlaylistCreateDesc:        ui.NewSignal(""),
+		PlaylistEditOpen:          ui.NewSignal(false),
+		PlaylistEditID:            ui.NewSignal(""),
+		PlaylistEditTitle:         ui.NewSignal(""),
+		PlaylistEditDesc:          ui.NewSignal(""),
+		PlaylistEditConfirmDelete: ui.NewSignal(false),
+		PlaylistManageBusy:        ui.NewSignal(false),
+		PlaylistManageErr:         ui.NewSignal(""),
+
+		SettingsCategory:       ui.NewSignal(0),
+		Appearance:             ui.NewSignal(normalizeAppearance(initial.Appearance)),
+		LyricsBlur:             ui.NewSignal(!initial.DisableLyricsBlur),
+		LyricsShowTranslations: ui.NewSignal(!initial.HideLyricsTranslations),
+		LyricsProviderOrder:    ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
+		ArtworkCacheBytes:      ui.NewSignal(int64(0)),
+		LyricsCacheBytes:       ui.NewSignal(int64(0)),
+
+		IntegrationsStatus:       ui.NewSignal(""),
+		IntegrationsErr:          ui.NewSignal(""),
+		IntegrationsBusy:         ui.NewSignal(false),
+		SpotifyConnected:         ui.NewSignal(false),
+		SpotifyDisplayName:       ui.NewSignal(""),
+		SpotifySpDcInput:         ui.NewSignal(""),
+		SpotifyURLInput:          ui.NewSignal(""),
+		SpotifyPlaylists:         ui.NewSignalFunc([]spotify.PlaylistSummary{}, nil),
+		SpotifyActivePlaylist:    ui.NewSignalFunc[*spotify.PlaylistDetail](nil, nil),
+		SpotifyLoading:           ui.NewSignal(false),
+		SpotifyErr:               ui.NewSignal(""),
+		SpotifyImportBusy:        ui.NewSignal(false),
+		SpotifyImportProgress:    ui.NewSignal(""),
+		DiscordEnabled:           ui.NewSignal(defaultInteg.Discord.Enabled),
+		DiscordAppID:             ui.NewSignal(defaultInteg.Discord.AppID),
+		DiscordActivityType:      ui.NewSignal(defaultInteg.Discord.ActivityType),
+		DiscordStatusDisplayType: ui.NewSignal(defaultInteg.Discord.StatusDisplayType),
+		DiscordShowWhenPaused:    ui.NewSignal(defaultInteg.Discord.ShowWhenPaused),
+		DiscordShowListenButton:  ui.NewSignal(defaultInteg.Discord.ShowListenButton),
+		DiscordConnected:         ui.NewSignal(false),
+		DiscordLastErr:           ui.NewSignal(""),
+		LastFMEnabled:            ui.NewSignal(defaultInteg.LastFM.Enabled),
+		LastFMAPIKey:             ui.NewSignal(defaultInteg.LastFM.APIKey),
+		LastFMAPISecret:          ui.NewSignal(defaultInteg.LastFM.APISecret),
+		LastFMUsername:           ui.NewSignal(defaultInteg.LastFM.Username),
+		LastFMPolling:            ui.NewSignal(false),
+		ListenBrainzEnabled:      ui.NewSignal(defaultInteg.ListenBrainz.Enabled),
+		ListenBrainzToken:        ui.NewSignal(defaultInteg.ListenBrainz.Token),
+		ListenBrainzUsername:     ui.NewSignal(defaultInteg.ListenBrainz.Username),
+		ListenBrainzBaseURL:      ui.NewSignal(defaultInteg.ListenBrainz.BaseURL),
+		ScrobblePendingCount:     ui.NewSignal(0),
+	}
+
+	if eng != nil {
+		eng.SetCallbacks(
+			func(snap player.Snapshot) {
+				st.Post(func() { st.applySnapshot(snap) })
+			},
+			func(track domain.Track) {
+				st.Post(func() {
+					st.RecordRecent(track)
+					st.LoadLyricsForTrack(track)
+				})
+			},
+			func(vol float64, shuffle bool, repeat domain.RepeatMode) {
+				st.Post(func() { st.persistCurrent() })
+			},
+		)
+	}
+	return st
+}
+
+// SetPoster attaches the UI thread dispatcher (c.Post) and toast notifier.
+func (s *Store) SetPoster(post func(func()), toast func(string)) {
+	s.postMu.Lock()
+	s.postFn = post
+	s.toastFn = toast
+	s.postMu.Unlock()
+
+	if post != nil && s.Player != nil {
+		snap := s.Player.Snapshot()
+		post(func() { s.applySnapshot(snap) })
+	}
+}
+
+// SetWindow attaches the host application window used to anchor out-of-window flyout popovers.
+func (s *Store) SetWindow(w *mygo.Window) {
+	s.winMu.Lock()
+	s.win = w
+	s.winMu.Unlock()
+}
+
+// Window returns the attached host application window, if any.
+func (s *Store) Window() *mygo.Window {
+	s.winMu.RLock()
+	w := s.win
+	s.winMu.RUnlock()
+	return w
+}
+
+// Post dispatches fn onto the UI thread when a window is attached.
+func (s *Store) Post(fn func()) {
+	s.postMu.RLock()
+	p := s.postFn
+	s.postMu.RUnlock()
+	if p != nil {
+		p(fn)
+	}
+}
+
+// Toast displays a transient notification message when attached to a window.
+func (s *Store) Toast(msg string) {
+	s.postMu.RLock()
+	fn := s.toastFn
+	s.postMu.RUnlock()
+	if fn != nil {
+		fn(msg)
+	}
+}
+
+// CanBack reports reactively whether backward history navigation is available.
+func (s *Store) CanBack() bool {
+	return s.HistoryIdx.Get() > 0
+}
+
+// CanForward reports reactively whether forward history navigation is available.
+func (s *Store) CanForward() bool {
+	return s.HistoryIdx.Get()+1 < len(s.History.Get())
+}
+
+// GetCachedHome returns a previously fetched Home feed for params, if cached.
+func (s *Store) GetCachedHome(params string) (domain.BrowseData, bool) {
+	entry, ok := s.getCachedHomeEntry(params)
+	return entry.data, ok
+}
+
+// SetCachedHome stores a fetched Home feed for params in the in-memory cache.
+func (s *Store) SetCachedHome(params string, data domain.BrowseData) {
+	s.setCachedHomeEntry(params, data, nil)
+}
+
+func (s *Store) getCachedHomeEntry(params string) (cachedBrowse, bool) {
+	s.homeCacheMu.RLock()
+	entry, ok := s.homeCache[params]
+	s.homeCacheMu.RUnlock()
+	return entry, ok
+}
+
+const maxHomeCacheEntries = 3
+
+func (s *Store) setCachedHomeEntry(params string, data domain.BrowseData, cont *pages.PageContinuation) {
+	s.homeCacheMu.Lock()
+	if s.homeCache == nil {
+		s.homeCache = make(map[string]cachedBrowse)
+	}
+	if _, exists := s.homeCache[params]; exists {
+		s.homeCacheOrder = slices.DeleteFunc(s.homeCacheOrder, func(k string) bool { return k == params })
+	}
+	s.homeCache[params] = cachedBrowse{data: data, cont: cont}
+	s.homeCacheOrder = append(s.homeCacheOrder, params)
+	for len(s.homeCacheOrder) > maxHomeCacheEntries {
+		oldest := s.homeCacheOrder[0]
+		s.homeCacheOrder = s.homeCacheOrder[1:]
+		delete(s.homeCache, oldest)
+	}
+	s.homeCacheMu.Unlock()
+}
+
+// ClearHomeCache drops all cached Home feed pages so the next load fetches fresh content.
+func (s *Store) ClearHomeCache() {
+	s.homeCacheMu.Lock()
+	clear(s.homeCache)
+	s.homeCacheOrder = nil
+	s.homeCacheMu.Unlock()
+}
+
+// SetAuthStore attaches the encrypted session persistence store.
+func (s *Store) SetAuthStore(store *auth.Store) {
+	s.authMu.Lock()
+	s.AuthStore = store
+	s.authMu.Unlock()
+}
+
+// SetWebViewLoginFunc overrides the WebView sign-in launcher (primarily for tests).
+func (s *Store) SetWebViewLoginFunc(fn func(*mygo.Window, func(string), func(auth.WebViewLoginResult, error)) func()) {
+	s.authMu.Lock()
+	s.webViewLoginFn = fn
+	s.authMu.Unlock()
+}
+
+// SetBrowserReaders overrides kooky browser discovery and reading hooks (primarily for tests).
+func (s *Store) SetBrowserReaders(
+	discover func(context.Context) []domain.BrowserProfile,
+	read func(context.Context, string) (string, string, error),
+) {
+	s.authMu.Lock()
+	s.browserDiscoverFn = discover
+	s.browserReadFn = read
+	s.authMu.Unlock()
+}
+
+// SetCloseBrowserFunc overrides the background browser process closing helper (primarily for tests).
+func (s *Store) SetCloseBrowserFunc(fn func(context.Context, string, string) error) {
+	s.authMu.Lock()
+	s.closeBrowserFn = fn
+	s.authMu.Unlock()
+}
+
+// SetHistoryFetcher overrides the remote listening history fetcher (primarily for tests).
+func (s *Store) SetHistoryFetcher(fn func(context.Context) (ytmusic.HistoryPage, error)) {
+	s.historyMu.Lock()
+	s.historyFetchFn = fn
+	s.historyMu.Unlock()
+}
+
+// SetPlaylistsFetcher overrides the remote user playlist fetcher (primarily for tests).
+func (s *Store) SetPlaylistsFetcher(fn func(context.Context, string) ([]domain.PlaylistSummary, error)) {
+	s.playlistMu.Lock()
+	s.playlistFetchFn = fn
+	s.playlistMu.Unlock()
+}
+
+// SetLyricsFetcher overrides the am-lyrics multi-provider fetcher (primarily for tests).
+func (s *Store) SetLyricsFetcher(f *amlyrics.Fetcher) {
+	if f != nil {
+		f.SetProviderOrder(s.LyricsProviderOrder.Peek())
+	}
+	s.lyricsFetcherMu.Lock()
+	s.amLyricsFetcher = f
+	s.lyricsFetcherMu.Unlock()
+}
+
+func (s *Store) lyricsFetcher() *amlyrics.Fetcher {
+	s.lyricsFetcherMu.RLock()
+	f := s.amLyricsFetcher
+	s.lyricsFetcherMu.RUnlock()
+	return f
+}
+
+// ResolvedLyricsState returns the active am-lyrics State, seamlessly converting domain.LyricsData
+// when populated directly (such as in tests or fallback paths).
+func (s *Store) ResolvedLyricsState() amlyrics.State {
+	am := s.LyricsState.Get()
+	dom := s.Lyrics.Get()
+	if am.Loading || len(am.Sources) > 0 || am.Err != "" {
+		if am.VideoID == dom.VideoID || dom.VideoID == "" || (len(dom.Synced) == 0 && dom.Plain == "" && !dom.Loading) {
+			return am
+		}
+	}
+	if dom.Loading || len(dom.Synced) > 0 || dom.Plain != "" || dom.Err != "" {
+		return amlyrics.FromDomainLyrics(dom)
+	}
+	return am
+}
+
+// SwitchLyricsSource cycles to the next available lyrics provider result.
+func (s *Store) SwitchLyricsSource() {
+	cur := s.LyricsState.Peek()
+	if len(cur.Sources) < 2 {
+		return
+	}
+	cur.ActiveIndex = (cur.ActiveIndex + 1) % len(cur.Sources)
+	s.LyricsState.Set(cur)
+	if src := cur.Active(); src != nil {
+		s.Lyrics.Set(domainLyricsFromSource(cur.VideoID, src))
+	}
+}
+
+// OpenFullView opens Full View on the requested tab (0 = Lyrics, 1 = Up Next).
+func (s *Store) OpenFullView(tab int) {
+	if tab != 0 && tab != 1 {
+		tab = 0
+	}
+	s.FullViewTab.Set(tab)
+	s.FullViewOpen.Set(true)
+}
+
+// CloseFullView dismisses Full View mode.
+func (s *Store) CloseFullView() {
+	s.FullViewOpen.Set(false)
+}
+
+// ToggleFullView toggles Full View mode open or closed.
+func (s *Store) ToggleFullView() {
+	s.FullViewOpen.Set(!s.FullViewOpen.Peek())
+}
+
+// AnyDialogOpenPeek reports without reactive tracking whether any modal overlay is open.
+func (s *Store) AnyDialogOpenPeek() bool {
+	return s.OpenURLDialog.Peek() ||
+		s.AuthDialog.Peek() ||
+		s.PlaylistPickerOpen.Peek() ||
+		s.PlaylistCreateOpen.Peek() ||
+		s.PlaylistEditOpen.Peek()
+}
+
+// IsSignedIn reports reactively whether a YouTube Music account is active.
+func (s *Store) IsSignedIn() bool {
+	return s.Account.Get() != nil
+}
+
+// IsSignedInPeek reports without reactive tracking whether a YouTube Music account is active.
+func (s *Store) IsSignedInPeek() bool {
+	return s.Account.Peek() != nil
+}
+
+// IsFavorite reports reactively whether videoID is in the Favorites list.
+func (s *Store) IsFavorite(videoID string) bool {
+	if videoID == "" {
+		return false
+	}
+	for _, t := range s.Favorites.Get() {
+		if t.ID == videoID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsFavoritePeek checks Favorites without subscribing to reactive tracking.
+func (s *Store) IsFavoritePeek(videoID string) bool {
+	if videoID == "" {
+		return false
+	}
+	for _, t := range s.Favorites.Peek() {
+		if t.ID == videoID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) applySnapshot(snap player.Snapshot) {
+	s.CurrentTrack.Set(snap.Current)
+	s.Playing.Set(snap.Playing)
+	s.Buffering.Set(snap.Buffering)
+	s.PlayerErr.Set(snap.Error)
+	pos := snap.Position.Seconds()
+	dur := snap.Duration.Seconds()
+	s.PositionSec.Set(pos)
+	s.DurationSec.Set(dur)
+	if dur > 0 {
+		p := pos / dur
+		if p < 0 {
+			p = 0
+		} else if p > 1 {
+			p = 1
+		}
+		s.Progress.Set(p)
+	} else {
+		s.Progress.Set(0)
+	}
+	s.Volume.Set(snap.Volume)
+	s.Muted.Set(snap.Muted)
+	s.Shuffle.Set(snap.Shuffle)
+	s.Repeat.Set(snap.Repeat)
+	s.Queue.Set(slices.Clone(snap.Queue))
+	s.QueueIndex.Set(snap.QueueIndex)
+	s.QueueLoading.Set(snap.QueueLoading)
+	s.forwardPlaybackToIntegrations(snap)
+}
+
+func (s *Store) persistCurrent() {
+	if s.Storage == nil {
+		return
+	}
+	snap := domain.LibrarySnapshot{
+		Favorites:              slices.Clone(s.Favorites.Peek()),
+		Recent:                 slices.Clone(s.Recent.Peek()),
+		RecentSearches:         slices.Clone(s.RecentSearches.Peek()),
+		Volume:                 s.Volume.Peek(),
+		Shuffle:                s.Shuffle.Peek(),
+		Repeat:                 s.Repeat.Peek(),
+		Appearance:             normalizeAppearance(s.Appearance.Peek()),
+		DisableLyricsBlur:      !s.LyricsBlur.Peek(),
+		HideLyricsTranslations: !s.LyricsShowTranslations.Peek(),
+		LyricsProviderOrder:    slices.Clone(s.LyricsProviderOrder.Peek()),
+	}
+	s.Storage.SaveAsync(snap)
+}

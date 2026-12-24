@@ -1,0 +1,1067 @@
+package player
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/miukyo/innertubex/extraction"
+	"github.com/miukyo/innertubex/pages"
+
+	"takt/internal/domain"
+)
+
+func TestRangeReaderChunkedAndSeek(t *testing.T) {
+	payload := make([]byte, 300*1024)
+	for i := range payload {
+		payload[i] = byte(i % 251)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		rng := r.Header.Get("Range")
+		if !strings.HasPrefix(rng, "bytes=") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+			return
+		}
+		parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		end, _ := strconv.ParseInt(parts[1], 10, 64)
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer srv.Close()
+
+	cl := int64(len(payload))
+	stream := &extraction.ExtractedStream{
+		AudioURL:            srv.URL + "/videoplayback",
+		ContentLengthBytes:  &cl,
+		RangeChunkSizeBytes: 128 * 1024,
+	}
+	rr, err := newRangeReaderWithPolicy(context.Background(), srv.Client(), stream, func(string) bool { return true })
+	if err != nil {
+		t.Fatalf("newRangeReaderWithPolicy: %v", err)
+	}
+	defer rr.Close()
+
+	size, err := rr.Seek(0, io.SeekEnd)
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("SeekEnd = %d, %v; want %d", size, err, len(payload))
+	}
+
+	// Out-of-order read near end.
+	tail := make([]byte, 1024)
+	n, err := rr.ReadAt(tail, int64(len(payload)-1024))
+	if err != nil || n != 1024 || !bytes.Equal(tail, payload[len(payload)-1024:]) {
+		t.Fatalf("ReadAt tail mismatch: n=%d err=%v", n, err)
+	}
+
+	// Cached read from chunk 0 should succeed accurately.
+	head := make([]byte, 512)
+	n, err = rr.ReadAt(head, 0)
+	if err != nil || n != 512 || !bytes.Equal(head, payload[:512]) {
+		t.Fatalf("ReadAt head mismatch: n=%d err=%v", n, err)
+	}
+}
+
+func TestRangeReader200Fallback(t *testing.T) {
+	payload := []byte("hello streaming world without range support")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	stream := &extraction.ExtractedStream{AudioURL: srv.URL + "/videoplayback"}
+	rr, err := newRangeReaderWithPolicy(context.Background(), srv.Client(), stream, func(string) bool { return true })
+	if err != nil {
+		t.Fatalf("fallback failed: %v", err)
+	}
+	defer rr.Close()
+
+	got, err := io.ReadAll(rr)
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("got=%q err=%v; want %q", got, err, payload)
+	}
+}
+
+func TestStreamBufferIncrementalAndClose(t *testing.T) {
+	pr, pw := io.Pipe()
+	sb := NewStreamBuffer(context.Background(), pr, 0)
+
+	go func() {
+		_, _ = pw.Write([]byte("first-"))
+		time.Sleep(15 * time.Millisecond)
+		_, _ = pw.Write([]byte("second"))
+		_ = pw.Close()
+	}()
+
+	buf := make([]byte, 12)
+	n, err := sb.ReadAt(buf, 0)
+	if err != nil || n != 12 || string(buf) != "first-second" {
+		t.Fatalf("ReadAt got n=%d data=%q err=%v", n, buf[:n], err)
+	}
+	// Wait for pump to observe io.EOF before checking SeekEnd.
+	if _, eofErr := sb.ReadAt(make([]byte, 1), 12); eofErr != io.EOF {
+		t.Fatalf("expected io.EOF past end, got %v", eofErr)
+	}
+	end, _ := sb.Seek(0, io.SeekEnd)
+	if end != 12 {
+		t.Fatalf("SeekEnd after EOF = %d, want 12", end)
+	}
+	_ = sb.Close()
+
+	// Closing must unblock waiting ReadAt callers.
+	pr2, pw2 := io.Pipe()
+	sb2 := NewStreamBuffer(context.Background(), pr2, 0)
+	done := make(chan error, 1)
+	go func() {
+		_, rErr := sb2.ReadAt(make([]byte, 8), 0)
+		done <- rErr
+	}()
+	time.Sleep(15 * time.Millisecond)
+	_ = sb2.Close()
+	_ = pw2.Close()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error after Close")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ReadAt hung after Close")
+	}
+}
+
+func TestEngineQueueAndRepeat(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	tracks := []domain.Track{
+		{ID: "t1", Title: "One"},
+		{ID: "t2", Title: "Two"},
+		{ID: "t3", Title: "Three"},
+	}
+	eng.mu.Lock()
+	eng.queue = tracks
+	eng.index = 0
+	eng.mu.Unlock()
+
+	eng.EnqueueNext(domain.Track{ID: "t1b", Title: "One-B"})
+	snap := eng.Snapshot()
+	if len(snap.Queue) != 4 || snap.Queue[1].ID != "t1b" {
+		t.Fatalf("unexpected queue after EnqueueNext: %+v", snap.Queue)
+	}
+
+	eng.EnqueueEnd(domain.Track{ID: "t4", Title: "Four"})
+	if got := eng.Snapshot().Queue; len(got) != 5 || got[4].ID != "t4" {
+		t.Fatalf("unexpected queue after EnqueueEnd: %+v", got)
+	}
+
+	eng.RemoveFromQueue(1)
+	if got := eng.Snapshot().Queue; len(got) != 4 || got[1].ID != "t2" {
+		t.Fatalf("unexpected queue after RemoveFromQueue: %+v", got)
+	}
+
+	// Repeat cycling: Off -> All -> One -> Off.
+	if eng.Snapshot().Repeat != domain.RepeatOff {
+		t.Fatalf("expected RepeatOff")
+	}
+	eng.CycleRepeat()
+	if eng.Snapshot().Repeat != domain.RepeatAll {
+		t.Fatalf("expected RepeatAll")
+	}
+	eng.CycleRepeat()
+	if eng.Snapshot().Repeat != domain.RepeatOne {
+		t.Fatalf("expected RepeatOne")
+	}
+	if idx, ok := eng.pickNextIndex(true); !ok || idx != 0 {
+		t.Fatalf("RepeatOne should stay on index 0, got %d %v", idx, ok)
+	}
+	eng.CycleRepeat()
+	if eng.Snapshot().Repeat != domain.RepeatOff {
+		t.Fatalf("expected RepeatOff")
+	}
+
+	eng.ClearUpcoming()
+	if len(eng.Snapshot().Queue) != 1 {
+		t.Fatalf("expected 1 track after ClearUpcoming, got %d", len(eng.Snapshot().Queue))
+	}
+}
+
+func TestRangeReaderMultiChunkCDNReset(t *testing.T) {
+	const total = 2600 * 1024 // >2.5 MB (~2.7 min at 128 kbps)
+	const chunk = 512 * 1024
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) % 251)
+	}
+
+	var failedOnce atomic.Bool
+	var usedCDN2 atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		end, _ := strconv.ParseInt(parts[1], 10, 64)
+		if end >= int64(len(payload)) {
+			end = int64(len(payload)) - 1
+		}
+		switch r.URL.Path {
+		case "/base/videoplayback":
+			target := "/cdn1/videoplayback"
+			if failedOnce.Load() {
+				target = "/cdn2/videoplayback"
+			}
+			w.Header().Set("Location", target)
+			w.WriteHeader(http.StatusFound)
+		case "/cdn1/videoplayback":
+			if start >= 2*chunk {
+				failedOnce.Store(true)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		case "/cdn2/videoplayback":
+			usedCDN2.Store(true)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cl := int64(len(payload))
+	stream := &extraction.ExtractedStream{
+		AudioURL:            srv.URL + "/base/videoplayback",
+		ContentLengthBytes:  &cl,
+		RangeChunkSizeBytes: 1024 * 1024, // must be clamped to 512 KB
+	}
+	rr, err := newRangeReaderWithPolicy(context.Background(), srv.Client(), stream, func(string) bool { return true })
+	if err != nil {
+		t.Fatalf("newRangeReaderWithPolicy: %v", err)
+	}
+	defer rr.Close()
+
+	if rr.chunkSize != 512*1024 {
+		t.Fatalf("chunkSize = %d, want %d", rr.chunkSize, 512*1024)
+	}
+
+	got, err := io.ReadAll(rr)
+	if err != nil {
+		t.Fatalf("ReadAll failed: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("stream bytes mismatch: got %d bytes, want %d", len(got), len(payload))
+	}
+	if !failedOnce.Load() || !usedCDN2.Load() {
+		t.Fatalf("expected CDN1 403 -> baseURL -> CDN2 reset (failedOnce=%v usedCDN2=%v)", failedOnce.Load(), usedCDN2.Load())
+	}
+	if rr.Err() != nil {
+		t.Fatalf("expected nil Err after recovery, got %v", rr.Err())
+	}
+}
+
+func TestRangeReaderRejects200OnLaterChunkAndCompletesShort206(t *testing.T) {
+	const chunk = 128 * 1024
+	const total = 2 * chunk
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte(i % 253)
+	}
+
+	t.Run("rejects 200 on chunk 1", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			if strings.HasPrefix(rng, "bytes=0-") {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", chunk-1, total))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[:chunk])
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload)
+		}))
+		defer srv.Close()
+
+		cl := int64(total)
+		stream := &extraction.ExtractedStream{
+			AudioURL:            srv.URL + "/videoplayback",
+			ContentLengthBytes:  &cl,
+			RangeChunkSizeBytes: chunk,
+		}
+		rr, err := newRangeReaderWithPolicy(context.Background(), srv.Client(), stream, func(string) bool { return true })
+		if err != nil {
+			t.Fatalf("newRangeReaderWithPolicy: %v", err)
+		}
+		defer rr.Close()
+
+		buf := make([]byte, 64)
+		_, err = rr.ReadAt(buf, chunk)
+		var se *HTTPStatusError
+		if !errors.As(err, &se) || se.StatusCode != http.StatusOK {
+			t.Fatalf("ReadAt chunk 1 err = %v, want *HTTPStatusError{200}", err)
+		}
+		if !errors.As(rr.Err(), &se) || se.StatusCode != http.StatusOK {
+			t.Fatalf("rr.Err() = %v, want *HTTPStatusError{200}", rr.Err())
+		}
+	})
+
+	t.Run("completes short 206 read", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+			start, _ := strconv.ParseInt(parts[0], 10, 64)
+			end, _ := strconv.ParseInt(parts[1], 10, 64)
+			if end >= total {
+				end = total - 1
+			}
+			// Return only the first half when chunk 1 starts at its boundary.
+			if start == chunk {
+				half := start + chunk/2 - 1
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, half, total))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[start : half+1])
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[start : end+1])
+		}))
+		defer srv.Close()
+
+		cl := int64(total)
+		stream := &extraction.ExtractedStream{
+			AudioURL:            srv.URL + "/videoplayback",
+			ContentLengthBytes:  &cl,
+			RangeChunkSizeBytes: chunk,
+		}
+		rr, err := newRangeReaderWithPolicy(context.Background(), srv.Client(), stream, func(string) bool { return true })
+		if err != nil {
+			t.Fatalf("newRangeReaderWithPolicy: %v", err)
+		}
+		defer rr.Close()
+
+		got, err := io.ReadAll(rr)
+		if err != nil {
+			t.Fatalf("ReadAll failed on short 206: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("short 206 bytes mismatch: got %d, want %d", len(got), len(payload))
+		}
+	})
+}
+
+func TestStreamBufferSurfacesError(t *testing.T) {
+	boom := errors.New("upstream attestation failed")
+	pr, pw := io.Pipe()
+	sb := NewStreamBuffer(context.Background(), pr, 1024)
+	defer sb.Close()
+
+	go func() {
+		_, _ = pw.Write([]byte("abcd"))
+		_ = pw.CloseWithError(boom)
+	}()
+
+	buf := make([]byte, 8)
+	n, err := sb.ReadAt(buf, 0)
+	if n != 4 || string(buf[:n]) != "abcd" || !errors.Is(err, boom) {
+		t.Fatalf("ReadAt got n=%d data=%q err=%v; want n=4 abcd boom", n, buf[:n], err)
+	}
+	if !errors.Is(sb.Err(), boom) {
+		t.Fatalf("sb.Err() = %v, want %v", sb.Err(), boom)
+	}
+}
+
+func TestEngineAutoUpNextThresholdPaginationAndReseed(t *testing.T) {
+	type fetchCall struct {
+		seed       string
+		playlistID string
+		token      string
+	}
+	waitLen := func(eng *Engine, want int) []domain.Track {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := eng.Snapshot()
+			if len(snap.Queue) == want && !snap.QueueLoading {
+				return snap.Queue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		snap := eng.Snapshot()
+		t.Fatalf("timed out waiting for queue len=%d loading=false; got len=%d loading=%v", want, len(snap.Queue), snap.QueueLoading)
+		return nil
+	}
+
+	var mu sync.Mutex
+	var calls []fetchCall
+	cont1 := &pages.PageContinuation{Token: "tok-1", VisitorData: "v1"}
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	eng.mu.Lock()
+	eng.upNextCooldown = time.Millisecond
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		tok := ""
+		if cont != nil {
+			tok = cont.Token
+		}
+		mu.Lock()
+		calls = append(calls, fetchCall{seed: seedVideoID, playlistID: playlistID, token: tok})
+		callNum := len(calls)
+		mu.Unlock()
+
+		switch callNum {
+		case 1:
+			// Initial fetch from tail t5 returns duplicate t5 plus t6, t7, t8 and continuation tok-1.
+			return upNextPage{
+				PlaylistID: "RDAMVMt5",
+				Tracks: []domain.Track{
+					{ID: "t5", Title: "Dup 5"},
+					{ID: "t6", Title: "Six"},
+					{ID: "t7", Title: "Seven"},
+					{ID: "t8", Title: "Eight"},
+				},
+				Continuation: cont1,
+			}, nil
+		case 2:
+			// Paginated continuation returns t9, t10, t11, t12 and nil continuation (exhausted).
+			return upNextPage{
+				PlaylistID: "RDAMVMt5",
+				Tracks: []domain.Track{
+					{ID: "t9", Title: "Nine"},
+					{ID: "t10", Title: "Ten"},
+					{ID: "t11", Title: "Eleven"},
+					{ID: "t12", Title: "Twelve"},
+				},
+				Continuation: nil,
+			}, nil
+		case 3:
+			// Re-seed from t12 when continuation is exhausted.
+			return upNextPage{
+				PlaylistID: "RDAMVMt12",
+				Tracks: []domain.Track{
+					{ID: "t13", Title: "Thirteen"},
+					{ID: "t14", Title: "Fourteen"},
+				},
+			}, nil
+		default:
+			return upNextPage{}, nil
+		}
+	}
+	eng.mu.Unlock()
+
+	// 5 tracks at index 0 -> remaining = 4 -> must NOT fetch yet.
+	seed := []domain.Track{
+		{ID: "t1", Title: "One"},
+		{ID: "t2", Title: "Two"},
+		{ID: "t3", Title: "Three"},
+		{ID: "t4", Title: "Four"},
+		{ID: "t5", Title: "Five"},
+	}
+	eng.PlayTracks(seed, 0, false)
+	time.Sleep(30 * time.Millisecond)
+	mu.Lock()
+	gotCalls := len(calls)
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("expected 0 fetches with 4 remaining, got %d", gotCalls)
+	}
+
+	// Jump to index 1 -> remaining = 3 -> triggers fetch #1 (seed t5, no token).
+	eng.JumpToQueueIndex(1)
+	q := waitLen(eng, 8)
+	if q[5].ID != "t6" || q[7].ID != "t8" {
+		t.Fatalf("unexpected tracks after fetch #1: %+v", q[5:])
+	}
+	mu.Lock()
+	if len(calls) != 1 || calls[0].seed != "t5" || calls[0].token != "" {
+		t.Fatalf("unexpected fetch #1 call: %+v", calls)
+	}
+	mu.Unlock()
+
+	// Jump to len-4 = index 4 -> remaining = 3 -> triggers fetch #2 using tok-1 & RDAMVMt5.
+	eng.JumpToQueueIndex(4)
+	q = waitLen(eng, 12)
+	if q[8].ID != "t9" || q[11].ID != "t12" {
+		t.Fatalf("unexpected tracks after fetch #2: %+v", q[8:])
+	}
+	mu.Lock()
+	if len(calls) != 2 || calls[1].token != "tok-1" || calls[1].playlistID != "RDAMVMt5" {
+		t.Fatalf("unexpected fetch #2 call: %+v", calls)
+	}
+	mu.Unlock()
+
+	// Jump to len-4 = index 8 -> remaining = 3 -> continuation is nil, re-seeds from tail t12.
+	eng.JumpToQueueIndex(8)
+	q = waitLen(eng, 14)
+	if q[12].ID != "t13" || q[13].ID != "t14" {
+		t.Fatalf("unexpected tracks after fetch #3: %+v", q[12:])
+	}
+	mu.Lock()
+	if len(calls) != 3 || calls[2].seed != "t12" || calls[2].token != "" {
+		t.Fatalf("unexpected fetch #3 call: %+v", calls)
+	}
+	mu.Unlock()
+
+	// RemoveFromQueue dropping remaining from 4 -> 3 triggers fetch.
+	var removeTriggered atomic.Bool
+	eng.mu.Lock()
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		removeTriggered.Store(true)
+		return upNextPage{Tracks: []domain.Track{{ID: "r1", Title: "Removed Fill"}}}, nil
+	}
+	eng.queue = []domain.Track{
+		{ID: "a1", Title: "A1"},
+		{ID: "a2", Title: "A2"},
+		{ID: "a3", Title: "A3"},
+		{ID: "a4", Title: "A4"},
+		{ID: "a5", Title: "A5"},
+	}
+	eng.index = 0
+	eng.upNextEnabled = true
+	eng.upNextCont = nil
+	eng.upNextLastFail = time.Time{}
+	eng.mu.Unlock()
+
+	eng.RemoveFromQueue(4)
+	_ = waitLen(eng, 5)
+	if !removeTriggered.Load() {
+		t.Fatal("expected RemoveFromQueue dropping remaining to 3 to trigger Up Next fetch")
+	}
+
+	// ClearUpcoming cancels in-flight fetch and disables auto-fill.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	eng.mu.Lock()
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return upNextPage{}, ctx.Err()
+		case <-release:
+			return upNextPage{Tracks: []domain.Track{{ID: "stale", Title: "Stale"}}}, nil
+		}
+	}
+	eng.upNextEnabled = true
+	eng.upNextCont = nil
+	eng.upNextLastFail = time.Time{}
+	eng.mu.Unlock()
+
+	eng.JumpToQueueIndex(1)
+	<-started
+	eng.ClearUpcoming()
+	close(release)
+	time.Sleep(25 * time.Millisecond)
+	snap := eng.Snapshot()
+	if len(snap.Queue) != 2 || snap.Queue[1].ID != "a2" || snap.QueueLoading {
+		t.Fatalf("expected ClearUpcoming at index 1 to keep 2 tracks (a1, a2) and cancel fetch, got len=%d loading=%v queue=%+v", len(snap.Queue), snap.QueueLoading, snap.Queue)
+	}
+
+	// Replacing queue via PlayTracks while a fetch is in flight discards the stale result.
+	staleStarted := make(chan struct{})
+	staleRelease := make(chan struct{})
+	var genCall atomic.Int32
+	eng.mu.Lock()
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		if genCall.Add(1) == 1 {
+			close(staleStarted)
+			<-staleRelease
+			return upNextPage{Tracks: []domain.Track{{ID: "bad-stale", Title: "Bad Stale"}}}, nil
+		}
+		return upNextPage{}, nil
+	}
+	eng.mu.Unlock()
+
+	eng.PlayTrack(domain.Track{ID: "first", Title: "First"}, true)
+	<-staleStarted
+	eng.PlayTracks([]domain.Track{
+		{ID: "n1", Title: "N1"},
+		{ID: "n2", Title: "N2"},
+		{ID: "n3", Title: "N3"},
+		{ID: "n4", Title: "N4"},
+		{ID: "n5", Title: "N5"},
+	}, 0, false)
+	close(staleRelease)
+	time.Sleep(30 * time.Millisecond)
+	snap = eng.Snapshot()
+	if len(snap.Queue) != 5 || snap.Queue[0].ID != "n1" {
+		t.Fatalf("expected stale fetch discarded after PlayTracks, got %+v", snap.Queue)
+	}
+}
+
+func TestEngineUpNextSkippedWhenLoopActive(t *testing.T) {
+	waitQueue := func(eng *Engine, want int) []domain.Track {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := eng.Snapshot()
+			if len(snap.Queue) == want && !snap.QueueLoading {
+				return snap.Queue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		snap := eng.Snapshot()
+		t.Fatalf("timed out waiting for queue len=%d loading=false; got len=%d loading=%v", want, len(snap.Queue), snap.QueueLoading)
+		return nil
+	}
+
+	var calls atomic.Int32
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7, Repeat: domain.RepeatAll})
+	defer eng.Close()
+
+	eng.mu.Lock()
+	eng.upNextCooldown = time.Millisecond
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		calls.Add(1)
+		return upNextPage{Tracks: []domain.Track{{ID: "u1", Title: "Up 1"}, {ID: "u2", Title: "Up 2"}}}, nil
+	}
+	eng.mu.Unlock()
+
+	seed := []domain.Track{
+		{ID: "t1", Title: "One"},
+		{ID: "t2", Title: "Two"},
+		{ID: "t3", Title: "Three"},
+		{ID: "t4", Title: "Four"},
+	}
+
+	// RepeatAll skips Up Next across all triggers.
+	eng.PlayTrack(seed[0], true)
+	eng.PlayTracks(seed, 0, false)
+	eng.JumpToQueueIndex(1)
+	eng.RemoveFromQueue(3)
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected 0 Up Next fetches under RepeatAll, got %d", got)
+	}
+
+	// RepeatOne skips Up Next across all triggers.
+	eng.CycleRepeat()
+	if eng.Snapshot().Repeat != domain.RepeatOne {
+		t.Fatalf("expected RepeatOne, got %v", eng.Snapshot().Repeat)
+	}
+	eng.PlayTrack(seed[0], true)
+	eng.PlayTracks(seed, 0, false)
+	eng.JumpToQueueIndex(1)
+	eng.RemoveFromQueue(3)
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected 0 Up Next fetches under RepeatOne, got %d", got)
+	}
+
+	// Cycling from RepeatOne -> RepeatOff when remaining <= 3 resumes Up Next immediately.
+	eng.CycleRepeat()
+	if eng.Snapshot().Repeat != domain.RepeatOff {
+		t.Fatalf("expected RepeatOff, got %v", eng.Snapshot().Repeat)
+	}
+	_ = waitQueue(eng, 5)
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 fetch after cycling back to RepeatOff, got %d", calls.Load())
+	}
+
+	// Cycling RepeatOff -> RepeatAll cancels an in-flight Up Next fetch cleanly.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	eng.mu.Lock()
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return upNextPage{}, ctx.Err()
+		case <-release:
+			return upNextPage{Tracks: []domain.Track{{ID: "late", Title: "Late"}}}, nil
+		}
+	}
+	eng.upNextEnabled = true
+	eng.upNextCont = nil
+	eng.upNextLastFail = time.Time{}
+	eng.mu.Unlock()
+
+	eng.PlayTrack(domain.Track{ID: "solo", Title: "Solo"}, true)
+	<-started
+	eng.CycleRepeat() // RepeatOff -> RepeatAll
+	close(release)
+	time.Sleep(30 * time.Millisecond)
+	snap := eng.Snapshot()
+	if snap.Repeat != domain.RepeatAll || snap.QueueLoading || len(snap.Queue) != 1 {
+		t.Fatalf("expected cancelled Up Next on RepeatAll; repeat=%v loading=%v queue=%+v", snap.Repeat, snap.QueueLoading, snap.Queue)
+	}
+}
+
+func TestEngineShufflePreservesUnplayedTracksAndOrder(t *testing.T) {
+	trackIDs := func(tracks []domain.Track) []string {
+		out := make([]string, len(tracks))
+		for i, tr := range tracks {
+			out[i] = tr.ID
+		}
+		return out
+	}
+
+	makeTracks := func(n int) []domain.Track {
+		out := make([]domain.Track, n)
+		for i := range out {
+			out[i] = domain.Track{
+				ID:    fmt.Sprintf("t%d", i+1),
+				Title: fmt.Sprintf("Track %d", i+1),
+			}
+		}
+		return out
+	}
+
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	// 1. ToggleShuffle ON keeps index 0, visibly reorders Queue[1:], Next() steps sequentially visiting every track once, Prev() walks history.
+	orig := makeTracks(7)
+	eng.PlayTracks(orig, 0, false)
+	eng.ToggleShuffle()
+	snap := eng.Snapshot()
+	if !snap.Shuffle || snap.QueueIndex != 0 || snap.Queue[0].ID != "t1" {
+		t.Fatalf("unexpected state after ToggleShuffle ON: shuffle=%v idx=%d cur=%s", snap.Shuffle, snap.QueueIndex, snap.Queue[0].ID)
+	}
+	origRem := trackIDs(orig[1:])
+	shufOrder := trackIDs(snap.Queue)
+	shufRem := slices.Clone(shufOrder[1:])
+	if slices.Equal(shufRem, origRem) {
+		t.Fatalf("expected Queue[1:] visibly reordered when shuffling ON, got %v", shufRem)
+	}
+	sortedOrigRem := slices.Clone(origRem)
+	sortedShufRem := slices.Clone(shufRem)
+	slices.Sort(sortedOrigRem)
+	slices.Sort(sortedShufRem)
+	if !slices.Equal(sortedOrigRem, sortedShufRem) {
+		t.Fatalf("shuffled Queue[1:] lost/altered tracks: got %v want set %v", shufRem, origRem)
+	}
+
+	visited := []string{snap.Current.ID}
+	for step := 1; step < len(orig); step++ {
+		eng.Next()
+		cur := eng.Snapshot()
+		if cur.QueueIndex != step {
+			t.Fatalf("step %d: QueueIndex = %d, want %d", step, cur.QueueIndex, step)
+		}
+		if cur.Current.ID != shufOrder[step] {
+			t.Fatalf("step %d: current = %s, want %s", step, cur.Current.ID, shufOrder[step])
+		}
+		// Remaining tracks must match the exact remaining slice in displayed order.
+		if !slices.Equal(trackIDs(cur.Queue[step+1:]), shufOrder[step+1:]) {
+			t.Fatalf("step %d: remaining queue altered: got %v want %v", step, trackIDs(cur.Queue[step+1:]), shufOrder[step+1:])
+		}
+		visited = append(visited, cur.Current.ID)
+	}
+	if !slices.Equal(visited, shufOrder) {
+		t.Fatalf("visited order %v != displayed shuffle order %v", visited, shufOrder)
+	}
+	// Prev walks back through exact shuffled history.
+	for step := len(orig) - 2; step >= 0; step-- {
+		eng.Prev()
+		cur := eng.Snapshot()
+		if cur.QueueIndex != step || cur.Current.ID != shufOrder[step] {
+			t.Fatalf("Prev to %d: got idx=%d id=%s, want %s", step, cur.QueueIndex, cur.Current.ID, shufOrder[step])
+		}
+	}
+
+	// 2. ToggleShuffle OFF mid-queue preserves Queue[:index+1] and restores Queue[index+1:] to original relative order.
+	eng.PlayTracks(orig, 0, false)
+	eng.ToggleShuffle()
+	shufSnap := eng.Snapshot()
+	eng.Next()
+	eng.Next()
+	mid := eng.Snapshot() // index 2
+	playedPrefix := trackIDs(mid.Queue[:3])
+	eng.ToggleShuffle()
+	restored := eng.Snapshot()
+	if restored.Shuffle || restored.QueueIndex != 2 {
+		t.Fatalf("expected Shuffle=false idx=2, got shuffle=%v idx=%d", restored.Shuffle, restored.QueueIndex)
+	}
+	if !slices.Equal(trackIDs(restored.Queue[:3]), playedPrefix) {
+		t.Fatalf("expected played prefix %v preserved, got %v", playedPrefix, trackIDs(restored.Queue[:3]))
+	}
+	var wantRem []string
+	playedSet := map[string]bool{}
+	for _, id := range playedPrefix {
+		playedSet[id] = true
+	}
+	for _, tr := range orig {
+		if !playedSet[tr.ID] {
+			wantRem = append(wantRem, tr.ID)
+		}
+	}
+	if !slices.Equal(trackIDs(restored.Queue[3:]), wantRem) {
+		t.Fatalf("unshuffle remaining = %v, want %v (from shuffled %v)", trackIDs(restored.Queue[3:]), wantRem, trackIDs(shufSnap.Queue))
+	}
+
+	// 3. PlayTracks(..., shuffle=true) follows displayed Queue[1:] and unshuffles cleanly.
+	eng.PlayTracks(orig, 0, true)
+	ps := eng.Snapshot()
+	psOrder := trackIDs(ps.Queue)
+	eng.Next()
+	if got := eng.Snapshot(); got.QueueIndex != 1 || got.Current.ID != psOrder[1] {
+		t.Fatalf("PlayTracks(shuffle=true) Next got idx=%d id=%s, want 1 %s", got.QueueIndex, got.Current.ID, psOrder[1])
+	}
+	eng.ToggleShuffle()
+	psRestored := eng.Snapshot()
+	wantPSRem := make([]string, 0, len(orig)-2)
+	for _, tr := range orig {
+		if tr.ID != psOrder[0] && tr.ID != psOrder[1] {
+			wantPSRem = append(wantPSRem, tr.ID)
+		}
+	}
+	if !slices.Equal(trackIDs(psRestored.Queue[2:]), wantPSRem) {
+		t.Fatalf("PlayTracks unshuffle remaining = %v, want %v", trackIDs(psRestored.Queue[2:]), wantPSRem)
+	}
+
+	// 4. RepeatAll + Shuffle wraps to index 0 with reshuffled queue avoiding immediate repeat of last song.
+	eng.PlayTracks(orig, 0, true)
+	eng.CycleRepeat() // RepeatAll
+	eng.JumpToQueueIndex(len(orig) - 1)
+	lastID := eng.Snapshot().Current.ID
+	eng.Next()
+	wrapped := eng.Snapshot()
+	if wrapped.QueueIndex != 0 {
+		t.Fatalf("RepeatAll wrap QueueIndex = %d, want 0", wrapped.QueueIndex)
+	}
+	if wrapped.Current.ID == lastID {
+		t.Fatalf("RepeatAll + Shuffle repeated last track %s immediately on wrap", lastID)
+	}
+
+	// 5. EnqueueNext while shuffled plays immediately on Next(), and RemoveFromQueue keeps unshuffle intact.
+	eng.CycleRepeat() // RepeatOne
+	eng.CycleRepeat() // RepeatOff
+	eng.PlayTracks(orig[:5], 0, true)
+	enq := domain.Track{ID: "inserted", Title: "Inserted"}
+	eng.EnqueueNext(enq)
+	if got := eng.Snapshot().Queue[1].ID; got != "inserted" {
+		t.Fatalf("expected EnqueueNext at index 1, got %s", got)
+	}
+	removedID := eng.Snapshot().Queue[2].ID
+	eng.RemoveFromQueue(2)
+	eng.Next()
+	if got := eng.Snapshot(); got.QueueIndex != 1 || got.Current.ID != "inserted" {
+		t.Fatalf("expected Next() to play EnqueueNext track, got idx=%d id=%s", got.QueueIndex, got.Current.ID)
+	}
+	eng.ToggleShuffle()
+	afterUnshuf := eng.Snapshot()
+	firstID := afterUnshuf.Queue[0].ID
+	var wantAfter []string
+	for _, tr := range orig[:5] {
+		if tr.ID != firstID && tr.ID != removedID {
+			wantAfter = append(wantAfter, tr.ID)
+		}
+	}
+	if !slices.Equal(trackIDs(afterUnshuf.Queue[2:]), wantAfter) {
+		t.Fatalf("after EnqueueNext+RemoveFromQueue unshuffle remaining = %v, want %v", trackIDs(afterUnshuf.Queue[2:]), wantAfter)
+	}
+}
+
+type fakeHistoryReporter struct {
+	mu        sync.Mutex
+	authed    bool
+	resolved  int
+	events    []string
+	starts    []float64
+	watchtime []struct {
+		start float64
+		end   float64
+		cur   float64
+		rt    float64
+		final bool
+		state string
+	}
+	resolveTracking *extraction.PlaybackTrackingData
+}
+
+func (f *fakeHistoryReporter) IsAuthenticated() bool { return f.authed }
+
+func (f *fakeHistoryReporter) ResolvePlaybackTracking(_ context.Context, _ string, _ string, _ *extraction.ExtractedStream) (*extraction.PlaybackTrackingData, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resolved++
+	f.events = append(f.events, "resolve")
+	return f.resolveTracking, nil
+}
+
+func (f *fakeHistoryReporter) ReportPlaybackStart(_ context.Context, _ *extraction.PlaybackTrackingData, _ string, _ int, posSec float64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "start")
+	f.starts = append(f.starts, posSec)
+	return nil
+}
+
+func (f *fakeHistoryReporter) ReportWatchtime(_ context.Context, _ *extraction.PlaybackTrackingData, startSec, endSec, currentSec, rtSec float64, _ int, final bool) error {
+	return f.ReportWatchtimeWithState(context.Background(), nil, startSec, endSec, currentSec, rtSec, 0, final, "")
+}
+
+func (f *fakeHistoryReporter) ReportWatchtimeWithState(_ context.Context, _ *extraction.PlaybackTrackingData, startSec, endSec, currentSec, rtSec float64, _ int, final bool, state string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.events = append(f.events, "watchtime")
+	f.watchtime = append(f.watchtime, struct {
+		start float64
+		end   float64
+		cur   float64
+		rt    float64
+		final bool
+		state string
+	}{startSec, endSec, currentSec, rtSec, final, state})
+	return nil
+}
+
+func TestPlaybackSessionHistoryPushLifecycle(t *testing.T) {
+	nowTime := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time { return nowTime }
+	syncDispatch := func(fn func()) { fn() }
+	tracking := &extraction.PlaybackTrackingData{
+		ClientPlaybackNonce:           "cpn-test",
+		PlaybackURL:                   "https://s.youtube.com/api/stats/playback",
+		WatchtimeURL:                  "https://s.youtube.com/api/stats/watchtime",
+		ScheduledFlushWalltimeSeconds: []int{10, 20},
+	}
+
+	// Signed out: zero pings sent.
+	repOut := &fakeHistoryReporter{authed: false}
+	sOut := newPlaybackSession(repOut, "vid1", nil, tracking, "PL1", 140, 0, nowFn, syncDispatch)
+	sOut.run(sOut.startTask())
+	nowTime = nowTime.Add(15 * time.Second)
+	sOut.run(sOut.onTickTask(15))
+	sOut.run(sOut.finalizeTask(20))
+	if len(repOut.starts) != 0 || len(repOut.watchtime) != 0 {
+		t.Fatalf("expected 0 reports when signed out, got starts=%d watchtime=%d", len(repOut.starts), len(repOut.watchtime))
+	}
+
+	// Signed in: start, periodic tick, pause/resume, seek, finalize with cumulative rt.
+	rep := &fakeHistoryReporter{authed: true}
+	sess := newPlaybackSession(rep, "vid1", nil, tracking, "PL1", 140, 0, nowFn, syncDispatch)
+	sess.run(sess.startTask())
+	if len(rep.starts) != 1 || rep.starts[0] != 0 {
+		t.Fatalf("expected 1 start at 0, got %v", rep.starts)
+	}
+
+	// Periodic tick after 11s flushes [0, 11], cumulative rt=11.
+	nowTime = nowTime.Add(11 * time.Second)
+	sess.run(sess.onTickTask(11))
+	if len(rep.watchtime) != 1 || rep.watchtime[0].start != 0 || rep.watchtime[0].end != 11 || rep.watchtime[0].rt != 11 || rep.watchtime[0].state != "playing" || rep.watchtime[0].final {
+		t.Fatalf("unexpected periodic watchtime: %+v", rep.watchtime)
+	}
+
+	// Pause at 16s flushes [11, 16], cumulative rt=16, state=paused; resume at 16s.
+	nowTime = nowTime.Add(5 * time.Second)
+	sess.run(sess.onPauseTask(16))
+	if len(rep.watchtime) != 2 || rep.watchtime[1].start != 11 || rep.watchtime[1].end != 16 || rep.watchtime[1].rt != 16 || rep.watchtime[1].state != "paused" {
+		t.Fatalf("unexpected pause watchtime: %+v", rep.watchtime)
+	}
+	sess.onResume(16)
+
+	// Seek from 22s to 45s flushes [16, 22], cumulative rt=22.
+	nowTime = nowTime.Add(6 * time.Second)
+	sess.run(sess.onSeekTask(22, 45))
+	if len(rep.watchtime) != 3 || rep.watchtime[2].start != 16 || rep.watchtime[2].end != 22 || rep.watchtime[2].rt != 22 {
+		t.Fatalf("unexpected seek watchtime: %+v", rep.watchtime)
+	}
+
+	// Finalize at 50s sends final=true for [45, 50], cumulative rt=27; second finalize is a no-op.
+	nowTime = nowTime.Add(5 * time.Second)
+	sess.run(sess.finalizeTask(50))
+	sess.run(sess.finalizeTask(55))
+	if len(rep.watchtime) != 4 || rep.watchtime[3].start != 45 || rep.watchtime[3].end != 50 || rep.watchtime[3].rt != 27 || !rep.watchtime[3].final || rep.watchtime[3].state != "paused" {
+		t.Fatalf("unexpected final watchtime: %+v", rep.watchtime)
+	}
+
+	// Non-WEB_REMIX stream resolves tracking once and drains async tasks FIFO (resolve -> start -> watchtime).
+	repAsync := &fakeHistoryReporter{authed: true, resolveTracking: tracking}
+	visionStream := &extraction.ExtractedStream{VideoID: "vid1", ClientName: "VISIONOS"}
+	sAsync := newPlaybackSession(repAsync, "vid1", visionStream, nil, "PL1", 140, 0, nowFn, nil)
+	sAsync.run(sAsync.startTask())
+	nowTime = nowTime.Add(6 * time.Second)
+	sAsync.run(sAsync.onTickTask(6))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		repAsync.mu.Lock()
+		n := len(repAsync.events)
+		repAsync.mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	repAsync.mu.Lock()
+	gotEvents := slices.Clone(repAsync.events)
+	gotResolved := repAsync.resolved
+	repAsync.mu.Unlock()
+	if gotResolved != 1 || len(gotEvents) != 3 || gotEvents[0] != "resolve" || gotEvents[1] != "start" || gotEvents[2] != "watchtime" {
+		t.Fatalf("expected FIFO [resolve start watchtime] with resolved=1, got resolved=%d events=%v", gotResolved, gotEvents)
+	}
+}
+
+func TestEngineVolumeDebouncesPrefsAndFlushesOnClose(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.5})
+	var mu sync.Mutex
+	var saved []float64
+	eng.SetCallbacks(nil, nil, func(vol float64, _ bool, _ domain.RepeatMode) {
+		mu.Lock()
+		saved = append(saved, vol)
+		mu.Unlock()
+	})
+
+	// Rapid drag updates apply immediately to Snapshot while coalescing persistence.
+	for _, v := range []float64{0.2, 0.35, 0.6, 0.72} {
+		eng.SetVolume(v)
+		if got := eng.Snapshot().Volume; got != v {
+			t.Fatalf("immediate Snapshot().Volume = %v, want %v", got, v)
+		}
+	}
+	mu.Lock()
+	earlyCalls := len(saved)
+	mu.Unlock()
+	if earlyCalls != 0 {
+		t.Fatalf("expected debounced onPrefs before timer elapses, got %d calls", earlyCalls)
+	}
+
+	// Wait for debounce timer to fire once with final value 0.72.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(saved)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(saved) != 1 || saved[0] != 0.72 {
+		t.Fatalf("expected single coalesced save [0.72], got %v", saved)
+	}
+	mu.Unlock()
+
+	// Closing immediately after a change must flush the final value synchronously.
+	eng.SetVolume(0.41)
+	eng.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if len(saved) != 2 || saved[1] != 0.41 {
+		t.Fatalf("expected flush on Close [0.72 0.41], got %v", saved)
+	}
+}

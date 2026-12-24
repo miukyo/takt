@@ -1,0 +1,1469 @@
+package player
+
+import (
+	"context"
+	"io"
+	"maps"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/audio"
+	_ "github.com/egoist/mygo/audio/aac"
+	_ "github.com/egoist/mygo/audio/mp4"
+	"github.com/egoist/mygo/plugins/backgroundaudio"
+	"github.com/miukyo/innertubex/pages"
+	"github.com/miukyo/innertubex/sabr"
+
+	"takt/internal/artwork"
+	"takt/internal/domain"
+	"takt/internal/ytmusic"
+)
+
+const (
+	upNextThreshold     = 3
+	upNextRetryCooldown = 10 * time.Second
+)
+
+type upNextPage struct {
+	Tracks       []domain.Track
+	PlaylistID   string
+	Continuation *pages.PageContinuation
+}
+
+type upNextFetcherFunc func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error)
+
+// Snapshot is an immutable view of the playback engine state emitted to the UI.
+type Snapshot struct {
+	Current      *domain.Track
+	Playing      bool
+	Buffering    bool
+	Position     time.Duration
+	Duration     time.Duration
+	Volume       float64
+	Muted        bool
+	Shuffle      bool
+	Repeat       domain.RepeatMode
+	Queue        []domain.Track
+	QueueIndex   int
+	QueueLoading bool
+	Error        string
+}
+
+// Engine manages pure-Go audio streaming, queue progression, and OS media controls.
+type Engine struct {
+	yt  *ytmusic.Client
+	art *artwork.Cache
+
+	mu              sync.Mutex
+	activePlayer    *audio.Player
+	activeStream    io.Closer
+	activeStreamErr func() error
+	activeTrack     domain.Track
+	activeProfile   string
+	activeClient    string
+	activeExcluded  map[string]bool
+	recoveryAttempt int
+	activeCancel    context.CancelFunc
+	histReporter    historyReporter
+	activeReport    *playbackSession
+	releaseNowPl    func()
+	offPlayerEnd     func()
+	loadGen          uint64
+	queueGen         uint64
+	upNextEnabled    bool
+	upNextFetching   bool
+	upNextCancel     context.CancelFunc
+	upNextCont       *pages.PageContinuation
+	upNextPlaylistID string
+	upNextLastFail   time.Time
+	upNextCooldown   time.Duration
+	fetchUpNext      upNextFetcherFunc
+	closed           bool
+	ducked          bool
+	preDuckVolume   float64
+
+	queue          []domain.Track
+	nextQueueUID   uint64
+	queueUIDs      []uint64
+	unshuffledUIDs []uint64
+	index          int
+	buffering  bool
+	lastErr    string
+	volume     float64
+	muted      bool
+	shuffle    bool
+	repeat     domain.RepeatMode
+	onChange       func(Snapshot)
+	onTrackNew     func(domain.Track)
+	onPrefs        func(vol float64, shuffle bool, repeat domain.RepeatMode)
+	volSaveTimer   *time.Timer
+	volSavePending bool
+
+	stopTick chan struct{}
+	offCmd   func()
+	offBg    func()
+	sysInit  bool
+}
+
+// NewEngine creates a playback engine seeded with saved volume/shuffle/repeat preferences.
+func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnapshot) *Engine {
+	audio.SetLatency(audio.LatencyInteractive)
+	vol := prefs.Volume
+	if vol <= 0 && len(prefs.Favorites) == 0 && len(prefs.Recent) == 0 {
+		vol = 0.85
+	}
+	if vol < 0 {
+		vol = 0
+	} else if vol > 1 {
+		vol = 1
+	}
+	e := &Engine{
+		yt:             yt,
+		art:            art,
+		index:          -1,
+		volume:         vol,
+		shuffle:        prefs.Shuffle,
+		repeat:         prefs.Repeat,
+		upNextCooldown: upNextRetryCooldown,
+		stopTick:       make(chan struct{}),
+	}
+	if yt != nil {
+		e.fetchUpNext = e.defaultFetchUpNext
+		e.histReporter = yt
+	}
+	go e.tickLoop()
+	return e
+}
+
+// SetCallbacks wires state, track-change, and preference persistence hooks.
+func (e *Engine) SetCallbacks(
+	onChange func(Snapshot),
+	onTrackNew func(domain.Track),
+	onPrefs func(vol float64, shuffle bool, repeat domain.RepeatMode),
+) {
+	e.mu.Lock()
+	e.onChange = onChange
+	e.onTrackNew = onTrackNew
+	e.onPrefs = onPrefs
+	snap := e.snapshotLocked()
+	e.mu.Unlock()
+	if onChange != nil {
+		onChange(snap)
+	}
+}
+
+// InitSystemControls connects OS media keys, NowPlaying metadata, and audio interruptions.
+func (e *Engine) InitSystemControls() {
+	e.mu.Lock()
+	if e.sysInit {
+		e.mu.Unlock()
+		return
+	}
+	e.sysInit = true
+	e.mu.Unlock()
+
+	offCmd := mygo.NowPlaying.OnCommand(func(cmd mygo.MediaCommand, pos time.Duration) {
+		switch cmd {
+		case mygo.MediaPlay:
+			e.Play()
+		case mygo.MediaPause:
+			e.Pause()
+		case mygo.MediaStop:
+			e.Pause()
+			e.Seek(0)
+		case mygo.MediaNext:
+			e.Next()
+		case mygo.MediaPrevious:
+			e.Prev()
+		case mygo.MediaSeek:
+			e.Seek(pos)
+		}
+	})
+
+	offBg := backgroundaudio.OnEvent(func(ev backgroundaudio.Event) {
+		switch ev.Kind {
+		case backgroundaudio.Interrupted,
+			backgroundaudio.FocusLost,
+			backgroundaudio.FocusLostTransient,
+			backgroundaudio.OutputRemoved:
+			e.Pause()
+		case backgroundaudio.Duck:
+			e.mu.Lock()
+			if !e.ducked {
+				e.ducked = true
+				e.preDuckVolume = e.volume
+				if e.activePlayer != nil && !e.muted {
+					e.activePlayer.SetVolume(e.volume * 0.25)
+				}
+			}
+			e.mu.Unlock()
+		case backgroundaudio.FocusGained:
+			e.mu.Lock()
+			if e.ducked {
+				e.ducked = false
+				if e.activePlayer != nil && !e.muted {
+					e.activePlayer.SetVolume(e.preDuckVolume)
+				}
+			}
+			e.mu.Unlock()
+		}
+	})
+
+	e.mu.Lock()
+	e.offCmd = offCmd
+	e.offBg = offBg
+	e.mu.Unlock()
+}
+
+// Snapshot returns the current playback state.
+func (e *Engine) Snapshot() Snapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.snapshotLocked()
+}
+
+// PlayTrack plays a single track immediately and optionally populates Up Next with radio recommendations.
+func (e *Engine) PlayTrack(track domain.Track, autoRadio bool) {
+	if track.ID == "" {
+		return
+	}
+	e.mu.Lock()
+	uid := e.allocQueueUIDLocked()
+	e.queue = []domain.Track{track}
+	e.queueUIDs = []uint64{uid}
+	e.unshuffledUIDs = []uint64{uid}
+	e.index = 0
+	e.lastErr = ""
+	e.buffering = e.yt != nil
+	gen := e.nextGenLocked()
+	e.stopActiveLocked()
+	e.resetUpNextLocked(autoRadio)
+	e.maybeFillUpNextLocked()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	onTrack := e.onTrackNew
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+	if onTrack != nil {
+		onTrack(track)
+	}
+	e.startLoad(gen, track)
+}
+
+// PlayTracks replaces the queue with tracks, optionally shuffling while keeping startIdx first.
+func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
+	if len(tracks) == 0 {
+		return
+	}
+	if startIdx < 0 || startIdx >= len(tracks) {
+		startIdx = 0
+	}
+	q := slices.Clone(tracks)
+	e.mu.Lock()
+	uids := make([]uint64, len(q))
+	for i := range q {
+		uids[i] = e.allocQueueUIDLocked()
+	}
+	unshuffled := slices.Clone(uids)
+	idx := startIdx
+	if shuffle && len(q) > 1 {
+		firstTrack := q[startIdx]
+		firstUID := uids[startIdx]
+		restTracks := make([]domain.Track, 0, len(q)-1)
+		restUIDs := make([]uint64, 0, len(q)-1)
+		for i, t := range q {
+			if i != startIdx {
+				restTracks = append(restTracks, t)
+				restUIDs = append(restUIDs, uids[i])
+			}
+		}
+		shuffleSlice(restTracks, restUIDs, false)
+		q = append([]domain.Track{firstTrack}, restTracks...)
+		uids = append([]uint64{firstUID}, restUIDs...)
+		idx = 0
+	}
+
+	track := q[idx]
+	e.queue = q
+	e.queueUIDs = uids
+	e.unshuffledUIDs = unshuffled
+	e.index = idx
+	e.shuffle = shuffle
+	e.lastErr = ""
+	e.buffering = e.yt != nil
+	gen := e.nextGenLocked()
+	e.stopActiveLocked()
+	e.resetUpNextLocked(true)
+	e.maybeFillUpNextLocked()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	onTrack := e.onTrackNew
+	onPrefs := e.onPrefs
+	vol, shuf, rep := e.volume, e.shuffle, e.repeat
+	e.clearPendingVolumeSaveLocked()
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+	if onTrack != nil {
+		onTrack(track)
+	}
+	if onPrefs != nil {
+		onPrefs(vol, shuf, rep)
+	}
+	e.startLoad(gen, track)
+}
+
+// JumpToQueueIndex plays the track at idx in the active queue.
+func (e *Engine) JumpToQueueIndex(idx int) {
+	e.mu.Lock()
+	if idx < 0 || idx >= len(e.queue) {
+		e.mu.Unlock()
+		return
+	}
+	e.index = idx
+	track := e.queue[idx]
+	e.lastErr = ""
+	e.buffering = e.yt != nil
+	gen := e.nextGenLocked()
+	e.stopActiveLocked()
+	e.maybeFillUpNextLocked()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	onTrack := e.onTrackNew
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+	if onTrack != nil {
+		onTrack(track)
+	}
+	e.startLoad(gen, track)
+}
+
+// EnqueueNext inserts track immediately after the currently playing item.
+func (e *Engine) EnqueueNext(track domain.Track) {
+	if track.ID == "" {
+		return
+	}
+	e.mu.Lock()
+	if len(e.queue) == 0 || e.index < 0 {
+		e.mu.Unlock()
+		e.PlayTrack(track, false)
+		return
+	}
+	e.ensureQueueUIDsLocked()
+	pos := e.index + 1
+	uid := e.allocQueueUIDLocked()
+	curUID := e.queueUIDs[e.index]
+	e.queue = slices.Insert(slices.Clone(e.queue), pos, track)
+	e.queueUIDs = slices.Insert(slices.Clone(e.queueUIDs), pos, uid)
+	unshuf := slices.Clone(e.unshuffledUIDs)
+	if uIdx := slices.Index(unshuf, curUID); uIdx >= 0 {
+		unshuf = slices.Insert(unshuf, uIdx+1, uid)
+	} else {
+		unshuf = append(unshuf, uid)
+	}
+	e.unshuffledUIDs = unshuf
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+// EnqueueEnd appends track to the end of the queue.
+func (e *Engine) EnqueueEnd(track domain.Track) {
+	if track.ID == "" {
+		return
+	}
+	e.mu.Lock()
+	if len(e.queue) == 0 || e.index < 0 {
+		e.mu.Unlock()
+		e.PlayTrack(track, false)
+		return
+	}
+	e.ensureQueueUIDsLocked()
+	uid := e.allocQueueUIDLocked()
+	e.queue = append(slices.Clone(e.queue), track)
+	e.queueUIDs = append(slices.Clone(e.queueUIDs), uid)
+	e.unshuffledUIDs = append(slices.Clone(e.unshuffledUIDs), uid)
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+// RemoveFromQueue removes the queued entry at idx without stopping the active track.
+func (e *Engine) RemoveFromQueue(idx int) {
+	e.mu.Lock()
+	if idx < 0 || idx >= len(e.queue) || idx == e.index {
+		e.mu.Unlock()
+		return
+	}
+	e.ensureQueueUIDsLocked()
+	removedUID := e.queueUIDs[idx]
+	next := slices.Delete(slices.Clone(e.queue), idx, idx+1)
+	nextUIDs := slices.Delete(slices.Clone(e.queueUIDs), idx, idx+1)
+	if uIdx := slices.Index(e.unshuffledUIDs, removedUID); uIdx >= 0 {
+		e.unshuffledUIDs = slices.Delete(slices.Clone(e.unshuffledUIDs), uIdx, uIdx+1)
+	}
+	if idx < e.index {
+		e.index--
+	}
+	e.queue = next
+	e.queueUIDs = nextUIDs
+	e.maybeFillUpNextLocked()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+// ClearUpcoming drops all tracks after the currently playing item.
+func (e *Engine) ClearUpcoming() {
+	e.mu.Lock()
+	if e.index < 0 || e.index+1 >= len(e.queue) {
+		e.mu.Unlock()
+		return
+	}
+	e.ensureQueueUIDsLocked()
+	drop := make(map[uint64]struct{}, len(e.queueUIDs)-e.index-1)
+	for _, uid := range e.queueUIDs[e.index+1:] {
+		drop[uid] = struct{}{}
+	}
+	e.unshuffledUIDs = removeUIDs(e.unshuffledUIDs, drop)
+	e.queue = slices.Clone(e.queue[:e.index+1])
+	e.queueUIDs = slices.Clone(e.queueUIDs[:e.index+1])
+	e.resetUpNextLocked(false)
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+// TogglePlayPause toggles playback of the active track, or reloads it if stopped with error.
+func (e *Engine) TogglePlayPause() {
+	e.mu.Lock()
+	p := e.activePlayer
+	var cur *domain.Track
+	if e.index >= 0 && e.index < len(e.queue) {
+		t := e.queue[e.index]
+		cur = &t
+	}
+	idx := e.index
+	buf := e.buffering
+	e.mu.Unlock()
+
+	if p == nil {
+		if cur != nil && !buf && idx >= 0 {
+			e.JumpToQueueIndex(idx)
+		}
+		return
+	}
+	if p.Playing() {
+		pos := p.Position().Seconds()
+		p.Pause()
+		e.mu.Lock()
+		rep := e.activeReport
+		task := rep.onPauseTask(pos)
+		e.mu.Unlock()
+		rep.run(task)
+	} else {
+		pos := p.Position().Seconds()
+		p.Play()
+		e.mu.Lock()
+		e.activeReport.onResume(pos)
+		e.mu.Unlock()
+	}
+	mygo.NowPlaying.Sync()
+	e.emit()
+}
+
+// Play resumes the active player if loaded.
+func (e *Engine) Play() {
+	e.mu.Lock()
+	p := e.activePlayer
+	e.mu.Unlock()
+	if p != nil && !p.Playing() {
+		pos := p.Position().Seconds()
+		p.Play()
+		e.mu.Lock()
+		e.activeReport.onResume(pos)
+		e.mu.Unlock()
+		mygo.NowPlaying.Sync()
+		e.emit()
+	}
+}
+
+// Pause pauses the active player if playing.
+func (e *Engine) Pause() {
+	e.mu.Lock()
+	p := e.activePlayer
+	e.mu.Unlock()
+	if p != nil && p.Playing() {
+		pos := p.Position().Seconds()
+		p.Pause()
+		e.mu.Lock()
+		rep := e.activeReport
+		task := rep.onPauseTask(pos)
+		e.mu.Unlock()
+		rep.run(task)
+		mygo.NowPlaying.Sync()
+		e.emit()
+	}
+}
+
+// Seek moves the active player to d.
+func (e *Engine) Seek(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	e.mu.Lock()
+	p := e.activePlayer
+	e.mu.Unlock()
+	if p != nil {
+		oldPos := p.Position().Seconds()
+		if dur := p.Duration(); dur > 0 && d > dur {
+			d = dur
+		}
+		p.Seek(d)
+		e.mu.Lock()
+		rep := e.activeReport
+		task := rep.onSeekTask(oldPos, d.Seconds())
+		e.mu.Unlock()
+		rep.run(task)
+		mygo.NowPlaying.Sync()
+		e.emit()
+	}
+}
+
+// Next advances to the next track according to shuffle/repeat rules.
+func (e *Engine) Next() {
+	idx, ok := e.pickNextIndex(false)
+	if !ok {
+		return
+	}
+	e.JumpToQueueIndex(idx)
+}
+
+// Prev restarts the current track if past 3 seconds, otherwise steps backward.
+func (e *Engine) Prev() {
+	e.mu.Lock()
+	p := e.activePlayer
+	curIdx := e.index
+	n := len(e.queue)
+	rep := e.repeat
+	e.mu.Unlock()
+
+	if n == 0 || curIdx < 0 {
+		return
+	}
+	if p != nil && p.Position() > 3*time.Second {
+		oldPos := p.Position().Seconds()
+		p.Seek(0)
+		e.mu.Lock()
+		rep := e.activeReport
+		task := rep.onSeekTask(oldPos, 0)
+		e.mu.Unlock()
+		rep.run(task)
+		mygo.NowPlaying.Sync()
+		e.emit()
+		return
+	}
+	prev := curIdx - 1
+	if prev < 0 {
+		if rep == domain.RepeatAll {
+			prev = n - 1
+		} else {
+			prev = 0
+		}
+	}
+	e.JumpToQueueIndex(prev)
+}
+
+// SetVolume updates output gain in [0, 1] immediately and debounces persistence.
+func (e *Engine) SetVolume(v float64) {
+	if v < 0 {
+		v = 0
+	} else if v > 1 {
+		v = 1
+	}
+	e.mu.Lock()
+	e.volume = v
+	e.muted = v == 0
+	if e.activePlayer != nil {
+		e.activePlayer.SetVolume(v)
+	}
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	if e.onPrefs != nil && !e.closed {
+		e.volSavePending = true
+		if e.volSaveTimer != nil {
+			e.volSaveTimer.Reset(350 * time.Millisecond)
+		} else {
+			e.volSaveTimer = time.AfterFunc(350*time.Millisecond, e.flushVolumePrefs)
+		}
+	}
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+func (e *Engine) clearPendingVolumeSaveLocked() {
+	e.volSavePending = false
+	if e.volSaveTimer != nil {
+		e.volSaveTimer.Stop()
+		e.volSaveTimer = nil
+	}
+}
+
+func (e *Engine) flushVolumePrefs() {
+	e.mu.Lock()
+	if !e.volSavePending || e.onPrefs == nil {
+		e.clearPendingVolumeSaveLocked()
+		e.mu.Unlock()
+		return
+	}
+	vol, shuf, rep := e.volume, e.shuffle, e.repeat
+	onPrefs := e.onPrefs
+	e.clearPendingVolumeSaveLocked()
+	e.mu.Unlock()
+	onPrefs(vol, shuf, rep)
+}
+
+// ToggleMute toggles audio muting without losing the stored volume level.
+func (e *Engine) ToggleMute() {
+	e.mu.Lock()
+	e.muted = !e.muted
+	eff := e.volume
+	if e.muted {
+		eff = 0
+	}
+	if e.activePlayer != nil {
+		e.activePlayer.SetVolume(eff)
+	}
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+// ToggleShuffle flips shuffle mode and reorders only upcoming tracks without dropping unplayed items.
+func (e *Engine) ToggleShuffle() {
+	e.mu.Lock()
+	e.ensureQueueUIDsLocked()
+	e.shuffle = !e.shuffle
+	if e.index >= 0 && e.index+1 < len(e.queue) {
+		q := slices.Clone(e.queue)
+		uids := slices.Clone(e.queueUIDs)
+		if e.shuffle {
+			shuffleSlice(q[e.index+1:], uids[e.index+1:], true)
+		} else {
+			rank := make(map[uint64]int, len(e.unshuffledUIDs))
+			for i, uid := range e.unshuffledUIDs {
+				rank[uid] = i
+			}
+			type entry struct {
+				track domain.Track
+				uid   uint64
+				rank  int
+			}
+			rem := make([]entry, len(q)-e.index-1)
+			fallback := len(e.unshuffledUIDs)
+			for i := range rem {
+				uid := uids[e.index+1+i]
+				r, ok := rank[uid]
+				if !ok {
+					r = fallback
+				}
+				rem[i] = entry{
+					track: q[e.index+1+i],
+					uid:   uid,
+					rank:  r,
+				}
+			}
+			slices.SortStableFunc(rem, func(a, b entry) int {
+				if a.rank < b.rank {
+					return -1
+				}
+				if a.rank > b.rank {
+					return 1
+				}
+				return 0
+			})
+			for i, it := range rem {
+				q[e.index+1+i] = it.track
+				uids[e.index+1+i] = it.uid
+			}
+		}
+		e.queue = q
+		e.queueUIDs = uids
+	}
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	onPrefs := e.onPrefs
+	vol, shuf, rep := e.volume, e.shuffle, e.repeat
+	e.clearPendingVolumeSaveLocked()
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+	if onPrefs != nil {
+		onPrefs(vol, shuf, rep)
+	}
+}
+
+// CycleRepeat cycles RepeatOff -> RepeatAll -> RepeatOne -> RepeatOff.
+func (e *Engine) CycleRepeat() {
+	e.mu.Lock()
+	switch e.repeat {
+	case domain.RepeatOff:
+		e.repeat = domain.RepeatAll
+	case domain.RepeatAll:
+		e.repeat = domain.RepeatOne
+	default:
+		e.repeat = domain.RepeatOff
+	}
+	if e.repeat != domain.RepeatOff {
+		e.cancelUpNextFetchLocked()
+	} else {
+		e.maybeFillUpNextLocked()
+	}
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	onPrefs := e.onPrefs
+	vol, shuf, rep := e.volume, e.shuffle, e.repeat
+	e.clearPendingVolumeSaveLocked()
+	e.mu.Unlock()
+
+	if cb != nil {
+		cb(snap)
+	}
+	if onPrefs != nil {
+		onPrefs(vol, shuf, rep)
+	}
+}
+
+// Close stops audio playback, releases system hooks, and halts the ticker goroutine.
+func (e *Engine) Close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	e.loadGen++
+	e.stopActiveLocked()
+	e.resetUpNextLocked(false)
+	offCmd, offBg := e.offCmd, e.offBg
+	e.offCmd, e.offBg = nil, nil
+	var flushPrefs func(float64, bool, domain.RepeatMode)
+	var flushVol float64
+	var flushShuf bool
+	var flushRep domain.RepeatMode
+	if e.volSavePending && e.onPrefs != nil {
+		flushPrefs = e.onPrefs
+		flushVol, flushShuf, flushRep = e.volume, e.shuffle, e.repeat
+	}
+	e.clearPendingVolumeSaveLocked()
+	close(e.stopTick)
+	e.mu.Unlock()
+
+	if flushPrefs != nil {
+		flushPrefs(flushVol, flushShuf, flushRep)
+	}
+	if offCmd != nil {
+		offCmd()
+	}
+	if offBg != nil {
+		offBg()
+	}
+	mygo.NowPlaying.Clear()
+}
+
+func (e *Engine) pickNextIndex(fromEnd bool) (int, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	n := len(e.queue)
+	if n == 0 || e.index < 0 {
+		return 0, false
+	}
+	if fromEnd && e.repeat == domain.RepeatOne {
+		return e.index, true
+	}
+	if e.index+1 < n {
+		return e.index + 1, true
+	}
+	if e.repeat == domain.RepeatAll {
+		if e.shuffle && n > 1 {
+			lastID := e.queue[e.index].ID
+			e.ensureQueueUIDsLocked()
+			q := slices.Clone(e.queue)
+			uids := slices.Clone(e.queueUIDs)
+			shuffleSlice(q, uids, false)
+			if q[0].ID == lastID {
+				var candidates []int
+				for j := 1; j < n; j++ {
+					if q[j].ID != lastID {
+						candidates = append(candidates, j)
+					}
+				}
+				var swapIdx int
+				if len(candidates) > 0 {
+					swapIdx = candidates[rand.IntN(len(candidates))]
+				} else {
+					swapIdx = 1 + rand.IntN(n-1)
+				}
+				q[0], q[swapIdx] = q[swapIdx], q[0]
+				uids[0], uids[swapIdx] = uids[swapIdx], uids[0]
+			}
+			e.queue = q
+			e.queueUIDs = uids
+		}
+		return 0, true
+	}
+	return 0, false
+}
+
+func (e *Engine) allocQueueUIDLocked() uint64 {
+	e.nextQueueUID++
+	return e.nextQueueUID
+}
+
+func (e *Engine) ensureQueueUIDsLocked() {
+	if len(e.queueUIDs) == len(e.queue) {
+		return
+	}
+	uids := make([]uint64, len(e.queue))
+	for i := range e.queue {
+		uids[i] = e.allocQueueUIDLocked()
+	}
+	e.queueUIDs = uids
+	e.unshuffledUIDs = slices.Clone(uids)
+}
+
+func shuffleSlice(tracks []domain.Track, uids []uint64, avoidIdentity bool) {
+	n := len(tracks)
+	if n < 2 {
+		return
+	}
+	var orig []uint64
+	if avoidIdentity {
+		orig = slices.Clone(uids)
+	}
+	rand.Shuffle(n, func(i, j int) {
+		tracks[i], tracks[j] = tracks[j], tracks[i]
+		uids[i], uids[j] = uids[j], uids[i]
+	})
+	if avoidIdentity && slices.Equal(uids, orig) {
+		j := 1 + rand.IntN(n-1)
+		tracks[0], tracks[j] = tracks[j], tracks[0]
+		uids[0], uids[j] = uids[j], uids[0]
+	}
+}
+
+func removeUIDs(list []uint64, drop map[uint64]struct{}) []uint64 {
+	if len(drop) == 0 {
+		return list
+	}
+	out := make([]uint64, 0, len(list))
+	for _, uid := range list {
+		if _, remove := drop[uid]; !remove {
+			out = append(out, uid)
+		}
+	}
+	return out
+}
+
+func (e *Engine) nextGenLocked() uint64 {
+	e.loadGen++
+	return e.loadGen
+}
+
+func (e *Engine) stopActiveLocked() {
+	if e.activeReport != nil {
+		pos := 0.0
+		if e.activePlayer != nil {
+			pos = e.activePlayer.Position().Seconds()
+		}
+		rep := e.activeReport
+		e.activeReport = nil
+		if task := rep.finalizeTask(pos); task != nil {
+			rep.run(task)
+		}
+	}
+	if e.offPlayerEnd != nil {
+		e.offPlayerEnd()
+		e.offPlayerEnd = nil
+	}
+	if e.releaseNowPl != nil {
+		e.releaseNowPl()
+		e.releaseNowPl = nil
+	}
+	if e.activePlayer != nil {
+		e.activePlayer.Close()
+		e.activePlayer = nil
+	}
+	if e.activeCancel != nil {
+		e.activeCancel()
+		e.activeCancel = nil
+	}
+	if e.activeStream != nil {
+		_ = e.activeStream.Close()
+		e.activeStream = nil
+	}
+	e.activeStreamErr = nil
+	e.activeTrack = domain.Track{}
+	e.activeProfile = ""
+	e.activeClient = ""
+	e.activeExcluded = nil
+	e.recoveryAttempt = 0
+}
+
+func (e *Engine) startLoad(gen uint64, track domain.Track) {
+	e.startLoadAt(gen, track, 0, nil, 0)
+}
+
+func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Duration, excluded map[string]bool, attempt int) {
+	if e.yt == nil {
+		e.mu.Lock()
+		if gen == e.loadGen {
+			e.buffering = false
+		}
+		e.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	e.mu.Lock()
+	if e.closed || gen != e.loadGen {
+		e.mu.Unlock()
+		cancel()
+		return
+	}
+	e.activeCancel = cancel
+	e.activeTrack = track
+	e.activeExcluded = maps.Clone(excluded)
+	e.recoveryAttempt = attempt
+	e.mu.Unlock()
+
+	go func() {
+		stream, err := e.yt.ResolveAudioStream(ctx, track.ID, excluded)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			e.failLoad(gen, "Could not resolve audio: "+err.Error())
+			return
+		}
+
+		var reader io.ReadSeeker
+		var closer io.Closer
+		var streamErrFn func() error
+		if stream.SabrBootstrap != nil {
+			sabrSrc := sabr.NewAudioStream(e.yt.StreamHTTPClient(), *stream.SabrBootstrap).Reader(ctx)
+			var expected int64
+			if stream.ContentLengthBytes != nil && *stream.ContentLengthBytes > 0 {
+				expected = *stream.ContentLengthBytes
+			}
+			sb := NewStreamBuffer(ctx, sabrSrc, expected)
+			reader = sb
+			closer = sb
+			streamErrFn = sb.Err
+		} else {
+			rr, err := NewRangeReader(ctx, e.yt.StreamHTTPClient(), stream)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				e.failLoad(gen, "Could not start stream: "+err.Error())
+				return
+			}
+			reader = rr
+			closer = rr
+			streamErrFn = rr.Err
+		}
+
+		// Attach closer early so skipping while OpenStream reads moov cancels immediately.
+		e.mu.Lock()
+		if e.closed || gen != e.loadGen {
+			e.mu.Unlock()
+			_ = closer.Close()
+			return
+		}
+		e.activeStream = closer
+		e.activeStreamErr = streamErrFn
+		e.activeProfile = stream.ProfileID
+		e.activeClient = stream.ClientName
+		e.mu.Unlock()
+
+		p, err := audio.OpenStream(reader)
+		if err != nil {
+			_ = closer.Close()
+			if ctx.Err() != nil {
+				return
+			}
+			e.failLoad(gen, "Could not decode audio: "+err.Error())
+			return
+		}
+
+		if resumePos > 0 {
+			target := resumePos
+			if d := p.Duration(); d > 2*time.Second && target >= d-time.Second {
+				target = d - time.Second
+			}
+			p.Seek(target)
+		}
+
+		e.mu.Lock()
+		if e.closed || gen != e.loadGen {
+			e.mu.Unlock()
+			p.Close()
+			_ = closer.Close()
+			return
+		}
+		effVol := e.volume
+		if e.muted {
+			effVol = 0
+		}
+		p.SetPrimary(true).SetVolume(effVol)
+		e.activePlayer = p
+		e.buffering = false
+		e.lastErr = ""
+		e.releaseNowPl = mygo.NowPlaying.Control(p)
+		e.offPlayerEnd = p.OnEnd(func() {
+			e.handleTrackEnded(gen)
+		})
+		dur := p.Duration()
+		if dur <= 0 && track.DurationSec > 0 {
+			dur = time.Duration(track.DurationSec) * time.Second
+		}
+		var rep *playbackSession
+		var startTask func()
+		if e.histReporter != nil && e.histReporter.IsAuthenticated() {
+			rep = newPlaybackSession(e.histReporter, track.ID, stream, stream.PlaybackTracking, e.upNextPlaylistID, stream.Itag, resumePos.Seconds(), nil, nil)
+			e.activeReport = rep
+			startTask = rep.startTask()
+		}
+		e.mu.Unlock()
+
+		p.Play()
+		rep.run(startTask)
+		e.updateNowPlaying(ctx, gen, track, dur)
+		mygo.NowPlaying.Sync()
+		e.emit()
+	}()
+}
+
+func (e *Engine) updateNowPlaying(ctx context.Context, gen uint64, track domain.Track, dur time.Duration) {
+	artists := make([]string, 0, len(track.Artists))
+	for _, a := range track.Artists {
+		if a.Name != "" {
+			artists = append(artists, a.Name)
+		}
+	}
+	album := ""
+	if track.Album != nil {
+		album = track.Album.Name
+	}
+	info := mygo.NowPlayingInfo{
+		Title:    track.Title,
+		Artists:  artists,
+		Album:    album,
+		Duration: dur,
+		State:    mygo.PlaybackPlaying,
+		Commands: mygo.MediaPlay | mygo.MediaPause | mygo.MediaNext | mygo.MediaPrevious | mygo.MediaSeek,
+	}
+	mygo.NowPlaying.Set(info)
+
+	if track.Thumbnail != "" && e.art != nil {
+		artBytes := e.art.FetchNowPlayingBytes(ctx, track.Thumbnail)
+		e.mu.Lock()
+		stillCurrent := !e.closed && gen == e.loadGen
+		e.mu.Unlock()
+		if stillCurrent && len(artBytes) > 0 {
+			info.Artwork = artBytes
+			mygo.NowPlaying.Set(info)
+		}
+	}
+}
+
+func (e *Engine) failLoad(gen uint64, msg string) {
+	e.mu.Lock()
+	if e.closed || gen != e.loadGen {
+		e.mu.Unlock()
+		return
+	}
+	e.stopActiveLocked()
+	e.buffering = false
+	e.lastErr = msg
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+func (e *Engine) handleTrackEnded(gen uint64) {
+	e.mu.Lock()
+	if e.closed || gen != e.loadGen {
+		e.mu.Unlock()
+		return
+	}
+	p := e.activePlayer
+	streamErrFn := e.activeStreamErr
+	track := e.activeTrack
+	profile := e.activeProfile
+	client := e.activeClient
+	excluded := maps.Clone(e.activeExcluded)
+	attempt := e.recoveryAttempt
+	e.mu.Unlock()
+
+	var decErr error
+	var pos, dur time.Duration
+	if p != nil {
+		decErr = p.Err()
+		pos = p.Position()
+		dur = p.Duration()
+	}
+	var streamErr error
+	if streamErrFn != nil {
+		streamErr = streamErrFn()
+	}
+	err := decErr
+	if err == nil {
+		err = streamErr
+	}
+	premature := dur > 20*time.Second && pos > 5*time.Second && pos < dur-5*time.Second
+
+	if (err != nil || premature) && attempt < 2 && e.yt != nil && track.ID != "" {
+		nextExcluded := maps.Clone(excluded)
+		if nextExcluded == nil {
+			nextExcluded = make(map[string]bool)
+		}
+		if profile != "" {
+			nextExcluded[profile] = true
+		}
+		if attempt >= 1 && client != "" {
+			nextExcluded[client] = true
+		}
+
+		e.mu.Lock()
+		if e.closed || gen != e.loadGen {
+			e.mu.Unlock()
+			return
+		}
+		newGen := e.nextGenLocked()
+		e.stopActiveLocked()
+		e.buffering = true
+		e.lastErr = ""
+		snap := e.snapshotLocked()
+		cb := e.onChange
+		e.mu.Unlock()
+		if cb != nil {
+			cb(snap)
+		}
+		e.startLoadAt(newGen, track, pos, nextExcluded, attempt+1)
+		return
+	}
+
+	if err != nil {
+		e.mu.Lock()
+		if e.closed || gen != e.loadGen {
+			e.mu.Unlock()
+			return
+		}
+		e.lastErr = "Playback interrupted: " + err.Error()
+		snap := e.snapshotLocked()
+		cb := e.onChange
+		e.mu.Unlock()
+		if cb != nil {
+			cb(snap)
+		}
+		return
+	}
+
+	if nextIdx, ok := e.pickNextIndex(true); ok {
+		e.JumpToQueueIndex(nextIdx)
+		return
+	}
+	e.mu.Lock()
+	rep := e.activeReport
+	e.activeReport = nil
+	task := rep.finalizeTask(pos.Seconds())
+	e.mu.Unlock()
+	rep.run(task)
+	e.emit()
+}
+
+func (e *Engine) defaultFetchUpNext(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+	var page ytmusic.WatchQueuePage
+	var err error
+	if cont != nil {
+		page, err = e.yt.MoreWatchQueue(ctx, *cont, playlistID)
+	} else {
+		page, err = e.yt.UpNextQueue(ctx, seedVideoID)
+	}
+	if err != nil {
+		return upNextPage{}, err
+	}
+	return upNextPage{
+		Tracks:       page.Tracks,
+		PlaylistID:   page.PlaylistID,
+		Continuation: page.Continuation,
+	}, nil
+}
+
+func (e *Engine) cancelUpNextFetchLocked() {
+	if e.upNextCancel != nil {
+		e.upNextCancel()
+		e.upNextCancel = nil
+	}
+	e.queueGen++
+	e.upNextFetching = false
+}
+
+func (e *Engine) resetUpNextLocked(enabled bool) {
+	e.cancelUpNextFetchLocked()
+	e.upNextCont = nil
+	e.upNextPlaylistID = ""
+	e.upNextLastFail = time.Time{}
+	e.upNextEnabled = enabled
+}
+
+func (e *Engine) maybeFillUpNextLocked() {
+	if e.closed || e.repeat != domain.RepeatOff || !e.upNextEnabled || e.upNextFetching || e.fetchUpNext == nil || e.index < 0 || len(e.queue) == 0 {
+		return
+	}
+	remaining := len(e.queue) - 1 - e.index
+	if remaining > upNextThreshold {
+		return
+	}
+	if !e.upNextLastFail.IsZero() && time.Since(e.upNextLastFail) < e.upNextCooldown {
+		return
+	}
+	seedID := e.queue[len(e.queue)-1].ID
+	if seedID == "" {
+		return
+	}
+	qGen := e.queueGen
+	cont := e.upNextCont
+	playlistID := e.upNextPlaylistID
+	fetch := e.fetchUpNext
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	e.upNextCancel = cancel
+	e.upNextFetching = true
+	go e.runUpNextFill(ctx, cancel, fetch, qGen, seedID, playlistID, cont)
+}
+
+func filterUniqueTracks(existing, incoming []domain.Track) []domain.Track {
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, t := range existing {
+		if t.ID != "" {
+			seen[t.ID] = struct{}{}
+		}
+	}
+	var added []domain.Track
+	for _, t := range incoming {
+		if t.ID == "" {
+			continue
+		}
+		if _, dup := seen[t.ID]; dup {
+			continue
+		}
+		seen[t.ID] = struct{}{}
+		added = append(added, t)
+	}
+	return added
+}
+
+func (e *Engine) runUpNextFill(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	fetch upNextFetcherFunc,
+	qGen uint64,
+	seedID, playlistID string,
+	cont *pages.PageContinuation,
+) {
+	defer cancel()
+	page, err := fetch(ctx, seedID, playlistID, cont)
+
+	var added []domain.Track
+	var tailID string
+	needReseed := false
+
+	e.mu.Lock()
+	if e.closed || qGen != e.queueGen {
+		e.mu.Unlock()
+		return
+	}
+	if e.repeat != domain.RepeatOff {
+		e.upNextFetching = false
+		e.upNextCancel = nil
+		snap := e.snapshotLocked()
+		cb := e.onChange
+		e.mu.Unlock()
+		if cb != nil {
+			cb(snap)
+		}
+		return
+	}
+	if err == nil {
+		added = filterUniqueTracks(e.queue, page.Tracks)
+	}
+	if cont != nil && ctx.Err() == nil && (err != nil || len(added) == 0) && len(e.queue) > 0 {
+		tailID = e.queue[len(e.queue)-1].ID
+		needReseed = tailID != ""
+	}
+	e.mu.Unlock()
+
+	if needReseed {
+		reseedPage, reseedErr := fetch(ctx, tailID, "", nil)
+		if reseedErr == nil {
+			page = reseedPage
+			err = nil
+		} else if err == nil {
+			page = reseedPage
+			err = reseedErr
+		}
+	}
+
+	e.mu.Lock()
+	if e.closed || qGen != e.queueGen {
+		e.mu.Unlock()
+		return
+	}
+	e.upNextFetching = false
+	e.upNextCancel = nil
+	if e.repeat != domain.RepeatOff {
+		snap := e.snapshotLocked()
+		cb := e.onChange
+		e.mu.Unlock()
+		if cb != nil {
+			cb(snap)
+		}
+		return
+	}
+	if err != nil {
+		e.upNextLastFail = time.Now()
+		snap := e.snapshotLocked()
+		cb := e.onChange
+		e.mu.Unlock()
+		if cb != nil {
+			cb(snap)
+		}
+		return
+	}
+	added = filterUniqueTracks(e.queue, page.Tracks)
+	e.upNextCont = page.Continuation
+	e.upNextPlaylistID = page.PlaylistID
+	if len(added) > 0 {
+		e.ensureQueueUIDsLocked()
+		addedUIDs := make([]uint64, len(added))
+		for i := range added {
+			addedUIDs[i] = e.allocQueueUIDLocked()
+		}
+		e.unshuffledUIDs = append(slices.Clone(e.unshuffledUIDs), addedUIDs...)
+		batch := slices.Clone(added)
+		batchUIDs := slices.Clone(addedUIDs)
+		if e.shuffle && len(batch) > 1 {
+			shuffleSlice(batch, batchUIDs, false)
+		}
+		e.queue = append(slices.Clone(e.queue), batch...)
+		e.queueUIDs = append(slices.Clone(e.queueUIDs), batchUIDs...)
+		e.upNextLastFail = time.Time{}
+	} else {
+		e.upNextLastFail = time.Now()
+	}
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+func (e *Engine) tickLoop() {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.stopTick:
+			return
+		case <-ticker.C:
+			e.mu.Lock()
+			playing := e.activePlayer != nil && e.activePlayer.Playing()
+			var rep *playbackSession
+			var tickTask func()
+			if playing {
+				rep = e.activeReport
+				tickTask = rep.onTickTask(e.activePlayer.Position().Seconds())
+			}
+			e.mu.Unlock()
+			rep.run(tickTask)
+			if playing {
+				e.emit()
+			}
+		}
+	}
+}
+
+func (e *Engine) emit() {
+	e.mu.Lock()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+func (e *Engine) snapshotLocked() Snapshot {
+	snap := Snapshot{
+		Buffering:  e.buffering,
+		Volume:     e.volume,
+		Muted:      e.muted,
+		Shuffle:    e.shuffle,
+		Repeat:     e.repeat,
+		Queue:        slices.Clone(e.queue),
+		QueueIndex:   e.index,
+		QueueLoading: e.upNextFetching,
+		Error:        e.lastErr,
+	}
+	if e.index >= 0 && e.index < len(e.queue) {
+		t := e.queue[e.index]
+		snap.Current = &t
+		if t.DurationSec > 0 {
+			snap.Duration = time.Duration(t.DurationSec) * time.Second
+		}
+	}
+	if e.activePlayer != nil {
+		snap.Playing = e.activePlayer.Playing()
+		snap.Position = e.activePlayer.Position()
+		if d := e.activePlayer.Duration(); d > 0 {
+			snap.Duration = d
+		}
+	}
+	return snap
+}
