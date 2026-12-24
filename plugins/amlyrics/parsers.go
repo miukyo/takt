@@ -1084,12 +1084,12 @@ func ParseKPoeJSON(raw []byte) (*SourceResult, error) {
 		IsBackground bool   `json:"isBackground"`
 	}
 	type kpoeLine struct {
-		Time            int64          `json:"time"`
-		Duration        int64          `json:"duration"`
-		Text            string         `json:"text"`
-		Syllabus        []kpoeSyllable `json:"syllabus"`
-		Words           []kpoeSyllable `json:"words"`
-		Translation     *struct {
+		Time        int64          `json:"time"`
+		Duration    int64          `json:"duration"`
+		Text        string         `json:"text"`
+		Syllabus    []kpoeSyllable `json:"syllabus"`
+		Words       []kpoeSyllable `json:"words"`
+		Translation *struct {
 			Text string `json:"text"`
 		} `json:"translation"`
 		Transliteration *struct {
@@ -1098,9 +1098,9 @@ func ParseKPoeJSON(raw []byte) (*SourceResult, error) {
 		Element json.RawMessage `json:"element"`
 	}
 	type kpoePayload struct {
-		Type     string     `json:"type"`
-		Lyrics   []kpoeLine `json:"lyrics"`
-		Data     *struct {
+		Type   string     `json:"type"`
+		Lyrics []kpoeLine `json:"lyrics"`
+		Data   *struct {
 			Type   string     `json:"type"`
 			Lyrics []kpoeLine `json:"lyrics"`
 		} `json:"data"`
@@ -1286,18 +1286,28 @@ func ParseKPoeJSON(raw []byte) (*SourceResult, error) {
 // ParseLRC parses standard LRC timestamped lyrics into sorted Line entries.
 func ParseLRC(raw string) []Line {
 	var lines []Line
+	pendingBreak := false
 	for _, rawLine := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
 		rawLine = strings.TrimSpace(rawLine)
+		if rawLine == "" {
+			if len(lines) > 0 {
+				pendingBreak = true
+			}
+			continue
+		}
 		m := lrcLineRe.FindStringSubmatch(rawLine)
 		if len(m) != 3 {
 			continue
 		}
 		txt := strings.TrimSpace(m[2])
 		if txt == "" {
+			if len(lines) > 0 {
+				pendingBreak = true
+			}
 			continue
 		}
 		tags := lrcTagRe.FindAllStringSubmatch(m[1], -1)
-		for _, tg := range tags {
+		for ti, tg := range tags {
 			mins, _ := strconv.ParseInt(tg[1], 10, 64)
 			secs, _ := strconv.ParseInt(tg[2], 10, 64)
 			ms := int64(0)
@@ -1314,11 +1324,13 @@ func ParseLRC(raw string) []Line {
 			}
 			startMs := mins*60000 + secs*1000 + ms
 			lines = append(lines, Line{
-				Text:    txt,
-				StartMs: startMs,
-				RTL:     IsRTL(txt),
+				Text:           txt,
+				StartMs:        startMs,
+				ParagraphBreak: pendingBreak && ti == 0,
+				RTL:            IsRTL(txt),
 			})
 		}
+		pendingBreak = false
 	}
 	sort.SliceStable(lines, func(i, j int) bool {
 		return lines[i].StartMs < lines[j].StartMs
@@ -1380,19 +1392,30 @@ func FromPlainText(provider, raw string) *SourceResult {
 	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	var lines []Line
 	var plain strings.Builder
+	pendingBlanks := 0
+	seenText := false
 	for _, ln := range strings.Split(raw, "\n") {
 		txt := strings.TrimSpace(ln)
 		if txt == "" {
+			if seenText {
+				pendingBlanks++
+			}
 			continue
 		}
 		if plain.Len() > 0 {
 			plain.WriteByte('\n')
+			for range pendingBlanks {
+				plain.WriteByte('\n')
+			}
 		}
 		plain.WriteString(txt)
 		lines = append(lines, Line{
-			Text: txt,
-			RTL:  IsRTL(txt),
+			Text:           txt,
+			ParagraphBreak: seenText && pendingBlanks > 0,
+			RTL:            IsRTL(txt),
 		})
+		seenText = true
+		pendingBlanks = 0
 	}
 	if len(lines) == 0 {
 		return nil
@@ -1692,6 +1715,9 @@ func ParseProviderPayload(provider, raw string) *SourceResult {
 		for i, ln := range lines {
 			if i > 0 {
 				plain.WriteByte('\n')
+				if ln.ParagraphBreak {
+					plain.WriteByte('\n')
+				}
 			}
 			plain.WriteString(ln.Text)
 		}

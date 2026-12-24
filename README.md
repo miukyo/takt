@@ -97,7 +97,7 @@
   <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-1.x86_64.rpm"><img alt="Download the Linux x64 .rpm " src=".github/badges/linux-x64-rpm.svg"></a>
   <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-1.aarch64.rpm"><img alt="Download the Linux arm64 .rpm " src=".github/badges/linux-arm64-rpm.svg"></a>
   <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-linux-amd64.tar.gz"><img alt="Download the Linux x64 .tar.gz " src=".github/badges/linux-x64-tar.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-linux-arm64.tar.gz"><img alt="Download the Linux x64 .tar.gz " src=".github/badges/linux-arm64-tar.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.0/takt-0.1.0-linux-arm64.tar.gz"><img alt="Download the Linux arm64 .tar.gz " src=".github/badges/linux-arm64-tar.svg"></a>
 </p>
 <br/>
 

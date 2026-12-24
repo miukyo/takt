@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"takt/internal/domain"
+	"takt/internal/ui/fonts"
 )
 
 func TestParseTTMLSyllablesBGAndDuet(t *testing.T) {
@@ -391,6 +392,104 @@ func TestBuildWordRowsSpacesAndWipeAdvances(t *testing.T) {
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestWordRowsWrapLongCJKAndMatchMeasurement(t *testing.T) {
+	text := strings.Repeat("这是一段很长的歌词没有空格需要自动换行显示", 3)
+	var syls []Syllable
+	for _, r := range text {
+		syls = append(syls, Syllable{Text: string(r), StartMs: 0, EndMs: 1000, Part: true})
+	}
+	ln := Line{Text: text, IsWordSynced: true, Syllables: syls}
+
+	rows, leadH := layoutWordRows(syls, s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.LineHeight(1.22)), 30, 176)
+	if len(rows) < 3 {
+		t.Fatalf("expected long CJK word-synced line to wrap to at least 3 rows, got %d", len(rows))
+	}
+	for i, row := range rows {
+		if row.width > 176.5 {
+			t.Fatalf("row %d overflows max width: width=%v max=176", i, row.width)
+		}
+	}
+
+	var cache lineLayoutCache
+	cache.ensure(nil, ln, 200, 30, 12, 7, false, "")
+	if diff := cache.totalH - measureLineStatic(ln, 200, 30, 12, 7, false, ""); diff < -0.01 || diff > 0.01 {
+		t.Fatalf("word-synced layout height %v differs from measured %v", cache.totalH, measureLineStatic(ln, 200, 30, 12, 7, false, ""))
+	}
+	if diff := cache.leadH - leadH; diff < -0.01 || diff > 0.01 {
+		t.Fatalf("cache lead height %v differs from layout %v", cache.leadH, leadH)
+	}
+
+	longToken := []Syllable{{Text: "Supercalifragilisticexpialidocious", StartMs: 0, EndMs: 1000, Part: false}}
+	tokenRows, _ := layoutWordRows(longToken, s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.LineHeight(1.22)), 30, 176)
+	if len(tokenRows) < 2 {
+		t.Fatalf("expected long unbroken token to wrap, got %d row(s)", len(tokenRows))
+	}
+	for i, row := range tokenRows {
+		if row.width > 176.5 {
+			t.Fatalf("long token row %d overflows max width: width=%v", i, row.width)
+		}
+	}
+}
+
+func TestLyricLayoutUsesThemeFont(t *testing.T) {
+	if err := fonts.Register(); err != nil {
+		t.Fatal(err)
+	}
+	base := s.Of(s.FontSize(30), s.FontWeight(s.Bold), s.LineHeight(1.22))
+	theme := lyricTextStyle(fonts.Family, s.FontSize(30), s.FontWeight(s.Bold), s.LineHeight(1.22))
+	if ui.ShapeText("Hello world", base, 0).Width == ui.ShapeText("Hello world", theme, 0).Width {
+		t.Fatal("expected explicit theme font to change lyric text layout")
+	}
+
+	syls := []Syllable{
+		{Text: "Hello ", StartMs: 0, EndMs: 500},
+		{Text: "world", StartMs: 500, EndMs: 1000},
+	}
+	ln := Line{Text: "Hello world", IsWordSynced: true, Syllables: syls}
+	rows, leadH := layoutWordRows(syls, theme, 30, 176)
+	var cache lineLayoutCache
+	cache.ensure(nil, ln, 200, 30, 12, 7, false, fonts.Family)
+	if cache.font != fonts.Family || cache.leadH != leadH || len(cache.leadRows) != len(rows) {
+		t.Fatalf("cache did not use theme font layout: font=%q leadH=%v rows=%d, want font=%q leadH=%v rows=%d", cache.font, cache.leadH, len(cache.leadRows), fonts.Family, leadH, len(rows))
+	}
+	if diff := cache.totalH - measureLineStatic(ln, 200, 30, 12, 7, false, fonts.Family); diff < -0.01 || diff > 0.01 {
+		t.Fatalf("theme font cache height %v differs from measurement %v", cache.totalH, measureLineStatic(ln, 200, 30, 12, 7, false, fonts.Family))
+	}
+	cache.ensure(nil, ln, 200, 30, 12, 7, false, "")
+	if cache.font != "" {
+		t.Fatalf("cache did not invalidate on font change: font=%q", cache.font)
+	}
+}
+
+func TestParseLRCBlankLinesSetParagraphBreaks(t *testing.T) {
+	lines := ParseLRC("[00:01.00]first\n[00:02.00]second\n\n[00:04.00]third\n[00:05.00]\n[00:06.00]fourth\n\n\n[00:08.00]fifth\n")
+	if len(lines) != 5 {
+		t.Fatalf("ParseLRC lines = %+v, want 5", lines)
+	}
+	wantBreaks := []bool{false, false, true, true, true}
+	for i, want := range wantBreaks {
+		if lines[i].ParagraphBreak != want {
+			t.Fatalf("line %d (%q) ParagraphBreak=%v, want %v", i, lines[i].Text, lines[i].ParagraphBreak, want)
+		}
+	}
+}
+
+func TestFromPlainTextPreservesBlankLines(t *testing.T) {
+	src := FromPlainText("test", "\n\nfirst\nsecond\n\nthird\n\n\nfourth\n\n")
+	if src == nil || len(src.Lines) != 4 {
+		t.Fatalf("FromPlainText lines = %+v, want 4", src)
+	}
+	wantBreaks := []bool{false, false, true, true}
+	for i, want := range wantBreaks {
+		if src.Lines[i].ParagraphBreak != want {
+			t.Fatalf("line %d ParagraphBreak=%v, want %v", i, src.Lines[i].ParagraphBreak, want)
+		}
+	}
+	if got, want := src.PlainText, "first\nsecond\n\nthird\n\n\nfourth"; got != want {
+		t.Fatalf("PlainText = %q, want %q", got, want)
 	}
 }
 
@@ -779,6 +878,27 @@ func TestBitChordProvidersFetchAndRank(t *testing.T) {
 	}
 	if st.Active().Provider != "BetterLyrics" {
 		t.Fatalf("expected BetterLyrics ranked first, got %q", st.Active().Provider)
+	}
+}
+
+func TestLineTopForScrollIncludesParagraphBreaks(t *testing.T) {
+	lines := []Line{
+		{Text: "first"},
+		{Text: "second", ParagraphBreak: true},
+		{Text: "third", ParagraphBreak: true},
+	}
+	heights := []float32{40, 40, 40}
+	gapHeights := []float32{26}
+	gapIdx := map[int]int{1: 0}
+	top := lineTopForScroll(2, heights, gapHeights, gapIdx, lines, 36, 18)
+	want := float32(36 + (40+18)*2 + (26 + 18) + 18*0.9*2)
+	if diff := top - want; diff < -0.01 || diff > 0.01 {
+		t.Fatalf("lineTopForScroll = %v, want %v", top, want)
+	}
+	const viewportH, ratio = 500, 0.34
+	target := scrollTargetForLine(top, heights[2], viewportH, ratio)
+	if got := top + heights[2]*0.5 - target; got < viewportH*ratio-0.01 || got > viewportH*ratio+0.01 {
+		t.Fatalf("active line screen y = %v, want %v", got, viewportH*ratio)
 	}
 }
 

@@ -63,7 +63,6 @@ func Sidebar(st *state.Store) ui.Element {
 						ui.Badge(func() string { return fmt.Sprintf("%d", len(st.Favorites.Get())) })
 					})
 				})
-				ui.SidebarItem("recent", icons.Clock, "Recently Played")
 				ui.SidebarItem("lib-albums", icons.Album, "Albums").Children(func() {
 					ui.Show(func() bool { return st.IsSignedIn() && len(st.LibraryAlbums.Get()) > 0 }, func() {
 						ui.Badge(func() string { return fmt.Sprintf("%d", len(st.LibraryAlbums.Get())) })
@@ -84,6 +83,7 @@ func Sidebar(st *state.Store) ui.Element {
 						ui.Badge(func() string { return fmt.Sprintf("%d", len(st.SidebarPlaylists())) })
 					})
 				})
+				ui.SidebarItem("recent", icons.Clock, "Recently Played")
 				ui.SidebarItem("spotify", icons.Disc, "Spotify")
 			})
 			ui.SidebarSectionWith("Playlists", st.PlaylistsSectionOpen, ui.SidebarSectionOptions{

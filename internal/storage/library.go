@@ -18,11 +18,13 @@ const (
 type Store struct {
 	path string
 
-	mu     sync.Mutex
-	dirty  bool
-	closed bool
-	saved  chan struct{}
-	snap   domain.LibrarySnapshot
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	version uint64
+	dirty   bool
+	closed  bool
+	saved   chan struct{}
+	snap    domain.LibrarySnapshot
 }
 
 // NewDefaultStore creates a Store rooted in os.UserConfigDir()/takt/library.json.
@@ -56,6 +58,8 @@ func (s *Store) Path() string { return s.path }
 
 // Load reads and normalizes the snapshot from disk. Missing or corrupt files return defaults.
 func (s *Store) Load() domain.LibrarySnapshot {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -82,6 +86,7 @@ func (s *Store) SaveAsync(snap domain.LibrarySnapshot) {
 		return
 	}
 	s.snap = normalizeSnapshot(snap)
+	s.version++
 	s.dirty = true
 	if s.saved == nil {
 		s.saved = make(chan struct{})
@@ -103,8 +108,11 @@ func (s *Store) Close() {
 
 // SaveSync writes snap immediately and atomically to disk.
 func (s *Store) SaveSync(snap domain.LibrarySnapshot) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	s.mu.Lock()
 	s.snap = normalizeSnapshot(snap)
+	s.version++
 	toWrite := cloneSnapshot(s.snap)
 	s.dirty = false
 	s.mu.Unlock()
@@ -122,10 +130,18 @@ func (s *Store) flushLoop() {
 			return
 		}
 		toWrite := cloneSnapshot(s.snap)
+		version := s.version
 		s.dirty = false
 		s.mu.Unlock()
 
-		_ = writeAtomic(s.path, toWrite)
+		s.writeMu.Lock()
+		s.mu.Lock()
+		stale := s.version != version
+		s.mu.Unlock()
+		if !stale {
+			_ = writeAtomic(s.path, toWrite)
+		}
+		s.writeMu.Unlock()
 	}
 }
 

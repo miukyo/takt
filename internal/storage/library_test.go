@@ -49,6 +49,32 @@ func TestStoreSaveAndLoad(t *testing.T) {
 	}
 }
 
+func TestStoreSaveSyncWinsOverPendingAsync(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	for i := 0; i < 40; i++ {
+		st := NewStore(path)
+		st.SaveAsync(domain.LibrarySnapshot{Volume: 0.1, Appearance: "light"})
+		want := domain.LibrarySnapshot{
+			Volume:                 0.42,
+			Appearance:             "dark",
+			DisableLyricsBlur:      true,
+			HideLyricsTranslations: true,
+			LyricsProviderOrder:    []string{"betterlyrics", "lrc.red"},
+		}
+		err := st.SaveSync(want)
+		st.Close()
+		if err != nil {
+			t.Fatalf("SaveSync: %v", err)
+		}
+		loaded := NewStore(path).Load()
+		if loaded.Volume != want.Volume || loaded.Appearance != want.Appearance ||
+			!loaded.DisableLyricsBlur || !loaded.HideLyricsTranslations ||
+			len(loaded.LyricsProviderOrder) != 2 || loaded.LyricsProviderOrder[0] != "betterlyrics" {
+			t.Fatalf("SaveSync snapshot clobbered by pending async write: %+v", loaded)
+		}
+	}
+}
+
 func TestStoreCloseWaitsForPendingWrite(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "library.json")
 	st := NewStore(path)
