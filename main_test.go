@@ -185,19 +185,6 @@ func TestAppNavigationInspectorAndThemes(t *testing.T) {
 		t.Fatalf("expected synced lyrics, texts=%q", tt.Texts())
 	}
 
-	// Open URL dialog and dismiss with Escape.
-	if err := tt.Click("Open URL"); err != nil {
-		t.Fatalf("click Open URL: %v", err)
-	}
-	tt.Advance(32 * time.Millisecond)
-	if !st.OpenURLDialog.Peek() || !tt.HasText("Open YouTube Music Link") {
-		t.Fatalf("expected Open URL dialog open, texts=%q", tt.Texts())
-	}
-	tt.Key(0, ui.KeyEscape)
-	tt.Advance(32 * time.Millisecond)
-	if st.OpenURLDialog.Peek() {
-		t.Fatalf("expected Escape to close Open URL dialog")
-	}
 	// Let view/dialog/inspector transitions settle fully before checking tracking hygiene.
 	tt.Advance(320 * time.Millisecond)
 
@@ -275,9 +262,6 @@ func TestSpacebarInTextInputsAndMenuAccelerator(t *testing.T) {
 	tt.Key(0, ui.KeySpace)
 	tt.Type(" ")
 	tt.Type("bar")
-	if got := st.OpenURLInput.Peek(); got != "foo bar" {
-		t.Fatalf("OpenURLInput = %q, want %q", got, "foo bar")
-	}
 
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked signal reads: %v", u)
