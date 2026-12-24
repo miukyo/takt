@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io/fs"
 	"path/filepath"
 	"testing"
 	"time"
@@ -50,6 +49,7 @@ func (s *testAuthSecrets) Delete(key string) error {
 func newFixtureStore(t *testing.T) *state.Store {
 	t.Helper()
 	lib := storage.NewStore(filepath.Join(t.TempDir(), "library.json"))
+	t.Cleanup(lib.Close)
 	track1 := domain.Track{
 		ID:          "dQw4w9WgXcQ",
 		Title:       "Midnight Drive",
@@ -753,24 +753,13 @@ func TestAuthDialogSignInAndSignOutFlow(t *testing.T) {
 }
 func TestShuffleQueueInInspectorPreservesUnplayedSongs(t *testing.T) {
 	dir := t.TempDir()
-	t.Cleanup(func() {
-		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-			if err != nil || p != dir {
-				t.Logf("tempdir entry: %s (dir=%v, err=%v)", p, d != nil && d.IsDir(), err)
-			}
-			return nil
-		})
-	})
 
 	lib := storage.NewStore(filepath.Join(dir, "library.json"))
+	t.Cleanup(lib.Close)
 	snap := domain.LibrarySnapshot{Volume: 0.75}
 	eng := player.NewEngine(nil, nil, snap)
 	st := state.NewStore(nil, eng, nil, lib, snap)
-	t.Cleanup(func() {
-		// If state.Store or storage.Store has Close()/Flush(), call them here
-		// before eng.Close() and before TempDir's RemoveAll runs.
-		eng.Close()
-	})
+	t.Cleanup(eng.Close)
 
 	tt := ui.NewTester(appui.AppView(st), 1220, 780)
 	tt.Advance(32 * time.Millisecond)

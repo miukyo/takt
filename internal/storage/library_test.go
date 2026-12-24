@@ -3,6 +3,7 @@ package storage
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"takt/internal/domain"
 )
@@ -45,5 +46,22 @@ func TestStoreSaveAndLoad(t *testing.T) {
 	}
 	if len(loaded.RecentSearches) != 2 || loaded.RecentSearches[0] != "ambient" {
 		t.Errorf("unexpected searches: %+v", loaded.RecentSearches)
+	}
+}
+
+func TestStoreCloseWaitsForPendingWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	st := NewStore(path)
+	st.SaveAsync(domain.LibrarySnapshot{Volume: 0.33})
+	st.Close()
+
+	if loaded := NewStore(path).Load(); loaded.Volume != 0.33 {
+		t.Fatalf("pending write not flushed on Close: %+v", loaded)
+	}
+
+	st.SaveAsync(domain.LibrarySnapshot{Volume: 0.99})
+	time.Sleep(20 * time.Millisecond)
+	if loaded := NewStore(path).Load(); loaded.Volume != 0.33 {
+		t.Fatalf("SaveAsync after Close wrote to disk: %+v", loaded)
 	}
 }

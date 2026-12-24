@@ -32,6 +32,7 @@ func main() {
 	yt := ytmusic.NewClient()
 	art := artwork.NewCache()
 	libStore := storage.NewDefaultStore()
+	defer libStore.Close()
 	saved := libStore.Load()
 
 	eng := player.NewEngine(yt, art, saved)

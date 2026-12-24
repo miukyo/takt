@@ -18,10 +18,11 @@ const (
 type Store struct {
 	path string
 
-	mu    sync.Mutex
-	dirty bool
-	saved chan struct{}
-	snap  domain.LibrarySnapshot
+	mu     sync.Mutex
+	dirty  bool
+	closed bool
+	saved  chan struct{}
+	snap   domain.LibrarySnapshot
 }
 
 // NewDefaultStore creates a Store rooted in os.UserConfigDir()/takt/library.json.
@@ -76,6 +77,10 @@ func (s *Store) Load() domain.LibrarySnapshot {
 // SaveAsync schedules an atomic background write of snap without blocking the caller.
 func (s *Store) SaveAsync(snap domain.LibrarySnapshot) {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.snap = normalizeSnapshot(snap)
 	s.dirty = true
 	if s.saved == nil {
@@ -83,6 +88,17 @@ func (s *Store) SaveAsync(snap domain.LibrarySnapshot) {
 		go s.flushLoop()
 	}
 	s.mu.Unlock()
+}
+
+// Close stops accepting asynchronous writes and waits for any pending write to finish.
+func (s *Store) Close() {
+	s.mu.Lock()
+	s.closed = true
+	ch := s.saved
+	s.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
 }
 
 // SaveSync writes snap immediately and atomically to disk.

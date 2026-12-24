@@ -48,6 +48,7 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 
 	libPath := filepath.Join(t.TempDir(), "library.json")
 	lib := storage.NewStore(libPath)
+	defer lib.Close()
 	st := NewStore(nil, nil, nil, lib, domain.LibrarySnapshot{Volume: 0.7})
 	defer st.CloseIntegrations()
 
