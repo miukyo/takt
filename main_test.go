@@ -250,19 +250,6 @@ func TestSpacebarInTextInputsAndMenuAccelerator(t *testing.T) {
 		t.Fatalf("SearchQuery = %q, want %q", got, "hello world")
 	}
 
-	// Spacebar inside Open URL dialog text input.
-	if err := tt.Click("Open URL"); err != nil {
-		t.Fatalf("click Open URL: %v", err)
-	}
-	tt.Advance(32 * time.Millisecond)
-	if err := tt.Click("YouTube Music URL"); err != nil {
-		t.Fatalf("focus Open URL input: %v", err)
-	}
-	tt.Type("foo")
-	tt.Key(0, ui.KeySpace)
-	tt.Type(" ")
-	tt.Type("bar")
-
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked signal reads: %v", u)
 	}
@@ -363,7 +350,7 @@ func TestDetailBrowseAndSidebarCollapse(t *testing.T) {
 	if !tt.HasText("Playing Next") {
 		t.Fatalf("expected right inspector content after open + resize, texts=%q", tt.Texts())
 	}
-	for _, lbl := range []string{"Toggle Sidebar", "Back", "Quick Search", "Open URL"} {
+	for _, lbl := range []string{"Toggle Sidebar", "Back", "Quick Search"} {
 		if _, ok := tt.Find(lbl); !ok {
 			t.Fatalf("expected TopBar button %q while inspector is open", lbl)
 		}
