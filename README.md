@@ -78,26 +78,26 @@
 <h3>Windows</h3>
 <p><sub>Windows 10+</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-setup-0.1.1-amd64.exe"><img alt="Download the Windows x64 installer" src=".github/badges/windows-x64.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-setup-0.1.1-arm64.exe"><img alt="Download the Windows ARM64 installer" src=".github/badges/windows-arm64.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-setup-0.1.2-amd64.exe"><img alt="Download the Windows x64 installer" src=".github/badges/windows-x64.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-setup-0.1.2-arm64.exe"><img alt="Download the Windows ARM64 installer" src=".github/badges/windows-arm64.svg"></a>
 </p>
 
 <h3>macOS</h3>
 <p><sub>macOS 15+ · unsigned, so you need to trust it on first launch</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-0.1.1-arm64.dmg"><img alt="Download the macOS DMG for Apple silicon" src=".github/badges/macos-apple-silicon.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-0.1.1-amd64.dmg"><img alt="Download the macOS DMG for Intel" src=".github/badges/macos-intel.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-0.1.2-arm64.dmg"><img alt="Download the macOS DMG for Apple silicon" src=".github/badges/macos-apple-silicon.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-0.1.2-amd64.dmg"><img alt="Download the macOS DMG for Intel" src=".github/badges/macos-intel.svg"></a>
 </p>
 
 <h3>Linux</h3>
 <p><sub>.deb, .rpm, and .tar.gz</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt_0.1.1_amd64.deb"><img alt="Download the Linux x64 .deb " src=".github/badges/linux-x64-deb.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt_0.1.1_arm64.deb"><img alt="Download the Linux arm64 .deb " src=".github/badges/linux-arm64-deb.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-0.1.1-1.x86_64.rpm"><img alt="Download the Linux x64 .rpm " src=".github/badges/linux-x64-rpm.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-0.1.1-1.aarch64.rpm"><img alt="Download the Linux arm64 .rpm " src=".github/badges/linux-arm64-rpm.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-0.1.1-linux-amd64.tar.gz"><img alt="Download the Linux x64 .tar.gz " src=".github/badges/linux-x64-tar.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.1/takt-0.1.1-linux-arm64.tar.gz"><img alt="Download the Linux arm64 .tar.gz " src=".github/badges/linux-arm64-tar.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt_0.1.2_amd64.deb"><img alt="Download the Linux x64 .deb " src=".github/badges/linux-x64-deb.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt_0.1.2_arm64.deb"><img alt="Download the Linux arm64 .deb " src=".github/badges/linux-arm64-deb.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-0.1.2-1.x86_64.rpm"><img alt="Download the Linux x64 .rpm " src=".github/badges/linux-x64-rpm.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-0.1.2-1.aarch64.rpm"><img alt="Download the Linux arm64 .rpm " src=".github/badges/linux-arm64-rpm.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-0.1.2-linux-amd64.tar.gz"><img alt="Download the Linux x64 .tar.gz " src=".github/badges/linux-x64-tar.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.2/takt-0.1.2-linux-arm64.tar.gz"><img alt="Download the Linux arm64 .tar.gz " src=".github/badges/linux-arm64-tar.svg"></a>
 </p>
 <br/>
 
@@ -131,7 +131,7 @@ go run .
 go tool mygo build
 ```
 
-Builds are written to `build/`. Pushing a version tag such as `v0.1.1` starts the signed release workflow.
+Builds are written to `build/`. Pushing a version tag such as `v0.1.2` starts the signed release workflow.
 
 </div>
 
