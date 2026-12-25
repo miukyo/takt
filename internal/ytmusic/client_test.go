@@ -114,6 +114,69 @@ func TestMapYTItem(t *testing.T) {
 	}
 }
 
+func TestMapSectionsInheritsLeadingArtist(t *testing.T) {
+	dur := 215
+	sections := mapSections([]pages.Section{
+		{
+			Title: "The Weeknd",
+			Items: []pages.YTItem{
+				pages.ArtistItem{ID: "UClYV6hHlupm_S_ObS1W-DYw", Title: "The Weeknd"},
+				pages.SongItem{ID: "song1", Title: "Die For You", DurationSeconds: &dur},
+				pages.SongItem{
+					ID:    "song2",
+					Title: "Starboy",
+					Album: &pages.AlbumRef{ID: "MPRE1", Name: "Starboy"},
+				},
+				pages.SongItem{
+					ID:      "song3",
+					Title:   "Never Gonna Give You Up",
+					Artists: []pages.ArtistRef{{ID: "UC1", Name: "Rick Astley"}},
+				},
+			},
+		},
+		{
+			Title: "Songs",
+			Items: []pages.YTItem{
+				pages.SongItem{ID: "song4", Title: "No Leading Artist"},
+			},
+		},
+	})
+	if len(sections) != 2 || len(sections[0].Items) != 4 {
+		t.Fatalf("unexpected mapped sections: %+v", sections)
+	}
+	first := sections[0].Items[1]
+	if len(first.Artists) != 1 || first.Artists[0].Name != "The Weeknd" || first.Artists[0].ID != "UClYV6hHlupm_S_ObS1W-DYw" {
+		t.Errorf("expected inherited artist, got %+v", first.Artists)
+	}
+	if first.Subtitle != "The Weeknd" {
+		t.Errorf("subtitle = %q, want artist name", first.Subtitle)
+	}
+	if first.Track == nil || len(first.Track.Artists) != 1 || first.Track.Artists[0].Name != "The Weeknd" {
+		t.Errorf("expected track artist inheritance, got %+v", first.Track)
+	}
+
+	second := sections[0].Items[2]
+	if len(second.Artists) != 1 || second.Artists[0].Name != "The Weeknd" || second.Subtitle != "The Weeknd · Starboy" {
+		t.Errorf("unexpected album song mapping: %+v", second)
+	}
+	if second.Track == nil || len(second.Track.Artists) != 1 || second.Track.Artists[0].Name != "The Weeknd" {
+		t.Errorf("expected track artist inheritance for album song, got %+v", second.Track)
+	}
+
+	third := sections[0].Items[3]
+	if len(third.Artists) != 1 || third.Artists[0].Name != "Rick Astley" {
+		t.Errorf("existing artist was overwritten: %+v", third.Artists)
+	}
+	if third.Track == nil || len(third.Track.Artists) != 1 || third.Track.Artists[0].Name != "Rick Astley" {
+		t.Errorf("existing track artist was overwritten: %+v", third.Track)
+	}
+
+	noLeading := sections[1].Items[0]
+	if len(noLeading.Artists) != 0 || noLeading.Subtitle != "" {
+		t.Errorf("unexpected inference without leading artist: %+v", noLeading)
+	}
+}
+
 func TestExtractSuggestions(t *testing.T) {
 	raw := map[string]any{
 		"contents": []any{

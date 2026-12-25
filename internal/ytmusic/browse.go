@@ -401,6 +401,7 @@ func mapSections(sections []pages.Section) []domain.Section {
 		if len(items) == 0 {
 			continue
 		}
+		items = inheritLeadingArtist(items)
 		ds := domain.Section{
 			Title: sec.Title,
 			Items: items,
@@ -422,18 +423,49 @@ func mapSections(sections []pages.Section) []domain.Section {
 	return out
 }
 
+func inheritLeadingArtist(items []domain.ShelfItem) []domain.ShelfItem {
+	if len(items) < 2 || items[0].Kind != domain.KindArtist {
+		return items
+	}
+	name := strings.TrimSpace(items[0].Title)
+	if name == "" {
+		return items
+	}
+	for i := 1; i < len(items); i++ {
+		item := &items[i]
+		if item.Kind != domain.KindSong || len(item.Artists) > 0 {
+			continue
+		}
+		if item.Track != nil && len(item.Track.Artists) > 0 {
+			continue
+		}
+		artist := domain.ArtistRef{ID: items[0].ID, Name: name}
+		item.Artists = []domain.ArtistRef{artist}
+		if item.Track != nil {
+			item.Track.Artists = []domain.ArtistRef{artist}
+		}
+		item.Subtitle = songSubtitle(item.Artists, item.Album)
+	}
+	return items
+}
+
+func songSubtitle(artists []domain.ArtistRef, album *domain.AlbumRef) string {
+	sub := domain.JoinArtists(artists)
+	if album != nil && album.Name != "" {
+		if sub != "" {
+			sub += " · " + album.Name
+		} else {
+			sub = album.Name
+		}
+	}
+	return sub
+}
+
 func mapYTItem(raw pages.YTItem) (domain.ShelfItem, bool) {
 	switch x := raw.(type) {
 	case pages.SongItem:
 		tr := mapSong(x)
-		sub := domain.JoinArtists(tr.Artists)
-		if tr.Album != nil && tr.Album.Name != "" {
-			if sub != "" {
-				sub += " · " + tr.Album.Name
-			} else {
-				sub = tr.Album.Name
-			}
-		}
+		sub := songSubtitle(tr.Artists, tr.Album)
 		return domain.ShelfItem{
 			Kind:        domain.KindSong,
 			ID:          x.ID,
