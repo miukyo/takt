@@ -3,7 +3,7 @@
 <br/>
 <br/>
 
-<img src="resources/logo.png" alt="Takt app icon" width="200" />
+<img src=".github/logo.png" alt="Takt app icon" width="200" />
 
 ### A Native Desktop YouTube Music Client
 

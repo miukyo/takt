@@ -48,12 +48,7 @@ func renderSpotifyHub(st *state.Store) {
 	})
 
 	// Public Spotify Playlist URL Importer card.
-	ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(10)).Material(squircleglass.Surface{
-		CornerRadius: 18,
-		Fill:         s.Palette.Surface,
-		Border:       s.Transparent,
-		BottomGlow:   0,
-	}).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 		ui.Text("Import Public Playlist").Style(theme.Headline)
 		ui.Text("Paste any public Spotify playlist URL to browse, play, or import it into YouTube Music.").Style(theme.Callout)
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {

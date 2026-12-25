@@ -17,6 +17,9 @@ import (
 //go:embed logo.png
 var logoPNG []byte
 
+//go:embed logo-black.png
+var logoBlackPNG []byte
+
 // Sidebar renders the two-level macOS navigation sidebar (Discover & Library).
 func Sidebar(st *state.Store) ui.Element {
 	c := ui.Current()
@@ -45,9 +48,14 @@ func Sidebar(st *state.Store) ui.Element {
 			})).
 			DragWindow().
 			Children(func() {
-				var logo, _ = ui.DecodeBitmap(logoPNG)
-				// ui.Text("Takt").Style(s.FontSize(16), s.FontWeight(s.Bold), s.SingleLine(true))
-				ui.Image(logo).Fit(ui.Contain).Style(s.Width(64), s.Height(64))
+				ui.Dynamic(func() {
+					logoBytes := logoPNG
+					if !c.Theme().Dark {
+						logoBytes = logoBlackPNG
+					}
+					logo, _ := ui.DecodeBitmap(logoBytes)
+					ui.Image(logo).Fit(ui.Contain).Style(s.Width(64), s.Height(64))
+				})
 			})
 
 		ui.Sidebar(st.SidebarID, func() {
