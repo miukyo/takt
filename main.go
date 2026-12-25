@@ -54,6 +54,8 @@ func main() {
 	defer eng.Close()
 	defer yt.Close()
 	defer st.FlushPlayback()
+	stopCookieRotation := st.StartCookieRotation()
+	defer stopCookieRotation()
 
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(appui.BuildMenuWithUpdateItem(st, updater.MenuItem()))

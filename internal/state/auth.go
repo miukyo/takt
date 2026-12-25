@@ -33,7 +33,7 @@ func (s *Store) RestoreSavedSession() {
 	}
 
 	if s.YT != nil {
-		if err := s.YT.SetAuthSession(saved.CookieHeader, saved.DataSyncID, saved.DelegatedSessionID, saved.AuthUser); err != nil {
+		if err := s.setYTAuthSession(saved.CookieHeader, saved.DataSyncID, saved.DelegatedSessionID, saved.AuthUser); err != nil {
 			_ = authStore.Clear()
 			return
 		}
@@ -56,41 +56,23 @@ func (s *Store) RestoreSavedSession() {
 	s.SyncLibrary()
 
 	gen := s.authGen.Load()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
 	go func() {
 		defer cancel()
-		info, verifyErr := s.YT.FetchAccountInfo(ctx)
+		s.authVerifyMu.Lock()
+		finalSession, info, verifyErr := s.verifySessionWithRecovery(ctx, gen, true)
+		s.authVerifyMu.Unlock()
 		s.Post(func() {
 			if gen != s.authGen.Load() {
 				return
 			}
 			if verifyErr != nil {
 				if errors.Is(verifyErr, ytmusic.ErrNotAuthenticated) {
-					s.YT.ClearAuthSession()
-					_ = authStore.Clear()
-					s.ResetHistorySync()
-					s.ResetPlaylistSync()
-					s.ResetFavoritesSync()
-					s.ResetLibrarySync()
-					s.Account.Set(nil)
-					s.ClearHomeCache()
-					s.RefreshCurrent()
-					s.Toast("YouTube Music session expired. Please sign in again.")
+					s.expireSession(authStore)
 				}
 				return
 			}
-			updated := info.Account
-			updated.Source = saved.Source
-			if info.DataSyncID != saved.DataSyncID || info.DelegatedSessionID != saved.DelegatedSessionID {
-				_ = s.YT.SetAuthSession(saved.CookieHeader, info.DataSyncID, info.DelegatedSessionID, info.AuthUser)
-			}
-			refreshed := saved
-			refreshed.DataSyncID = info.DataSyncID
-			refreshed.DelegatedSessionID = info.DelegatedSessionID
-			refreshed.AuthUser = info.AuthUser
-			refreshed.Account = updated
-			_ = authStore.Save(refreshed)
-			s.Account.Set(&updated)
+			s.applyVerifiedAccount(finalSession, info)
 			s.SyncHistory()
 		})
 	}()
@@ -193,7 +175,7 @@ func (s *Store) SignInWithWebView() {
 					s.AuthStatus.Set("")
 					return
 				}
-				s.completeCookieSignIn(gen, res.CookieHeader, "WebView")
+				s.completeCookieSignIn(gen, res.CookieHeader, "WebView", "", "")
 			})
 		},
 	)
@@ -285,7 +267,7 @@ func (s *Store) importBrowserCookies(profile domain.BrowserProfile, closeFirst b
 			if strings.TrimSpace(sourceLabel) == "" {
 				sourceLabel = label
 			}
-			s.completeCookieSignIn(gen, cookieHeader, sourceLabel)
+			s.completeCookieSignIn(gen, cookieHeader, sourceLabel, profileCopy.ID, profileCopy.Browser)
 		})
 	}()
 }
@@ -296,16 +278,16 @@ func (s *Store) VerifyCurrentSession() {
 		return
 	}
 	gen := s.beginAuthOperation("Refreshing account session…")
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
 	s.setAuthCancel(gen, cancel)
 
-	s.authMu.Lock()
-	authStore := s.AuthStore
-	s.authMu.Unlock()
+	authStore := s.authStoreRef()
 
 	go func() {
 		defer cancel()
-		info, err := s.YT.FetchAccountInfo(ctx)
+		s.authVerifyMu.Lock()
+		finalSession, info, err := s.verifySessionWithRecovery(ctx, gen, true)
+		s.authVerifyMu.Unlock()
 		s.Post(func() {
 			if gen != s.authGen.Load() {
 				return
@@ -314,31 +296,13 @@ func (s *Store) VerifyCurrentSession() {
 			s.AuthStatus.Set("")
 			if err != nil {
 				if errors.Is(err, ytmusic.ErrNotAuthenticated) {
-					s.SignOut()
-					s.Toast("YouTube Music session expired. Please sign in again.")
+					s.expireSession(authStore)
 					return
 				}
 				s.AuthErr.Set("Could not refresh session. Check your connection and try again.")
 				return
 			}
-			curAcct := s.Account.Peek()
-			source := ""
-			if curAcct != nil {
-				source = curAcct.Source
-			}
-			updated := info.Account
-			updated.Source = source
-			if authStore != nil {
-				if saved, ok, loadErr := authStore.Load(); loadErr == nil && ok {
-					saved.DataSyncID = info.DataSyncID
-					saved.DelegatedSessionID = info.DelegatedSessionID
-					saved.AuthUser = info.AuthUser
-					saved.Account = updated
-					_ = authStore.Save(saved)
-					_ = s.YT.SetAuthSession(saved.CookieHeader, info.DataSyncID, info.DelegatedSessionID, info.AuthUser)
-				}
-			}
-			s.Account.Set(&updated)
+			s.applyVerifiedAccount(finalSession, info)
 			s.SyncPlaylists()
 			s.SyncFavorites()
 			s.SyncLibrary()
@@ -350,29 +314,11 @@ func (s *Store) VerifyCurrentSession() {
 // SignOut clears the active YouTube Music session, deletes encrypted cookies, and refreshes Home.
 func (s *Store) SignOut() {
 	s.CancelPendingAuth()
-	s.ResetHistorySync()
-	s.ResetPlaylistSync()
-	s.ResetFavoritesSync()
-	s.ResetLibrarySync()
-	if s.YT != nil {
-		s.YT.ClearAuthSession()
-	}
-	s.authMu.Lock()
-	authStore := s.AuthStore
-	s.authMu.Unlock()
-	if authStore != nil {
-		_ = authStore.Clear()
-	}
-	s.Account.Set(nil)
-	s.AuthErr.Set("")
-	s.AuthStatus.Set("")
-	s.LockedBrowserProfile.Set(nil)
-	s.ClearHomeCache()
-	s.RefreshCurrent()
+	s.clearAuthState(s.authStoreRef())
 	s.Toast("Signed out")
 }
 
-func (s *Store) completeCookieSignIn(gen uint64, cookieHeader, source string) {
+func (s *Store) completeCookieSignIn(gen uint64, cookieHeader, source, sourceProfileID, sourceBrowser string) {
 	if gen != s.authGen.Load() {
 		return
 	}
@@ -380,9 +326,7 @@ func (s *Store) completeCookieSignIn(gen uint64, cookieHeader, source string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	s.setAuthCancel(gen, cancel)
 
-	s.authMu.Lock()
-	authStore := s.AuthStore
-	s.authMu.Unlock()
+	authStore := s.authStoreRef()
 
 	go func() {
 		defer cancel()
@@ -418,39 +362,34 @@ func (s *Store) completeCookieSignIn(gen uint64, cookieHeader, source string) {
 		}
 
 		info.Account.Source = source
-		if authStore != nil {
-			saveData := auth.SessionData{
-				CookieHeader:       cookieHeader,
-				DataSyncID:         info.DataSyncID,
-				DelegatedSessionID: info.DelegatedSessionID,
-				AuthUser:           info.AuthUser,
-				Source:             source,
-				Account:            info.Account,
-			}
-			if err := authStore.Save(saveData); err != nil {
-				s.Post(func() {
-					if gen != s.authGen.Load() {
-						return
-					}
-					s.AuthErr.Set("Could not save cookies securely: " + err.Error())
-					s.AuthBusy.Set(false)
-					s.AuthStatus.Set("")
-				})
-				return
-			}
+		saveData := auth.SessionData{
+			CookieHeader:       cookieHeader,
+			DataSyncID:         info.DataSyncID,
+			DelegatedSessionID: info.DelegatedSessionID,
+			AuthUser:           info.AuthUser,
+			Source:             source,
+			SourceProfileID:    sourceProfileID,
+			SourceBrowser:      sourceBrowser,
+			Account:            info.Account,
 		}
-		if s.YT != nil {
-			if err := s.YT.SetAuthSession(cookieHeader, info.DataSyncID, info.DelegatedSessionID, info.AuthUser); err != nil {
-				s.Post(func() {
-					if gen != s.authGen.Load() {
-						return
-					}
-					s.AuthErr.Set("Could not activate session: " + err.Error())
-					s.AuthBusy.Set(false)
-					s.AuthStatus.Set("")
-				})
+		if err := s.commitSession(gen, authStore, saveData); err != nil {
+			if errors.Is(err, errAuthSuperseded) {
 				return
 			}
+			s.Post(func() {
+				if gen != s.authGen.Load() {
+					return
+				}
+				var commitErr *authCommitError
+				if errors.As(err, &commitErr) && commitErr.activate {
+					s.AuthErr.Set("Could not activate session: " + commitErr.err.Error())
+				} else {
+					s.AuthErr.Set("Could not save cookies securely: " + err.Error())
+				}
+				s.AuthBusy.Set(false)
+				s.AuthStatus.Set("")
+			})
+			return
 		}
 
 		acct := info.Account

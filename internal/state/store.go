@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -57,14 +58,22 @@ type Store struct {
 	homeCache      map[string]cachedBrowse
 	homeCacheOrder []string
 
-	authMu            sync.Mutex
-	authCancel        context.CancelFunc
-	webViewCancel     func()
-	authGen           atomic.Uint64
-	webViewLoginFn    func(*mygo.Window, func(string), func(auth.WebViewLoginResult, error)) func()
-	browserDiscoverFn func(context.Context) []domain.BrowserProfile
-	browserReadFn     func(context.Context, string) (string, string, error)
-	closeBrowserFn    func(context.Context, string, string) error
+	authMu               sync.Mutex
+	authPersistMu        sync.Mutex
+	ytAuthMu             sync.Mutex
+	rotationOpMu         sync.Mutex
+	authVerifyMu         sync.Mutex
+	authRecoverMu        sync.Mutex
+	authRecoveryInFlight bool
+	lastAuthRecoveryAt   time.Time
+	cookieRotator        *auth.CookieRotator
+	authCancel           context.CancelFunc
+	webViewCancel        func()
+	authGen              atomic.Uint64
+	webViewLoginFn       func(*mygo.Window, func(string), func(auth.WebViewLoginResult, error)) func()
+	browserDiscoverFn    func(context.Context) []domain.BrowserProfile
+	browserReadFn        func(context.Context, string) (string, string, error)
+	closeBrowserFn       func(context.Context, string, string) error
 
 	historyMu      sync.Mutex
 	historyCancel  context.CancelFunc
@@ -337,6 +346,7 @@ func NewStore(
 		browserDiscoverFn: auth.DiscoverBrowserProfiles,
 		browserReadFn:     auth.ReadBrowserCookieHeader,
 		closeBrowserFn:    auth.CloseBrowserProcesses,
+		cookieRotator:     auth.NewCookieRotator(auth.CookieRotatorOptions{}),
 
 		AuthDialog:           ui.NewSignal(false),
 		Account:              ui.NewSignalFunc[*domain.AccountInfo](nil, nil),
@@ -607,7 +617,11 @@ func (s *Store) ClearHomeCache() {
 func (s *Store) SetAuthStore(store *auth.Store) {
 	s.authMu.Lock()
 	s.AuthStore = store
+	rotator := s.cookieRotator
 	s.authMu.Unlock()
+	if rotator != nil && store != nil && store.Path() != "" {
+		rotator.SetStatePath(filepath.Join(filepath.Dir(store.Path()), "cookie-rotation.json"))
+	}
 }
 
 // SetWebViewLoginFunc overrides the WebView sign-in launcher (primarily for tests).

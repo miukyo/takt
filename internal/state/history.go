@@ -100,6 +100,7 @@ func (s *Store) SyncHistory() {
 			if err != nil {
 				if errors.Is(err, ytmusic.ErrNotAuthenticated) {
 					s.HistorySyncErr.Set("Sign in again to sync YouTube Music history.")
+					s.maybeRecoverAuth()
 				} else {
 					s.HistorySyncErr.Set("Could not sync YouTube Music history.")
 				}

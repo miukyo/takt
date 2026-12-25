@@ -29,6 +29,12 @@ type Client struct {
 	extractor *extraction.InnerTubeExtractor
 }
 
+// NewClientWithHTTP creates a YouTube Music client using the supplied HTTP client
+// for API requests (useful for custom transports and tests).
+func NewClientWithHTTP(hc *http.Client) *Client {
+	return newClientWithHTTP(hc)
+}
+
 // NewClient creates a new YouTube Music client backed by innertubex.
 func NewClient() *Client {
 	apiHC := &http.Client{Timeout: 30 * time.Second}

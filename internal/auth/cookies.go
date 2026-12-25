@@ -30,6 +30,8 @@ type SessionData struct {
 	DelegatedSessionID string             `json:"delegatedSessionID,omitempty"`
 	AuthUser           string             `json:"authUser,omitempty"`
 	Source             string             `json:"source,omitempty"`
+	SourceProfileID    string             `json:"sourceProfileID,omitempty"`
+	SourceBrowser      string             `json:"sourceBrowser,omitempty"`
 	Account            domain.AccountInfo `json:"account"`
 	SavedAt            int64              `json:"savedAt"`
 }

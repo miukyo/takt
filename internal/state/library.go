@@ -154,6 +154,7 @@ func (s *Store) SyncLibrary() {
 			if firstErr != nil {
 				if errors.Is(firstErr, ytmusic.ErrNotAuthenticated) {
 					s.LibrarySyncErr.Set("Sign in again to sync your YouTube Music library.")
+					s.maybeRecoverAuth()
 				} else {
 					s.LibrarySyncErr.Set("Could not sync some YouTube Music library items.")
 				}

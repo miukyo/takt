@@ -79,6 +79,7 @@ func (s *Store) SyncFavorites() {
 			if err != nil {
 				if errors.Is(err, ytmusic.ErrNotAuthenticated) {
 					s.FavoritesSyncErr.Set("Sign in again to sync Liked Music.")
+					s.maybeRecoverAuth()
 				} else {
 					s.FavoritesSyncErr.Set("Could not sync Liked Music.")
 				}
