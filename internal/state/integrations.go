@@ -883,7 +883,7 @@ func (s *Store) PlaySpotifyPlaylist() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		matched := spotify.ResolveTracks(ctx, pl.Tracks, 4, s.searchTracksForSpotify, func(done, total int) {
+		matched := spotify.ResolveTracks(ctx, pl.Tracks, 4, s.spotifySearch, func(done, total int) {
 			s.Post(func() {
 				s.SpotifyImportProgress.Set(fmt.Sprintf("Matching %d / %d tracks…", done, total))
 			})
@@ -897,6 +897,37 @@ func (s *Store) PlaySpotifyPlaylist() {
 			}
 			s.Player.PlayTracks(matched, 0, false)
 			s.Toast(fmt.Sprintf("Playing %d matched tracks from Spotify", len(matched)))
+		})
+	}()
+}
+
+// PlaySpotifyTrack matches the selected track from the active Spotify playlist onto YouTube
+// Music and plays it immediately.
+func (s *Store) PlaySpotifyTrack(index int) {
+	pl := s.SpotifyActivePlaylist.Peek()
+	if pl == nil || index < 0 || index >= len(pl.Tracks) || s.Player == nil || s.SpotifyImportBusy.Peek() {
+		return
+	}
+	if s.YT == nil && s.spotifySearchFn == nil {
+		return
+	}
+	spTrack := pl.Tracks[index]
+	s.SpotifyImportBusy.Set(true)
+	s.SpotifyImportProgress.Set(fmt.Sprintf("Matching %s…", spTrack.Title))
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		matched, ok := spotify.MatchTrack(ctx, spTrack, s.spotifySearch)
+		s.Post(func() {
+			s.SpotifyImportBusy.Set(false)
+			s.SpotifyImportProgress.Set("")
+			if !ok {
+				s.Toast("No matching YouTube Music track found.")
+				return
+			}
+			s.Player.PlayTracks([]domain.Track{matched}, 0, false)
+			s.Toast("Playing " + matched.Title)
 		})
 	}()
 }
@@ -918,7 +949,7 @@ func (s *Store) ImportSpotifyToYouTubePlaylist() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		matched := spotify.ResolveTracks(ctx, pl.Tracks, 4, s.searchTracksForSpotify, func(done, total int) {
+		matched := spotify.ResolveTracks(ctx, pl.Tracks, 4, s.spotifySearch, func(done, total int) {
 			s.Post(func() {
 				s.SpotifyImportProgress.Set(fmt.Sprintf("Matching %d / %d tracks…", done, total))
 			})
@@ -965,6 +996,13 @@ func (s *Store) ImportSpotifyToYouTubePlaylist() {
 			s.Navigate(domain.Route{Kind: domain.RoutePlaylist, ID: newID, Title: pl.Name})
 		})
 	}()
+}
+
+func (s *Store) spotifySearch(ctx context.Context, query string) ([]domain.Track, error) {
+	if s.spotifySearchFn != nil {
+		return s.spotifySearchFn(ctx, query)
+	}
+	return s.searchTracksForSpotify(ctx, query)
 }
 
 func (s *Store) searchTracksForSpotify(ctx context.Context, query string) ([]domain.Track, error) {

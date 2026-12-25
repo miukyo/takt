@@ -14,25 +14,83 @@ import (
 )
 
 const (
-	spotifyLoginURL  = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
-	tokenBridgeMark  = "TAKT_SPOTIFY_TOKEN:"
+	spotifyLoginURL = "https://accounts.spotify.com/login?continue=https%3A%2F%2Fopen.spotify.com%2F"
+	tokenBridgeMark = "TAKT_SPOTIFY_TOKEN:"
 )
 
-// tokenHarvestPreload reads only the compact session token JSON (< 4 KiB to satisfy
-// MyGo's untrusted-origin bridge cap) and logs it with a sentinel prefix.
+// tokenHarvestPreload hooks the web player's own /api/token response and logs
+// the compact session token JSON (< 4 KiB to satisfy MyGo's untrusted-origin
+// bridge cap) with a sentinel prefix.
 const tokenHarvestPreload = `(function() {
+  if (window.__taktSpotifyTokenHooks) return;
+  window.__taktSpotifyTokenHooks = true;
   var sent = false;
-  function emit(obj) {
-    if (sent || !obj || !obj.accessToken) return;
-    sent = true;
+  var lastPayload = "";
+  var originalFetch = window.fetch;
+  var originalXHROpen = XMLHttpRequest.prototype.open;
+  var originalXHRSend = XMLHttpRequest.prototype.send;
+
+  function isAnonymousToken(v) {
+    return v === true || String(v || "").toLowerCase() === "true";
+  }
+
+  function emitObject(obj) {
+    if (sent || !obj || !obj.accessToken || isAnonymousToken(obj.isAnonymous)) return;
     var payload = JSON.stringify({
       accessToken: String(obj.accessToken || ""),
       accessTokenExpirationTimestampMs: Number(obj.accessTokenExpirationTimestampMs || 0),
       clientId: String(obj.clientId || ""),
       isAnonymous: Boolean(obj.isAnonymous)
     });
+    lastPayload = payload;
+    sent = true;
     console.log("TAKT_SPOTIFY_TOKEN:" + payload);
   }
+
+  function emitBody(body) {
+    if (sent || typeof body !== "string" || !body) return;
+    try { emitObject(JSON.parse(body)); } catch (_) {}
+  }
+
+  function isTokenURL(u) {
+    try { return String(u).indexOf("/api/token") !== -1; } catch (_) { return false; }
+  }
+
+  window.__taktSpotifyTokenReplay = function() {
+    if (lastPayload) console.log("TAKT_SPOTIFY_TOKEN:" + lastPayload);
+  };
+
+  if (typeof originalFetch === "function") {
+    window.fetch = function(input, init) {
+      var url = (input && input.url) ? input.url : input;
+      var result = originalFetch.apply(this, arguments);
+      if (isTokenURL(url) && result && typeof result.then === "function") {
+        try {
+          result.then(function(res) {
+            try { res.clone().text().then(emitBody).catch(function() {}); } catch (_) {}
+          }).catch(function() {});
+        } catch (_) {}
+      }
+      return result;
+    };
+  }
+
+  XMLHttpRequest.prototype.open = function(method, url) {
+    this.__taktSpotifyURL = url;
+    return originalXHROpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    var xhr = this;
+    try {
+      xhr.addEventListener("load", function() {
+        if (isTokenURL(xhr.__taktSpotifyURL)) {
+          try { emitBody(xhr.responseText); } catch (_) {}
+        }
+      });
+    } catch (_) {}
+    return originalXHRSend.apply(this, arguments);
+  };
+
   function scan() {
     if (sent) return;
     try {
@@ -40,15 +98,16 @@ const tokenHarvestPreload = `(function() {
       if (el && el.textContent) {
         var parsed = JSON.parse(el.textContent);
         if (parsed && parsed.accessToken) {
-          emit(parsed);
-          return;
+          emitObject(parsed);
+          if (sent) return;
         }
       }
     } catch (_) {}
+    if (typeof originalFetch !== "function") return;
     try {
-      fetch("/get_access_token?reason=transport&productType=web_player", { credentials: "include" })
+      originalFetch("/get_access_token?reason=transport&productType=web_player", { credentials: "include" })
         .then(function(r) { return r.ok ? r.json() : null; })
-        .then(function(d) { emit(d); })
+        .then(function(d) { emitObject(d); })
         .catch(function() {});
     } catch (_) {}
   }
@@ -244,6 +303,9 @@ func HarvestSpotifyToken(ctx context.Context, spDc, cookieHeader string) (TokenI
 	}()
 
 	if page := win.Page(); page != nil {
+		replay := func() {
+			_, _ = page.Eval("window.__taktSpotifyTokenReplay && window.__taktSpotifyTokenReplay()")
+		}
 		page.OnConsoleMessage(func(msg mygo.ConsoleMessage) {
 			if !strings.HasPrefix(msg.Text, tokenBridgeMark) {
 				return
@@ -257,6 +319,8 @@ func HarvestSpotifyToken(ctx context.Context, spDc, cookieHeader string) (TokenI
 				}
 			}
 		})
+		page.OnDidFinishLoad(func() { go replay() })
+		go replay()
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, 18*time.Second)

@@ -190,7 +190,8 @@ func renderSpotifyPlaylistDetail(st *state.Store) {
 			})
 
 			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-				for _, tr := range pl.Tracks {
+				for i, tr := range pl.Tracks {
+					idx := i
 					dur := ""
 					if tr.DurationMs > 0 {
 						sec := tr.DurationMs / 1000
@@ -203,19 +204,26 @@ func renderSpotifyPlaylistDetail(st *state.Store) {
 						s.Align(s.Center),
 						s.Radius(10),
 						s.Hover(s.Background(s.Palette.SurfaceHover)),
-					).Children(func() {
-						// ui.Text(fmt.Sprintf("%d", i+1)).Style(theme.Caption, s.Width(28), s.TextAlign(s.End), s.NoShrink(true))
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-							ui.Text(tr.Title).Style(theme.CardTitle, s.SingleLine(true))
-							ui.Text(tr.ArtistsLine()).Style(theme.Caption, s.SingleLine(true))
+						s.Cursor(s.CursorPointer),
+						theme.RowMotion,
+					).
+						Focusable().
+						Role(ui.RoleButton).
+						Label("Play " + tr.Title).
+						OnClick(func() { st.PlaySpotifyTrack(idx) }).
+						Children(func() {
+							// ui.Text(fmt.Sprintf("%d", i+1)).Style(theme.Caption, s.Width(28), s.TextAlign(s.End), s.NoShrink(true))
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+								ui.Text(tr.Title).Style(theme.CardTitle, s.SingleLine(true))
+								ui.Text(tr.ArtistsLine()).Style(theme.Caption, s.SingleLine(true))
+							})
+							if tr.Album != "" {
+								ui.Text(tr.Album).Style(theme.Caption, s.Width(160), s.SingleLine(true))
+							}
+							if dur != "" {
+								ui.Text(dur).Style(theme.Caption, s.Width(42), s.TextAlign(s.End), s.NoShrink(true))
+							}
 						})
-						if tr.Album != "" {
-							ui.Text(tr.Album).Style(theme.Caption, s.Width(160), s.SingleLine(true))
-						}
-						if dur != "" {
-							ui.Text(dur).Style(theme.Caption, s.Width(42), s.TextAlign(s.End), s.NoShrink(true))
-						}
-					})
 				}
 			})
 		},

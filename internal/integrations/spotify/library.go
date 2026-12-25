@@ -3,12 +3,14 @@ package spotify
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -20,7 +22,19 @@ const (
 	libraryV3Hash           = "973e511ca44261fda7eebac8b653155e7caee3675abb4fb110cc1b8c78b091c3"
 	authedFetchPlaylistHash = "346811f856fb0b7e4f6c59f8ebea78dd081c6e2fb01b77c954b26259d5fc6763"
 	fetchLibraryTracksHash  = "087278b20b743578a6262c2b0b4bcd20d879c503cc359a2285baf083ef944240"
+	spotifyWebUserAgent     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+	fallbackClientVersion   = "1.2.50.0"
 )
+
+var (
+	appServerConfigRe = regexp.MustCompile(`<script id="appServerConfig" type="text/plain">([^<]+)</script>`)
+	spTCookieRe       = regexp.MustCompile(`(?:^|;\s*)sp_t=([^;]+)`)
+)
+
+type webPlayerSession struct {
+	clientVersion string
+	deviceID      string
+}
 
 // Client interacts with Spotify's embed endpoint, clienttoken endpoint, and Pathfinder GraphQL API.
 type Client struct {
@@ -65,16 +79,31 @@ func (c *Client) MintClientToken(ctx context.Context, clientID string) (string, 
 	if cid == "" {
 		return "", errors.New("spotify: missing client ID")
 	}
+	session, err := c.fetchWebPlayerSession(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		session = webPlayerSession{}
+	}
+	clientVersion := session.clientVersion
+	if clientVersion == "" {
+		clientVersion = fallbackClientVersion
+	}
+	deviceID := session.deviceID
+	if deviceID == "" {
+		deviceID = randomDeviceID()
+	}
 	payload := map[string]any{
 		"client_data": map[string]any{
-			"client_version": "1.2.50.0",
+			"client_version": clientVersion,
 			"client_id":      cid,
 			"js_sdk_data": map[string]any{
 				"device_brand": "unknown",
 				"device_model": "unknown",
 				"os":           "windows",
 				"os_version":   "NT 10.0",
-				"device_id":    "takt-desktop",
+				"device_id":    deviceID,
 				"device_type":  "computer",
 			},
 		},
@@ -90,7 +119,7 @@ func (c *Client) MintClientToken(ctx context.Context, clientID string) (string, 
 	// Bare Content-Type required by clienttoken.spotify.com.
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Takt/1.0")
+	req.Header.Set("User-Agent", spotifyWebUserAgent)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return "", err
@@ -104,6 +133,7 @@ func (c *Client) MintClientToken(ctx context.Context, clientID string) (string, 
 		return "", fmt.Errorf("spotify: clienttoken HTTP %d", resp.StatusCode)
 	}
 	var out struct {
+		ResponseType string `json:"response_type"`
 		GrantedToken struct {
 			Token string `json:"token"`
 		} `json:"granted_token"`
@@ -111,39 +141,99 @@ func (c *Client) MintClientToken(ctx context.Context, clientID string) (string, 
 	if err := json.Unmarshal(body, &out); err != nil || strings.TrimSpace(out.GrantedToken.Token) == "" {
 		return "", errors.New("spotify: missing granted_token in clienttoken response")
 	}
+	if out.ResponseType != "RESPONSE_GRANTED_TOKEN_RESPONSE" {
+		return "", fmt.Errorf("spotify: clienttoken rejected (%s)", out.ResponseType)
+	}
 	return strings.TrimSpace(out.GrantedToken.Token), nil
 }
 
-func (c *Client) pathfinderQuery(ctx context.Context, path, opName, sha256Hash string, variables map[string]any, accessToken, clientToken string) ([]byte, error) {
-	varsJSON, err := json.Marshal(variables)
+func (c *Client) fetchWebPlayerSession(ctx context.Context) (webPlayerSession, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.embedBase()+"/", nil)
 	if err != nil {
-		return nil, err
+		return webPlayerSession{}, err
 	}
-	extJSON, err := json.Marshal(map[string]any{
-		"persistedQuery": map[string]any{
-			"version":    1,
-			"sha256Hash": sha256Hash,
+	req.Header.Set("Accept", "text/html,application/xhtml+xml")
+	req.Header.Set("User-Agent", spotifyWebUserAgent)
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return webPlayerSession{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return webPlayerSession{}, fmt.Errorf("spotify: web player HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSpotifyBodyBytes))
+	if err != nil {
+		return webPlayerSession{}, err
+	}
+	var session webPlayerSession
+	for _, header := range resp.Header.Values("Set-Cookie") {
+		if m := spTCookieRe.FindStringSubmatch(header); len(m) == 2 {
+			session.deviceID = strings.TrimSpace(m[1])
+			break
+		}
+	}
+	m := appServerConfigRe.FindSubmatch(body)
+	if len(m) != 2 {
+		return session, errors.New("spotify: web player page missing appServerConfig")
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(m[1])))
+	if err != nil {
+		return session, fmt.Errorf("spotify: decode appServerConfig: %w", err)
+	}
+	var config struct {
+		ClientVersion string `json:"clientVersion"`
+	}
+	if err := json.Unmarshal(decoded, &config); err != nil {
+		return session, fmt.Errorf("spotify: decode appServerConfig JSON: %w", err)
+	}
+	session.clientVersion = strings.TrimSpace(config.ClientVersion)
+	if session.clientVersion == "" {
+		return session, errors.New("spotify: appServerConfig missing clientVersion")
+	}
+	return session, nil
+}
+
+func randomDeviceID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "takt-desktop"
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (c *Client) pathfinderQuery(ctx context.Context, path, opName, sha256Hash string, variables map[string]any, accessToken, clientToken string) ([]byte, error) {
+	bodyPayload, err := json.Marshal(map[string]any{
+		"variables":     variables,
+		"operationName": opName,
+		"extensions": map[string]any{
+			"persistedQuery": map[string]any{
+				"version":    1,
+				"sha256Hash": sha256Hash,
+			},
 		},
 	})
 	if err != nil {
 		return nil, err
 	}
-	q := url.Values{}
-	q.Set("operationName", opName)
-	q.Set("variables", string(varsJSON))
-	q.Set("extensions", string(extJSON))
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.apiPartnerBase()+path+"?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiPartnerBase()+path, bytes.NewReader(bodyPayload))
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
 	if strings.TrimSpace(clientToken) != "" {
 		req.Header.Set("Client-Token", strings.TrimSpace(clientToken))
 	}
 	req.Header.Set("App-Platform", "WebPlayer")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Takt/1.0")
+	req.Header.Set("Origin", "https://open.spotify.com")
+	req.Header.Set("Referer", "https://open.spotify.com/")
+	req.Header.Set("User-Agent", spotifyWebUserAgent)
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
@@ -163,15 +253,15 @@ func (c *Client) pathfinderQuery(ctx context.Context, path, opName, sha256Hash s
 // FetchLibrary loads the authenticated user's Spotify playlists plus Liked Songs.
 func (c *Client) FetchLibrary(ctx context.Context, accessToken, clientToken string) (LibraryData, error) {
 	vars := map[string]any{
-		"filters":        []string{"Playlists"},
-		"order":          nil,
-		"textFilter":     "",
-		"features":       []string{"LIKED_SONGS", "YOUR_EPISODES"},
-		"limit":          100,
-		"offset":         0,
-		"flatten":        false,
-		"expandedFolders": []string{},
-		"folderUri":      nil,
+		"filters":                      []string{"Playlists"},
+		"order":                        nil,
+		"textFilter":                   "",
+		"features":                     []string{"LIKED_SONGS", "YOUR_EPISODES"},
+		"limit":                        100,
+		"offset":                       0,
+		"flatten":                      false,
+		"expandedFolders":              []string{},
+		"folderUri":                    nil,
 		"includeFoldersWhenFlattening": true,
 	}
 	body, err := c.pathfinderQuery(ctx, "/pathfinder/v2/query", "libraryV3", libraryV3Hash, vars, accessToken, clientToken)
@@ -338,9 +428,9 @@ func (c *Client) FetchLikedSongs(ctx context.Context, accessToken, clientToken s
 type pfTrackWrap struct {
 	URI  string `json:"_uri"`
 	Data struct {
-		URI            string `json:"uri"`
-		Name           string `json:"name"`
-		TrackDuration  struct {
+		URI           string `json:"uri"`
+		Name          string `json:"name"`
+		TrackDuration struct {
 			TotalMilliseconds int `json:"totalMilliseconds"`
 		} `json:"trackDuration"`
 		Duration struct {

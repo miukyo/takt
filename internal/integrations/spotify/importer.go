@@ -27,12 +27,12 @@ var (
 
 // TrackItem represents a track imported from Spotify before matching on YouTube Music.
 type TrackItem struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Artists     []string `json:"artists"`
-	Album       string   `json:"album,omitempty"`
-	DurationMs  int      `json:"durationMs,omitempty"`
-	Thumbnail   string   `json:"thumbnail,omitempty"`
+	ID         string   `json:"id"`
+	Title      string   `json:"title"`
+	Artists    []string `json:"artists"`
+	Album      string   `json:"album,omitempty"`
+	DurationMs int      `json:"durationMs,omitempty"`
+	Thumbnail  string   `json:"thumbnail,omitempty"`
 }
 
 // PrimaryArtist returns the first artist name or empty string.
@@ -132,7 +132,7 @@ func (c *Client) FetchPublicPlaylist(ctx context.Context, rawURLOrID string, acc
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Takt/1.0")
+	req.Header.Set("User-Agent", spotifyWebUserAgent)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, err
@@ -170,10 +170,10 @@ func parseEmbedNextData(playlistID, htmlBody string) (*PlaylistDetail, error) {
 				State struct {
 					Data struct {
 						Entity struct {
-							Name       string `json:"name"`
-							Title      string `json:"title"`
-							Subtitle   string `json:"subtitle"`
-							CoverArt   struct {
+							Name     string `json:"name"`
+							Title    string `json:"title"`
+							Subtitle string `json:"subtitle"`
+							CoverArt struct {
 								Sources []struct {
 									URL string `json:"url"`
 								} `json:"sources"`

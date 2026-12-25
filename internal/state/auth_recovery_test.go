@@ -234,6 +234,60 @@ func TestVerifySessionWithRecoveryRotatesBeforeVerifying(t *testing.T) {
 	}
 }
 
+func TestSaveVerifiedAccountOnlyReactivatesChangedSession(t *testing.T) {
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected HTTP request to %s", r.URL)
+		return nil, nil
+	})}
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+	authStore := auth.NewStore(filepath.Join(t.TempDir(), "session.enc"), &testSecretBackend{})
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+
+	session := auth.SessionData{
+		CookieHeader:       "SAPISID=sap-1; SID=sid-1; __Secure-3PSID=psid-1; __Secure-3PAPISID=papisid-1",
+		DataSyncID:         "sync-1",
+		DelegatedSessionID: "page-1",
+		AuthUser:           "0",
+		Source:             "Brave · Personal",
+		Account:            domain.AccountInfo{Name: "Old", Source: "Brave · Personal"},
+	}
+	if err := authStore.Save(session); err != nil {
+		t.Fatalf("authStore.Save() error: %v", err)
+	}
+	if err := yt.SetAuthSession(session.CookieHeader, session.DataSyncID, session.DelegatedSessionID, session.AuthUser); err != nil {
+		t.Fatalf("SetAuthSession() error: %v", err)
+	}
+	initialGeneration := yt.SessionGeneration()
+
+	refreshed := session
+	refreshed.Account = domain.AccountInfo{Name: "New", Source: "Brave · Personal"}
+	refreshed.Source = "Brave · Personal"
+	if err := st.saveVerifiedAccount(authStore, refreshed); err != nil {
+		t.Fatalf("saveVerifiedAccount() error: %v", err)
+	}
+	if got := yt.SessionGeneration(); got != initialGeneration {
+		t.Fatalf("session generation changed from %d to %d for metadata-only update", initialGeneration, got)
+	}
+	saved, ok, err := authStore.Load()
+	if err != nil || !ok {
+		t.Fatalf("authStore.Load() ok=%v err=%v", ok, err)
+	}
+	if saved.Account.Name != "New" || saved.AuthUser != "0" || saved.DataSyncID != "sync-1" {
+		t.Fatalf("saved session = %+v", saved)
+	}
+
+	refreshed.DataSyncID = "sync-2"
+	if err := st.saveVerifiedAccount(authStore, refreshed); err != nil {
+		t.Fatalf("saveVerifiedAccount(changed) error: %v", err)
+	}
+	if got := yt.SessionGeneration(); got <= initialGeneration {
+		t.Fatalf("session generation = %d, want > %d after DataSyncID change", got, initialGeneration)
+	}
+}
+
 func TestVerifySessionWithRecoveryReextractsBrowserCookies(t *testing.T) {
 	const browserID = `C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies`
 	freshHeader := "SAPISID=sap-fresh; SID=sid-fresh; __Secure-1PSID=psid-fresh; __Secure-1PSIDTS=fresh-ts"

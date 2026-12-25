@@ -86,6 +86,14 @@ func (c *Client) IsAuthenticated() bool {
 	return c != nil && c.it != nil && c.it.HasSapCookieAuth()
 }
 
+// SessionGeneration reports the monotonic revision of the active InnerTube session.
+func (c *Client) SessionGeneration() int64 {
+	if c == nil || c.it == nil {
+		return 0
+	}
+	return c.it.SessionSnapshot().Generation
+}
+
 // FetchAccountInfo loads profile metadata and active channel IDs for the current session.
 func (c *Client) FetchAccountInfo(ctx context.Context) (AuthSessionInfo, error) {
 	if c == nil || c.it == nil {

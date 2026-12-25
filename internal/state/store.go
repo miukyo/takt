@@ -127,6 +127,7 @@ type Store struct {
 	spotifyHarvestFn   func(context.Context, string, string) (spotify.TokenInfo, error)
 	spotifyLoginFn     func(*mygo.Window, func(string), func(string, string, bool, error)) func()
 	spotifyCookieFn    func(context.Context, string) (string, string, string, error)
+	spotifySearchFn    func(context.Context, string) ([]domain.Track, error)
 	openExternalFn     func(string) error
 
 	// Authentication / Account

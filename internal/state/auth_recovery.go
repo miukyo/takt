@@ -218,6 +218,9 @@ func (s *Store) saveVerifiedAccount(store *auth.Store, data auth.SessionData) er
 	if !ok {
 		return nil
 	}
+	sessionChanged := current.DataSyncID != data.DataSyncID ||
+		current.DelegatedSessionID != data.DelegatedSessionID ||
+		current.AuthUser != data.AuthUser
 	current.DataSyncID = data.DataSyncID
 	current.DelegatedSessionID = data.DelegatedSessionID
 	current.AuthUser = data.AuthUser
@@ -228,6 +231,9 @@ func (s *Store) saveVerifiedAccount(store *auth.Store, data auth.SessionData) er
 	current.SavedAt = time.Now().Unix()
 	if err := store.Save(current); err != nil {
 		return err
+	}
+	if !sessionChanged {
+		return nil
 	}
 	return s.setYTAuthSession(current.CookieHeader, current.DataSyncID, current.DelegatedSessionID, current.AuthUser)
 }

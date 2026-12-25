@@ -2,16 +2,19 @@ package state
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"takt/internal/auth"
 	"takt/internal/domain"
 	"takt/internal/integrations"
 	"takt/internal/integrations/discord"
 	"takt/internal/integrations/spotify"
+	"takt/internal/player"
 	"takt/internal/storage"
 	"takt/plugins/amlyrics"
 )
@@ -138,5 +141,57 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 	}
 	if got := st.SidebarID.Peek(); got != "spotify" {
 		t.Fatalf("expected sidebar highlight 'spotify', got %q", got)
+	}
+}
+
+func TestPlaySpotifyTrackMatchesAndPlaysSelectedTrack(t *testing.T) {
+	lib := storage.NewStore(filepath.Join(t.TempDir(), "library.json"))
+	defer lib.Close()
+	eng := player.NewEngine(nil, nil, domain.LibrarySnapshot{})
+	defer eng.Close()
+	st := NewStore(nil, eng, nil, lib, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, func(string) {})
+
+	var queried string
+	st.spotifySearchFn = func(_ context.Context, query string) ([]domain.Track, error) {
+		queried = query
+		if query == "Dreams Fleetwood Mac" {
+			return []domain.Track{{
+				ID:      "yt-dreams",
+				Title:   "Dreams",
+				Artists: []domain.ArtistRef{{Name: "Fleetwood Mac"}},
+			}}, nil
+		}
+		return []domain.Track{{ID: "yt-other", Title: "Other"}}, nil
+	}
+	st.SpotifyActivePlaylist.Set(&spotify.PlaylistDetail{
+		Name: "Chill",
+		Tracks: []spotify.TrackItem{
+			{Title: "Other", Artists: []string{"Someone"}},
+			{Title: "Dreams", Artists: []string{"Fleetwood Mac"}},
+		},
+	})
+
+	st.PlaySpotifyTrack(1)
+	deadline := time.Now().Add(2 * time.Second)
+	var snap player.Snapshot
+	for {
+		snap = eng.Snapshot()
+		if snap.Current != nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if snap.Current == nil || snap.Current.ID != "yt-dreams" {
+		t.Fatalf("current track = %+v, want matched yt-dreams", snap.Current)
+	}
+	if len(snap.Queue) != 1 || snap.Queue[0].ID != "yt-dreams" {
+		t.Fatalf("queue = %+v, want only matched track", snap.Queue)
+	}
+	if queried != "Dreams Fleetwood Mac" {
+		t.Fatalf("search query = %q, want selected track title and artist", queried)
+	}
+	if st.SpotifyImportBusy.Peek() || st.SpotifyImportProgress.Peek() != "" {
+		t.Fatalf("Spotify matching state not cleared: busy=%v progress=%q", st.SpotifyImportBusy.Peek(), st.SpotifyImportProgress.Peek())
 	}
 }
