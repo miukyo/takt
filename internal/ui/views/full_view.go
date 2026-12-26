@@ -1,6 +1,7 @@
 package views
 
 import (
+	"math"
 	"sync/atomic"
 	"time"
 
@@ -17,12 +18,103 @@ import (
 	"takt/plugins/squircleglass"
 )
 
+type fullViewMetrics struct {
+	padLeft       float32
+	padRight      float32
+	splitGap      float32
+	leftColW      float32
+	leftTopPad    float32
+	leftBottomPad float32
+	leftGap       float32
+	coverSize     float32
+	coverRadius   float32
+	controlsMaxW  float32
+	volumeMaxW    float32
+	titleFont     float32
+	artistFont    float32
+	lyricFontSize float32
+}
+
+func clampf32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func computeFullViewMetrics(win ui.Size) fullViewMetrics {
+	w := win.Width
+	if w <= 0 {
+		w = 1220
+	}
+	h := win.Height
+	if h <= 0 {
+		h = 780
+	}
+	round := func(v float32) float32 { return float32(math.Round(float64(v))) }
+
+	padLeft := round(clampf32((w-600)*0.115+32, 40, 240))
+	padRight := round(clampf32((w-600)*0.048+20, 24, 120))
+	splitGap := round(clampf32((w-600)*0.055+28, 32, 120))
+
+	leftTopPad := float32(52)
+	leftBottomPad := round(clampf32(h*0.04, 18, 40))
+	leftGap := round(clampf32((h-500)*0.02+12, 12, 22))
+
+	const controlsBaseH = float32(184)
+	maxCoverH := max(h-(leftTopPad+leftBottomPad+controlsBaseH+4*leftGap), 160)
+	coverSize := round(clampf32(min(w*0.29, min(h*0.46, maxCoverH)), 172, 540))
+	coverRadius := round(clampf32(coverSize*0.075, 16, 36))
+
+	leftColW := max(coverSize, 276)
+	controlsMaxW := clampf32(coverSize, 276, 460)
+	volumeMaxW := round(clampf32(controlsMaxW*0.86, 236, 400))
+
+	titleFont := float32(math.Round(float64(clampf32(18+(coverSize-240)*0.022, 18, 24)*2))) / 2
+	artistFont := float32(math.Round(float64(clampf32(13.5+(coverSize-240)*0.012, 13.5, 17)*2))) / 2
+
+	byW := 22 + (w-720)*0.019
+	byH := 22 + (h-500)*0.034
+	blended := byW*0.6 + byH*0.4
+	maxForW := max(byW*1.18, 22)
+	maxForH := max(byH*1.22, 22)
+	lyricFontSize := round(clampf32(min(blended, min(maxForW, maxForH)), 20, 52))
+
+	return fullViewMetrics{
+		padLeft:       padLeft,
+		padRight:      padRight,
+		splitGap:      splitGap,
+		leftColW:      leftColW,
+		leftTopPad:    leftTopPad,
+		leftBottomPad: leftBottomPad,
+		leftGap:       leftGap,
+		coverSize:     coverSize,
+		coverRadius:   coverRadius,
+		controlsMaxW:  controlsMaxW,
+		volumeMaxW:    volumeMaxW,
+		titleFont:     titleFont,
+		artistFont:    artistFont,
+		lyricFontSize: lyricFontSize,
+	}
+}
+
 // FullView renders an immersive Apple Music-style player overlay with cover art and
 // controls on the left, am-lyrics or Up Next queue on the right, and an animated GPU
 // shader background generated from the active cover artwork.
 func FullView(st *state.Store) {
 	c := ui.Current()
 	ui.Show(st.FullViewOpen.Get, func() {
+		metrics := ui.NewMemo(func() fullViewMetrics {
+			return computeFullViewMetrics(c.Size().Get())
+		})
+		coverDims := ui.NewMemo(func() components.ArtworkDims {
+			m := metrics.Get()
+			return components.ArtworkDims{Size: m.coverSize, Radius: m.coverRadius}
+		})
+
 		ui.Box().
 			Style(
 				s.Position(s.Absolute),
@@ -43,13 +135,15 @@ func FullView(st *state.Store) {
 					Style(
 						s.Width(s.Fill),
 						s.Height(s.Fill),
-						s.Padding(0, 44, 0, 44),
-						s.Gap(48),
+						s.Dynamic(func() s.Attr {
+							m := metrics.Get()
+							return s.Of(s.Padding(0, m.padRight, 0, m.padLeft), s.Gap(m.splitGap))
+						}),
 						s.Align(s.Stretch),
 					).
 					Children(func() {
-						fullViewLeftColumn(st, c)
-						fullViewRightColumn(st)
+						fullViewLeftColumn(st, c, metrics, coverDims)
+						fullViewRightColumn(st, metrics)
 					})
 
 				// Keep a draggable title-bar strip above the Full View overlay.
@@ -152,10 +246,9 @@ func coverShaderBackdrop(st *state.Store) {
 	)
 	alive.Store(true)
 	ui.OnCleanup(func() {
+		// Keep curBmp/prevBmp intact while FullView's exit transition paints;
+		// they are released once the exiting node is removed at animation end.
 		alive.Store(false)
-		curBmp.Store(nil)
-		prevBmp.Store(nil)
-		squircleglass.ClearCoverBackgroundCache()
 	})
 
 	bg := ui.Box().Style(
@@ -242,16 +335,20 @@ func coverShaderBackdrop(st *state.Store) {
 	})
 }
 
-func fullViewLeftColumn(st *state.Store, c *ui.Context) {
+func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullViewMetrics], coverDims ui.Reader[components.ArtworkDims]) {
 	ui.Column().Style(
-		s.Width(372),
-		s.MaxWidth(420),
+		s.Dynamic(func() s.Attr {
+			m := metrics.Get()
+			return s.Of(
+				s.Width(m.leftColW),
+				s.Padding(m.leftTopPad, 0, m.leftBottomPad, 0),
+				s.Gap(m.leftGap),
+			)
+		}),
 		s.NoShrink(true),
 		s.Height(s.Fill),
-		s.Padding(44, 0, 32, 0),
 		s.Justify(s.Center),
 		s.Align(s.Center),
-		s.Gap(18),
 	).Children(func() {
 		// Large floating cover art that gently breathes back when paused.
 		ui.Box().Style(
@@ -263,18 +360,18 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 				return s.Scale(0.92)
 			}),
 		).Children(func() {
-			components.LiveArtwork(st.Art, func() string {
+			components.LiveArtworkDynamic(st.Art, func() string {
 				if tr := st.CurrentTrack.Get(); tr != nil {
 					return tr.Thumbnail
 				}
 				return ""
-			}, 308, 24)
+			}, coverDims)
 		})
 
 		// Centered track title and clickable artist name.
 		ui.Column().Style(
 			s.Width(s.Fill),
-			s.MaxWidth(340),
+			s.Dynamic(func() s.Attr { return s.MaxWidth(metrics.Get().controlsMaxW) }),
 			s.Align(s.Center),
 			s.Gap(3),
 		).Children(func() {
@@ -283,10 +380,20 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 					return tr.Title
 				}
 				return "Not Playing"
-			}).Style(s.FontSize(20), s.FontWeight(s.Bold), s.TextColor(s.RGBA(255, 255, 255, 0.98)), s.TextAlign(s.Center), s.SingleLine(true))
+			}).Style(
+				s.Dynamic(func() s.Attr { return s.FontSize(metrics.Get().titleFont) }),
+				s.FontWeight(s.Bold),
+				s.TextColor(s.RGBA(255, 255, 255, 0.98)),
+				s.TextAlign(s.Center),
+				s.SingleLine(true),
+			)
 
 			ui.ButtonBase().
-				Style(s.Align(s.Center), s.Cursor(s.CursorPointer), s.MaxWidth(320)).
+				Style(
+					s.Align(s.Center),
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr { return s.MaxWidth(metrics.Get().controlsMaxW) }),
+				).
 				Label("Open Artist").
 				OnClick(func() {
 					tr := st.CurrentTrack.Peek()
@@ -305,12 +412,22 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 							return domain.JoinArtists(tr.Artists)
 						}
 						return ""
-					}).Style(s.FontSize(14.5), s.FontWeight(s.Medium), s.TextColor(s.RGBA(255, 255, 255, 0.72)), s.TextAlign(s.Center), s.SingleLine(true))
+					}).Style(
+						s.Dynamic(func() s.Attr { return s.FontSize(metrics.Get().artistFont) }),
+						s.FontWeight(s.Medium),
+						s.TextColor(s.RGBA(255, 255, 255, 0.72)),
+						s.TextAlign(s.Center),
+						s.SingleLine(true),
+					)
 				})
 		})
 
 		// Progress scrubber + timestamps.
-		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(340), s.Gap(4)).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Dynamic(func() s.Attr { return s.MaxWidth(metrics.Get().controlsMaxW) }),
+			s.Gap(4),
+		).Children(func() {
 			components.Meter(st.Progress, components.MeterOptions{
 				Label:       "Full View Playback Position",
 				OnDark:      true,
@@ -355,7 +472,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 		// Transport controls row: [Heart, Shuffle, Prev, Play/Pause, Next, Repeat, More].
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.MaxWidth(348),
+			s.Dynamic(func() s.Attr { return s.MaxWidth(metrics.Get().controlsMaxW) }),
 			s.Align(s.Center),
 			s.Justify(s.SpaceBetween),
 		).Children(func() {
@@ -502,7 +619,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 		// Volume row.
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.MaxWidth(300),
+			s.Dynamic(func() s.Attr { return s.MaxWidth(metrics.Get().volumeMaxW) }),
 			s.Align(s.Center),
 			s.Gap(10),
 		).Children(func() {
@@ -538,7 +655,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 	})
 }
 
-func fullViewRightColumn(st *state.Store) {
+func fullViewRightColumn(st *state.Store, metrics ui.Reader[fullViewMetrics]) {
 	ui.Column().Style(
 		s.Grow(1),
 		s.MinWidth(0),
@@ -561,6 +678,7 @@ func fullViewRightColumn(st *state.Store) {
 					Playing:          st.Playing.Get,
 					DurationSec:      st.DurationSec.Get,
 					Compact:          false,
+					FontSize:         func() float32 { return metrics.Get().lyricFontSize },
 					OnDarkBackdrop:   true,
 					BlurEnabled:      st.LyricsBlur.Get,
 					ShowTranslations: st.LyricsShowTranslations,

@@ -1031,3 +1031,173 @@ func TestBlurredLyricMaskAndCentering(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestAmLyricsResponsiveFontSizeOnResize(t *testing.T) {
+	stSig := ui.NewSignalFunc(State{
+		VideoID: "resp1",
+		Sources: []*SourceResult{{
+			Provider:     "test",
+			IsLineSynced: true,
+			Lines: []Line{
+				{Text: "Hello responsive lyrics", StartMs: 1000, EndMs: 5000},
+				{Text: "Second line", StartMs: 6000, EndMs: 10000},
+			},
+		}},
+		ActiveIndex: 0,
+	}, nil)
+	pos := ui.NewSignal(2.0)
+	playing := ui.NewSignal(false)
+
+	view := func() {
+		c := ui.Current()
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			View(ViewOptions{
+				State:       stSig.Get,
+				PositionSec: pos.Get,
+				Playing:     playing.Get,
+				FontSize: func() float32 {
+					if c.Size().Get().Width >= 800 {
+						return 44
+					}
+					return 20
+				},
+				OnDarkBackdrop: true,
+				NoBlur:         true,
+			})
+		})
+	}
+	tt := ui.NewTester(view, 400, 400)
+	tt.SetDark(true)
+	tt.Advance(64 * time.Millisecond)
+
+	small, ok := tt.Find("Hello responsive lyrics")
+	if !ok {
+		t.Fatalf("missing lyric line at small size, texts=%q", tt.Texts())
+	}
+
+	tt.Resize(900, 700)
+	tt.Advance(64 * time.Millisecond)
+	large, ok := tt.Find("Hello responsive lyrics")
+	if !ok {
+		t.Fatalf("missing lyric line at large size, texts=%q", tt.Texts())
+	}
+	if large.H <= small.H*1.35 {
+		t.Fatalf("expected lyric line height to grow on resize (small=%.1f large=%.1f)", small.H, large.H)
+	}
+
+	tt.Resize(400, 400)
+	tt.Advance(64 * time.Millisecond)
+	back, ok := tt.Find("Hello responsive lyrics")
+	if !ok {
+		t.Fatalf("missing lyric line after shrinking back, texts=%q", tt.Texts())
+	}
+	if back.H >= large.H*0.75 {
+		t.Fatalf("expected lyric line height to shrink back on resize (large=%.1f back=%.1f)", large.H, back.H)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestBlurredLyricsViewportCullingAndLowRestyleCost(t *testing.T) {
+	for _, n := range []int{60, 20} {
+		t.Run(fmt.Sprintf("%d_lines", n), func(t *testing.T) {
+			lines := make([]Line, n)
+			for i := range lines {
+				lines[i] = Line{
+					Text:    fmt.Sprintf("Lyric line %d", i+1),
+					StartMs: int64(i+1) * 3000,
+					EndMs:   int64(i+2) * 3000,
+				}
+			}
+			stSig := ui.NewSignalFunc(State{
+				VideoID: fmt.Sprintf("cull-%d", n),
+				Sources: []*SourceResult{{
+					Provider:     "test",
+					IsLineSynced: true,
+					Lines:        lines,
+				}},
+				ActiveIndex: 0,
+			}, nil)
+			pos := ui.NewSignal(6.5) // line 2 active
+			playing := ui.NewSignal(false)
+			blurOn := ui.NewSignal(true)
+
+			view := func() {
+				ui.Box().Style(s.Width(420), s.Height(400), s.Background(s.RGB(0, 0, 0))).Children(func() {
+					View(ViewOptions{
+						State:          stSig.Get,
+						PositionSec:    pos.Get,
+						Playing:        playing.Get,
+						BlurEnabled:    blurOn.Get,
+						Compact:        false,
+						OnDarkBackdrop: true,
+					})
+				})
+			}
+			tt := ui.NewTester(view, 420, 400)
+			tt.SetDark(true)
+			_ = tt.Image()
+
+			// Stats().Layers is cumulative across frames; check single-frame render count.
+			layersInit := tt.Stats().Layers
+			if layersInit > 14 {
+				t.Fatalf("expected initial viewport-culled blur layers <= 14 for %d lines, got %d", n, layersInit)
+			}
+
+			// Transition active line from index 1 -> 2 and verify only nearby tiers restyle and repaint.
+			beforeRestyle := tt.Stats().Restyled
+			beforeLayers := tt.Stats().Layers
+			pos.Set(9.5)
+			tt.Advance(16 * time.Millisecond)
+			_ = tt.Image()
+			restyleDelta := tt.Stats().Restyled - beforeRestyle
+			layerDelta := tt.Stats().Layers - beforeLayers
+			t.Logf("%d lines: layersInit=%d layerDelta=%d restyleDelta=%d", n, layersInit, layerDelta, restyleDelta)
+			if layerDelta > 14 {
+				t.Fatalf("expected single-transition blur layer delta <= 14 for %d lines, got %d", n, layerDelta)
+			}
+			if restyleDelta > 20 {
+				t.Fatalf("expected restyle delta <= 20 across 1 line transition for %d lines, got %d", n, restyleDelta)
+			}
+
+			// Wait briefly for spring scroll to settle so hover pixel diff compares the same line position.
+			tt.Advance(64 * time.Millisecond)
+			blurredRect, ok := tt.Find("Lyric line 5")
+			if !ok {
+				t.Fatalf("expected visible blurred line 'Lyric line 5', texts=%q", tt.Texts())
+			}
+			beforeHover := tt.Image()
+			tt.MoveTo(blurredRect.Center())
+			tt.Advance(64 * time.Millisecond)
+			afterHover := tt.Image()
+
+			diffCount := 0
+			x0 := max(int(blurredRect.X), 0)
+			y0 := max(int(blurredRect.Y), 0)
+			x1 := min(int(blurredRect.X+blurredRect.W), 420)
+			y1 := min(int(blurredRect.Y+blurredRect.H), 400)
+			for y := y0; y < y1; y += 2 {
+				for x := x0; x < x1; x += 2 {
+					if beforeHover.RGBAAt(x, y) != afterHover.RGBAAt(x, y) {
+						diffCount++
+					}
+				}
+			}
+			if diffCount < 20 {
+				t.Fatalf("expected hovering blurred line to unblur/change pixels (diffCount=%d rect=%+v)", diffCount, blurredRect)
+			}
+
+			if u := tt.Untracked(); len(u) > 0 {
+				t.Errorf("untracked reads: %v", u)
+			}
+			if se := tt.StaticEffects(); len(se) > 0 {
+				t.Errorf("static effects: %v", se)
+			}
+		})
+	}
+}

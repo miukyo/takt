@@ -4,6 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -12,6 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"takt/internal/artwork"
 	"takt/internal/auth"
 	"takt/internal/domain"
 	"takt/internal/integrations"
@@ -2225,6 +2231,147 @@ func TestEqualizerAndLoudnessUI(t *testing.T) {
 		t.Fatal("expected EqualizerDialogOpen=false after close")
 	}
 
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestFullViewResponsiveResize(t *testing.T) {
+	st := newFixtureStore(t)
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.SetDark(true)
+	tt.Advance(32 * time.Millisecond)
+
+	if err := tt.Click("Full View"); err != nil {
+		t.Fatalf("click Full View: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+
+	lineMid, ok := tt.Find("First line under city lights")
+	if !ok {
+		t.Fatalf("missing lyric line at 1220x780, texts=%q", tt.Texts())
+	}
+	scrubberMid, ok := tt.Find("Full View Playback Position")
+	if !ok {
+		t.Fatalf("missing scrubber at 1220x780, texts=%q", tt.Texts())
+	}
+
+	tt.Resize(1920, 1080)
+	tt.Advance(120 * time.Millisecond)
+	lineLarge, ok := tt.Find("First line under city lights")
+	if !ok {
+		t.Fatalf("missing lyric line at 1920x1080, texts=%q", tt.Texts())
+	}
+	scrubberLarge, ok := tt.Find("Full View Playback Position")
+	if !ok {
+		t.Fatalf("missing scrubber at 1920x1080, texts=%q", tt.Texts())
+	}
+	if lineLarge.H <= lineMid.H*1.15 {
+		t.Fatalf("expected lyric line height to grow at 1920x1080 (mid=%.1f large=%.1f)", lineMid.H, lineLarge.H)
+	}
+	if scrubberLarge.X <= scrubberMid.X+40 {
+		t.Fatalf("expected left column to shift right at 1920x1080 (midX=%.1f largeX=%.1f)", scrubberMid.X, scrubberLarge.X)
+	}
+
+	tt.Resize(760, 520)
+	tt.Advance(120 * time.Millisecond)
+	lineSmall, ok := tt.Find("First line under city lights")
+	if !ok {
+		t.Fatalf("missing lyric line at 760x520, texts=%q", tt.Texts())
+	}
+	scrubberSmall, ok := tt.Find("Full View Playback Position")
+	if !ok {
+		t.Fatalf("missing scrubber at 760x520, texts=%q", tt.Texts())
+	}
+	volSmall, ok := tt.Find("Full View Volume")
+	if !ok {
+		t.Fatalf("missing volume control at 760x520, texts=%q", tt.Texts())
+	}
+	if lineSmall.H >= lineMid.H*0.85 {
+		t.Fatalf("expected lyric line height to shrink at 760x520 (mid=%.1f small=%.1f)", lineMid.H, lineSmall.H)
+	}
+	if scrubberSmall.X >= scrubberMid.X || scrubberSmall.X < 36 {
+		t.Fatalf("unexpected scrubber X at 760x520: smallX=%.1f midX=%.1f", scrubberSmall.X, scrubberMid.X)
+	}
+	if volSmall.Y+volSmall.H > 520 {
+		t.Fatalf("expected volume control inside 760x520 viewport, bottom=%.1f", volSmall.Y+volSmall.H)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestFullViewExitKeepsCoverBackgroundColor(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := range 16 {
+		for x := range 16 {
+			img.SetRGBA(x, y, color.RGBA{R: 30, G: 230, B: 110, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode cover png: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	lib := storage.NewStore(filepath.Join(t.TempDir(), "library.json"))
+	t.Cleanup(lib.Close)
+	art := artwork.NewCacheWithDir(t.TempDir())
+	done := make(chan *ui.Bitmap, 1)
+	art.Fetch(srv.URL+"/cover.png", func(bmp *ui.Bitmap) {
+		done <- bmp
+	})
+	select {
+	case bmp := <-done:
+		if bmp == nil {
+			t.Fatal("expected decoded cover bitmap")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out fetching cover bitmap")
+	}
+
+	st := state.NewStore(nil, nil, art, lib, domain.LibrarySnapshot{Volume: 0.75})
+	st.CurrentTrack.Set(&domain.Track{
+		ID:          "green-cover",
+		Title:       "Emerald Sky",
+		Artists:     []domain.ArtistRef{{ID: "UC1", Name: "Test Artist"}},
+		Thumbnail:   srv.URL + "/cover.png",
+		DurationSec: 200,
+	})
+
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.SetDark(true)
+	tt.Advance(32 * time.Millisecond)
+
+	st.OpenFullView(0)
+	tt.Advance(350 * time.Millisecond)
+	openPx := tt.Image().RGBAAt(24, 300)
+	if int(openPx.G) <= int(openPx.R)+25 {
+		t.Fatalf("expected green-tinted cover backdrop while Full View is open, got %v", openPx)
+	}
+
+	st.CloseFullView()
+	tt.Advance(48 * time.Millisecond)
+	exitPx := tt.Image().RGBAAt(24, 300)
+	if int(exitPx.G) <= int(exitPx.R)+15 {
+		t.Fatalf("expected cover backdrop to stay green-tinted during Full View exit transition, got %v (open=%v)", exitPx, openPx)
+	}
+
+	tt.Advance(220 * time.Millisecond)
+	if st.FullViewOpen.Peek() {
+		t.Fatal("expected FullViewOpen = false after exit completes")
+	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("untracked signal reads: %v", u)
 	}
