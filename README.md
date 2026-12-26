@@ -29,7 +29,7 @@
 
 <div align="center">
 
-<img src=".github/screenshots/ss1.png" alt="Takt home screen" width="100%" />
+<img src=".github/banner.png" alt="Takt home screen" width="100%" />
 
 <h1><a id="features"></a>Features</h1>
 
@@ -113,6 +113,7 @@ Grab the latest build for **Windows, macOS, or Linux** from the [latest release]
 <h1><a id="screenshots"></a>Screenshots</h1>
 
 <img src=".github/screenshots/ss2.png" alt="Takt full view with synced lyrics" width="100%" />
+<img src=".github/screenshots/ss1.png" alt="Takt main view" width="100%" />
 
 </div>
 
