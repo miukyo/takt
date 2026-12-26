@@ -102,3 +102,100 @@ func TestCleanDir(t *testing.T) {
 	// Missing dir must not panic.
 	CleanDir(filepath.Join(dir, "does-not-exist"))
 }
+
+func TestDiskCacheAutoCompressionAndLegacyMigration(t *testing.T) {
+	dir := t.TempDir()
+	c := NewDiskCache(dir, 1024*1024, time.Hour)
+
+	// 1. Compressible JSON payload is stored compressed and round-trips identically.
+	jsonPayload := bytes.Repeat([]byte(`{"line":"hello world","startMs":1000,"endMs":2500},`), 20)
+	if err := c.Put("json", jsonPayload); err != nil {
+		t.Fatalf("Put json: %v", err)
+	}
+	rawDisk, err := os.ReadFile(c.KeyPath("json"))
+	if err != nil {
+		t.Fatalf("ReadFile json: %v", err)
+	}
+	if !bytes.HasPrefix(rawDisk, compressedMagic[:]) {
+		t.Fatalf("expected compressed magic prefix on disk, got %x", rawDisk[:min(len(rawDisk), 8)])
+	}
+	if len(rawDisk) >= len(jsonPayload)/2 {
+		t.Fatalf("expected <50%% size on disk, got %d vs %d", len(rawDisk), len(jsonPayload))
+	}
+	if got, ok := c.Get("json"); !ok || !bytes.Equal(got, jsonPayload) {
+		t.Fatalf("Get json mismatch: ok=%v len=%d want=%d", ok, len(got), len(jsonPayload))
+	}
+
+	// 2. Already-compressed JPEG-prefixed high-entropy data stays raw on disk.
+	jpg := make([]byte, 512)
+	copy(jpg, []byte{0xff, 0xd8, 0xff, 0xe0})
+	var state uint32 = 123456789
+	for i := 4; i < len(jpg); i++ {
+		state = state*1664525 + 1013904223
+		jpg[i] = byte(state >> 24)
+	}
+	if err := c.Put("jpg", jpg); err != nil {
+		t.Fatalf("Put jpg: %v", err)
+	}
+	rawJPG, err := os.ReadFile(c.KeyPath("jpg"))
+	if err != nil {
+		t.Fatalf("ReadFile jpg: %v", err)
+	}
+	if !bytes.Equal(rawJPG, jpg) {
+		t.Fatal("expected JPEG payload stored raw without wrapper")
+	}
+	if got, ok := c.Get("jpg"); !ok || !bytes.Equal(got, jpg) {
+		t.Fatalf("Get jpg mismatch: ok=%v", ok)
+	}
+
+	// 3. Raw payload starting with compressedMagic still round-trips unchanged.
+	magicPayload := append(append([]byte{}, compressedMagic[:]...), bytes.Repeat([]byte("raw-magic-payload-"), 12)...)
+	if err := c.Put("magic", magicPayload); err != nil {
+		t.Fatalf("Put magic: %v", err)
+	}
+	if got, ok := c.Get("magic"); !ok || !bytes.Equal(got, magicPayload) {
+		t.Fatalf("Get magic mismatch: ok=%v len=%d want=%d", ok, len(got), len(magicPayload))
+	}
+
+	// 4. Legacy uncompressed JSON file is readable before Prune and compacted in place preserving mtime.
+	legacyPath := c.KeyPath("legacy")
+	legacyData := bytes.Repeat([]byte(`{"provider":"LRCLIB","text":"legacy lyric line"},`), 20)
+	if err := os.WriteFile(legacyPath, legacyData, 0o600); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	past := time.Now().Add(-20 * time.Minute).Truncate(time.Second)
+	if err := os.Chtimes(legacyPath, past, past); err != nil {
+		t.Fatalf("Chtimes legacy: %v", err)
+	}
+	if got, ok := c.Get("legacy"); !ok || !bytes.Equal(got, legacyData) {
+		t.Fatalf("Get legacy before Prune failed: ok=%v", ok)
+	}
+	c.Prune()
+	compacted, err := os.ReadFile(legacyPath)
+	if err != nil {
+		t.Fatalf("ReadFile legacy after Prune: %v", err)
+	}
+	if !bytes.HasPrefix(compacted, compressedMagic[:]) || len(compacted) >= len(legacyData) {
+		t.Fatalf("expected legacy file compressed on Prune: len=%d orig=%d", len(compacted), len(legacyData))
+	}
+	info, err := os.Stat(legacyPath)
+	if err != nil || !info.ModTime().Equal(past) {
+		t.Fatalf("expected mtime preserved (%v), got (%v, %v)", past, info.ModTime(), err)
+	}
+	if got, ok := c.Get("legacy"); !ok || !bytes.Equal(got, legacyData) {
+		t.Fatalf("Get legacy after Prune failed: ok=%v", ok)
+	}
+
+	// 5. Corrupted TKZ file misses and is deleted.
+	corruptPath := c.KeyPath("corrupt")
+	corrupt := append(append([]byte{}, compressedMagic[:]...), []byte("not-valid-zlib")...)
+	if err := os.WriteFile(corruptPath, corrupt, 0o600); err != nil {
+		t.Fatalf("WriteFile corrupt: %v", err)
+	}
+	if _, ok := c.Get("corrupt"); ok {
+		t.Fatal("expected corrupt entry to miss")
+	}
+	if _, err := os.Stat(corruptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected corrupt file removed, stat err = %v", err)
+	}
+}

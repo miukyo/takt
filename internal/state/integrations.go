@@ -381,6 +381,15 @@ func (s *Store) ResetLyricsProviderOrder() {
 	s.SetLyricsProviderOrder(amlyrics.DefaultProviderOrder())
 }
 
+// PruneCaches compacts legacy uncompressed entries and enforces size/TTL limits on DiskCache stores.
+func (s *Store) PruneCaches() {
+	s.Art.Prune()
+	if f := s.lyricsFetcher(); f != nil {
+		f.PruneCache()
+	}
+	s.spotifyMatchCache.Prune()
+}
+
 // RefreshCacheSizes measures the artwork, lyrics, and lossless audio disk cache folders in the background.
 func (s *Store) RefreshCacheSizes() {
 	go func() {

@@ -466,6 +466,14 @@ func (f *Fetcher) putCached(key string, st State) {
 	}
 }
 
+// PruneCache removes expired entries, compacts legacy files, and enforces the disk cache limit.
+func (f *Fetcher) PruneCache() {
+	if f == nil || f.disk == nil {
+		return
+	}
+	f.disk.Prune()
+}
+
 // ClearCache clears both the in-memory LRU cache and the on-disk lyrics cache.
 func (f *Fetcher) ClearCache() {
 	if f == nil {

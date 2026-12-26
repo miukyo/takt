@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -141,5 +142,101 @@ func TestCacheWebPDecode(t *testing.T) {
 	np := c.FetchNowPlayingBytes(context.Background(), srv.URL+"/tiny.webp")
 	if len(np) < 2 || np[0] != 0xff || np[1] != 0xd8 {
 		t.Fatalf("expected transcoded JPEG header, got %x", np[:min(len(np), 4)])
+	}
+}
+
+func TestCacheShrinksOversizedArtworkOnDisk(t *testing.T) {
+	makeNoisyPNG := func(w, h int, translucent bool) []byte {
+		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		var st uint32 = 0x9e3779b9
+		for y := range h {
+			for x := range w {
+				st = st*1664525 + 1013904223
+				a := uint8(255)
+				if translucent {
+					a = uint8((x + y) % 256)
+				}
+				img.SetNRGBA(x, y, color.NRGBA{
+					R: byte((st >> 16) ^ uint32(x)),
+					G: byte((st >> 8) ^ uint32(y)),
+					B: byte(st),
+					A: a,
+				})
+			}
+		}
+		var buf bytes.Buffer
+		_ = png.Encode(&buf, img)
+		return buf.Bytes()
+	}
+
+	opaquePNG := makeNoisyPNG(800, 800, false)
+	alphaPNG := makeNoisyPNG(800, 800, true)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		if r.URL.Path == "/alpha.png" {
+			_, _ = w.Write(alphaPNG)
+			return
+		}
+		_, _ = w.Write(opaquePNG)
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	c1 := NewCacheWithDir(dir)
+	fetchWait := func(c *Cache, u string) {
+		t.Helper()
+		ch := make(chan struct{}, 1)
+		c.Fetch(u, func(bmp *ui.Bitmap) {
+			if bmp != nil {
+				ch <- struct{}{}
+			}
+		})
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out fetching %s", u)
+		}
+	}
+
+	opaqueURL := srv.URL + "/opaque.png"
+	alphaURL := srv.URL + "/alpha.png"
+	fetchWait(c1, opaqueURL)
+	fetchWait(c1, alphaURL)
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 HTTP hits, got %d", hits.Load())
+	}
+
+	cachedOpaque, err := os.ReadFile(c1.disk.KeyPath(opaqueURL))
+	if err != nil {
+		t.Fatalf("ReadFile opaque cache: %v", err)
+	}
+	if len(cachedOpaque) >= len(opaquePNG) {
+		t.Fatalf("expected opaque artwork shrunk: cached=%d orig=%d", len(cachedOpaque), len(opaquePNG))
+	}
+	if len(cachedOpaque) < 3 || cachedOpaque[0] != 0xff || cachedOpaque[1] != 0xd8 || cachedOpaque[2] != 0xff {
+		t.Fatalf("expected opaque cached artwork encoded as JPEG, header=%x", cachedOpaque[:min(len(cachedOpaque), 4)])
+	}
+
+	cachedAlpha, err := os.ReadFile(c1.disk.KeyPath(alphaURL))
+	if err != nil {
+		t.Fatalf("ReadFile alpha cache: %v", err)
+	}
+	if len(cachedAlpha) >= len(alphaPNG) {
+		t.Fatalf("expected translucent artwork shrunk: cached=%d orig=%d", len(cachedAlpha), len(alphaPNG))
+	}
+	alphaImg, format, err := image.Decode(bytes.NewReader(cachedAlpha))
+	if err != nil {
+		t.Fatalf("decode cached alpha image: %v", err)
+	}
+	if format != "png" || max(alphaImg.Bounds().Dx(), alphaImg.Bounds().Dy()) > defaultMaxSide || isOpaqueImage(alphaImg) {
+		t.Fatalf("unexpected cached alpha image: format=%q bounds=%v opaque=%v", format, alphaImg.Bounds(), isOpaqueImage(alphaImg))
+	}
+
+	c2 := NewCacheWithDir(dir)
+	fetchWait(c2, opaqueURL)
+	if hits.Load() != 2 {
+		t.Fatalf("expected disk cache hit without extra HTTP request, got %d hits", hits.Load())
 	}
 }

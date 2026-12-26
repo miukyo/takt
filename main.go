@@ -48,6 +48,7 @@ func main() {
 	prewarmCtx, cancelPrewarm := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelPrewarm()
 	go yt.Prewarm(prewarmCtx)
+	go st.PruneCaches()
 
 	defer st.CloseIntegrations()
 	defer st.CancelPendingAuth()

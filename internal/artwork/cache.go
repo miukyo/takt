@@ -7,7 +7,7 @@ import (
 	"image"
 	_ "image/gif"
 	"image/jpeg"
-	_ "image/png"
+	"image/png"
 	"io"
 	"net/http"
 	"os"
@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
 	"takt/internal/cache"
@@ -80,6 +81,14 @@ func (c *Cache) Get(rawURL string) (*ui.Bitmap, bool) {
 		return el.Value.(*entry).bitmap, true
 	}
 	return nil, false
+}
+
+// Prune removes expired entries, compacts legacy files, and enforces the disk cache limit.
+func (c *Cache) Prune() {
+	if c == nil || c.disk == nil {
+		return
+	}
+	c.disk.Prune()
 }
 
 // ClearCache drops all in-memory artwork bitmaps and removes cached artwork files on disk.
@@ -167,7 +176,7 @@ func (c *Cache) loadBitmap(ctx context.Context, url string) (*ui.Bitmap, error) 
 	if err != nil {
 		return nil, err
 	}
-	_ = c.disk.Put(url, data)
+	_ = c.disk.Put(url, shrinkArtworkForCache(data))
 	return bmp, nil
 }
 
@@ -222,7 +231,7 @@ func (c *Cache) FetchNowPlayingBytes(ctx context.Context, rawURL string) []byte 
 		if err != nil {
 			return nil
 		}
-		raw = downloaded
+		raw = shrinkArtworkForCache(downloaded)
 		_ = c.disk.Put(url, raw)
 	}
 	return toNowPlayingBytes(raw)
@@ -273,6 +282,53 @@ func (c *Cache) putLocked(key string, bmp *ui.Bitmap) {
 		c.order.Remove(back)
 		delete(c.items, back.Value.(*entry).key)
 	}
+}
+
+func isOpaqueImage(img image.Image) bool {
+	if oq, ok := img.(interface{ Opaque() bool }); ok {
+		return oq.Opaque()
+	}
+	return false
+}
+
+func shrinkArtworkForCache(data []byte) []byte {
+	if len(data) == 0 {
+		return data
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || max(cfg.Width, cfg.Height) <= defaultMaxSide {
+		return data
+	}
+	img, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return data
+	}
+	w, h := cfg.Width, cfg.Height
+	if w >= h {
+		h = max(1, (h*defaultMaxSide+w/2)/w)
+		w = defaultMaxSide
+	} else {
+		w = max(1, (w*defaultMaxSide+h/2)/h)
+		h = defaultMaxSide
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.BiLinear.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Src, nil)
+
+	var buf bytes.Buffer
+	if isOpaqueImage(img) {
+		if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 82}); err != nil {
+			return data
+		}
+	} else {
+		enc := png.Encoder{CompressionLevel: png.BestCompression}
+		if err := enc.Encode(&buf, dst); err != nil {
+			return data
+		}
+	}
+	if buf.Len() > 0 && buf.Len() < len(data) {
+		return buf.Bytes()
+	}
+	return data
 }
 
 func toNowPlayingBytes(raw []byte) []byte {

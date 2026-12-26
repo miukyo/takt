@@ -123,6 +123,14 @@ func (c *MatchCache) Put(sp TrackItem, tr domain.Track) {
 	}
 }
 
+// Prune removes expired entries, compacts legacy files, and enforces the disk cache limit.
+func (c *MatchCache) Prune() {
+	if c == nil || c.disk == nil {
+		return
+	}
+	c.disk.Prune()
+}
+
 // Clear removes all cached matches from memory and disk.
 func (c *MatchCache) Clear() {
 	if c == nil {
