@@ -46,6 +46,9 @@ const (
 	defaultPreloadDelay             = 2 * time.Second
 	defaultPreloadMaxAge            = 15 * time.Minute
 	defaultLosslessCacheRetainGrace = 5 * time.Second
+	defaultTickInterval             = 250 * time.Millisecond
+	defaultStallBufferAfter         = 1500 * time.Millisecond
+	defaultStallRecoverAfter        = 6 * time.Second
 )
 
 type upNextPage struct {
@@ -192,8 +195,11 @@ type Engine struct {
 	restored       bool
 	resumePos      time.Duration
 	loadingPos     time.Duration
-	buffering      bool
-	lastErr        string
+	buffering         bool
+	stalledBuffering  bool
+	stallBufferAfter  time.Duration
+	stallRecoverAfter time.Duration
+	lastErr           string
 	volume         float64
 	muted          bool
 	shuffle        bool
@@ -247,6 +253,8 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		preloadDelay:       defaultPreloadDelay,
 		preloadMaxAge:      defaultPreloadMaxAge,
 		cacheRetainDelay:   defaultLosslessCacheRetainGrace,
+		stallBufferAfter:   defaultStallBufferAfter,
+		stallRecoverAfter:  defaultStallRecoverAfter,
 		stopTick:           make(chan struct{}),
 		globalEQ:           prefs.Equalizer.Normalized(),
 		trackEQs:           cloneTrackEQMap(prefs.TrackEqualizers),
@@ -1147,6 +1155,7 @@ func (e *Engine) TogglePlayPause() {
 		pos := p.Position().Seconds()
 		p.Pause()
 		e.mu.Lock()
+		e.stalledBuffering = false
 		rep := e.activeReport
 		task := rep.onPauseTask(pos)
 		e.mu.Unlock()
@@ -1155,6 +1164,7 @@ func (e *Engine) TogglePlayPause() {
 		pos := p.Position().Seconds()
 		p.Play()
 		e.mu.Lock()
+		e.stalledBuffering = false
 		e.activeReport.onResume(pos)
 		e.mu.Unlock()
 	}
@@ -1178,6 +1188,7 @@ func (e *Engine) Play() {
 		pos := p.Position().Seconds()
 		p.Play()
 		e.mu.Lock()
+		e.stalledBuffering = false
 		e.activeReport.onResume(pos)
 		e.mu.Unlock()
 		mygo.NowPlaying.Sync()
@@ -1194,6 +1205,7 @@ func (e *Engine) Pause() {
 		pos := p.Position().Seconds()
 		p.Pause()
 		e.mu.Lock()
+		e.stalledBuffering = false
 		rep := e.activeReport
 		task := rep.onPauseTask(pos)
 		e.mu.Unlock()
@@ -1236,6 +1248,7 @@ func (e *Engine) Seek(d time.Duration) {
 	}
 	p.Seek(d)
 	e.mu.Lock()
+	e.stalledBuffering = false
 	rep := e.activeReport
 	task := rep.onSeekTask(oldPos, d.Seconds())
 	e.mu.Unlock()
@@ -1709,6 +1722,7 @@ func (e *Engine) stopActiveLocked() {
 	e.losslessFailed = ""
 	e.playbackStartedAt = time.Time{}
 	e.loadingPos = 0
+	e.stalledBuffering = false
 }
 
 func (e *Engine) startLoad(gen uint64, track domain.Track) {
@@ -3143,6 +3157,90 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 	e.emit()
 }
 
+func (e *Engine) handlePlaybackStall(gen uint64, pos time.Duration) {
+	e.mu.Lock()
+	if e.closed || gen != e.loadGen || e.buffering || e.activePlayer == nil || !e.activePlayer.Playing() {
+		e.mu.Unlock()
+		return
+	}
+	if e.activePlayer.Position() != pos {
+		e.stalledBuffering = false
+		e.mu.Unlock()
+		e.emit()
+		return
+	}
+	streamErrFn := e.activeStreamErr
+	streamMetaFn := e.activeStreamMeta
+	track := e.activeTrack
+	profile := e.activeProfile
+	client := e.activeClient
+	fromCache := e.activeFromCache
+	excluded := maps.Clone(e.activeExcluded)
+	attempt := e.recoveryAttempt
+	lAttempt := e.losslessAttempt
+	startedAt := e.playbackStartedAt
+	e.mu.Unlock()
+
+	cause := error(ErrStreamStalled)
+	if streamErrFn != nil {
+		if err := streamErrFn(); err != nil {
+			cause = err
+		}
+	}
+
+	retryProfile, retryClient := profile, client
+	if fromCache {
+		e.mu.Lock()
+		lc := e.losslessCache
+		yc := e.ytCache
+		e.mu.Unlock()
+		if profile == lossless.ProfileID {
+			if lc != nil {
+				lc.Delete(track.ID)
+			}
+		} else {
+			if yc != nil {
+				yc.Delete(track.ID)
+			}
+			e.deleteYTCacheMeta(track.ID)
+			retryProfile, retryClient = "", ""
+		}
+	}
+	if profile == lossless.ProfileID {
+		failedSource := mediaErrorSource(cause)
+		if failedSource == "" && streamMetaFn != nil {
+			failedSource = streamMetaFn().Source
+		}
+		if !startedAt.IsZero() && time.Since(startedAt) >= losslessHealthyResetWindow {
+			lAttempt = 0
+		}
+		if e.retryOrFallbackLossless(gen, track, pos, excluded, lAttempt, failedSource, cause) {
+			return
+		}
+	} else if e.scheduleLoadRetry(gen, track, pos, excluded, attempt, retryProfile, retryClient) {
+		return
+	}
+
+	e.mu.Lock()
+	if e.closed || gen != e.loadGen {
+		e.mu.Unlock()
+		return
+	}
+	e.stopActiveLocked()
+	e.buffering = false
+	e.stalledBuffering = false
+	e.restored = true
+	e.resumePos = pos
+	e.lastErr = "Playback interrupted: " + cause.Error()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	mygo.NowPlaying.Sync()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
 func (e *Engine) defaultFetchUpNext(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
 	var page ytmusic.WatchQueuePage
 	var err error
@@ -3331,29 +3429,86 @@ func (e *Engine) runUpNextFill(
 	}
 }
 
+type tickState struct {
+	wasPlaying   bool
+	player       *audio.Player
+	lastPos      time.Duration
+	stallSince   time.Time
+	recovered    bool
+	recoveredGen uint64
+}
+
 func (e *Engine) tickLoop() {
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(defaultTickInterval)
 	defer ticker.Stop()
+	var st tickState
 	for {
 		select {
 		case <-e.stopTick:
 			return
-		case <-ticker.C:
-			e.mu.Lock()
-			playing := e.activePlayer != nil && e.activePlayer.Playing()
-			var rep *playbackSession
-			var tickTask func()
-			if playing {
-				rep = e.activeReport
-				tickTask = rep.onTickTask(e.activePlayer.Position().Seconds())
-			}
-			e.mu.Unlock()
-			rep.run(tickTask)
-			if playing {
-				e.emit()
-			}
+		case now := <-ticker.C:
+			e.tickOnce(now, &st)
 		}
 	}
+}
+
+func (e *Engine) tickOnce(now time.Time, st *tickState) {
+	e.mu.Lock()
+	p := e.activePlayer
+	gen := e.loadGen
+	loading := e.buffering
+	rawPlaying := p != nil && p.Playing()
+	if p == nil || !rawPlaying || loading {
+		st.player = p
+		st.lastPos = 0
+		st.stallSince = time.Time{}
+		st.recovered = false
+		clearedStall := e.stalledBuffering
+		e.stalledBuffering = false
+		needEmit := st.wasPlaying || clearedStall
+		st.wasPlaying = false
+		e.mu.Unlock()
+		if needEmit {
+			mygo.NowPlaying.Sync()
+			e.emit()
+		}
+		return
+	}
+
+	pos := p.Position()
+	dur := p.Duration()
+	if p != st.player || st.stallSince.IsZero() || pos != st.lastPos {
+		st.player = p
+		st.lastPos = pos
+		st.stallSince = now
+		st.recovered = false
+		e.stalledBuffering = false
+	} else if !(dur > 0 && pos >= dur-250*time.Millisecond) {
+		stalledFor := now.Sub(st.stallSince)
+		if e.stallRecoverAfter > 0 && stalledFor >= e.stallRecoverAfter && !(st.recovered && st.recoveredGen == gen) {
+			e.stalledBuffering = true
+			st.recovered = true
+			st.recoveredGen = gen
+			st.wasPlaying = false
+			e.mu.Unlock()
+			go e.handlePlaybackStall(gen, pos)
+			return
+		}
+		if e.stallBufferAfter > 0 && stalledFor >= e.stallBufferAfter {
+			e.stalledBuffering = true
+		}
+	}
+
+	var rep *playbackSession
+	var tickTask func()
+	if !e.stalledBuffering {
+		rep = e.activeReport
+		tickTask = rep.onTickTask(pos.Seconds())
+	}
+	st.wasPlaying = true
+	e.mu.Unlock()
+	rep.run(tickTask)
+	e.emit()
 }
 
 func (e *Engine) emit() {
@@ -3369,7 +3524,7 @@ func (e *Engine) emit() {
 func (e *Engine) snapshotLocked() Snapshot {
 	e.ensureQueueUIDsLocked()
 	snap := Snapshot{
-		Buffering:       e.buffering,
+		Buffering:       e.buffering || e.stalledBuffering,
 		Volume:          e.volume,
 		Muted:           e.muted,
 		Shuffle:         e.shuffle,
@@ -3391,7 +3546,7 @@ func (e *Engine) snapshotLocked() Snapshot {
 		}
 	}
 	if e.activePlayer != nil {
-		snap.Playing = e.activePlayer.Playing()
+		snap.Playing = e.activePlayer.Playing() && !e.stalledBuffering
 		snap.Position = e.activePlayer.Position()
 		if d := e.activePlayer.Duration(); d > 0 {
 			snap.Duration = d

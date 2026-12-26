@@ -869,6 +869,9 @@ func View(opts ViewOptions) ui.Element {
 		if !sameActiveState(prevAct, nextAct) {
 			activeStateSig.Set(nextAct)
 		}
+		activeLinesMu.Lock()
+		lastPostedAct = nextAct
+		activeLinesMu.Unlock()
 		switch {
 		case trackOrSourceChanged || !sameActiveState(prevAct, nextAct):
 			repaintActiveElements(prevAct, nextAct)
@@ -888,25 +891,21 @@ func View(opts ViewOptions) ui.Element {
 		applySnap(sn)
 	})
 
-	root := ui.ScrollView().
-		Scrollbars(false).
-		TrackScroll(ss).
-		OnScroll(func(_ ui.ScrollEvent) bool {
-			pauseAutoScroll()
-			return false
-		}).
-		Style(
-			s.Grow(1),
-			s.MinHeight(0),
-			s.Width(s.Fill),
-		)
+	host := ui.Box().Style(
+		s.Direction(s.Vertical),
+		s.Grow(1),
+		s.MinHeight(0),
+		s.Width(s.Fill),
+		s.Position(s.Relative),
+	)
 
+	var root ui.Element
 	scrollRatio := float32(0.34)
 	if opts.Compact {
 		scrollRatio = 0.38
 	}
 	scrollToLine := func(idx int, reduceMotion bool) bool {
-		if idx < 0 || userScrolling.Peek() {
+		if idx < 0 || userScrolling.Peek() || root == (ui.Element{}) {
 			return false
 		}
 		viewport := root.Bounds()
@@ -955,7 +954,63 @@ func View(opts ViewOptions) ui.Element {
 		scrollToLine(idx, rm)
 	})
 
-	root.Children(func() {
+	host.Children(func() {
+		// Zero-size boundary probe sits outside ScrollView so it is never viewport-culled
+		// when scrolled down; it schedules RepaintAfter only until the next lyric boundary
+		// instead of calling AnimationFrame on the ScrollView.
+		probe := ui.Box().
+			Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(0), s.Height(0)).
+			PassThrough(true)
+		lineHeightsMu.Lock()
+		clockProbeEl = probe
+		lineHeightsMu.Unlock()
+		probe.Draw(func(p *ui.Painter, _ ui.Rect) {
+			activeLinesMu.Lock()
+			isSynced := activeSynced
+			ws := activeWordSynced
+			ls := activeLines
+			prevAct := lastPostedAct
+			activeLinesMu.Unlock()
+			if !isSynced || p.ReduceMotion() || !clock.isPlaying() {
+				return
+			}
+			nowMs := clock.nowMs(p.Now(), false)
+			nextAct := findActiveLines(ls, nowMs, ws)
+			if !sameActiveState(prevAct, nextAct) {
+				activeLinesMu.Lock()
+				lastPostedAct = nextAct
+				activeLinesMu.Unlock()
+				c.Post(func() {
+					if !alive.Load() {
+						return
+					}
+					oldAct := activeStateSig.Peek()
+					if nextAct.primary != activeIdxSig.Peek() {
+						activeIdxSig.Set(nextAct.primary)
+					}
+					if !sameActiveState(oldAct, nextAct) {
+						activeStateSig.Set(nextAct)
+					}
+					repaintActiveElements(oldAct, nextAct)
+				})
+			}
+			p.RepaintAfter(nextBoundaryDelay(ls, nowMs, ws))
+		})
+
+		root = ui.ScrollView().
+			Scrollbars(false).
+			TrackScroll(ss).
+			OnScroll(func(_ ui.ScrollEvent) bool {
+				pauseAutoScroll()
+				return false
+			}).
+			Style(
+				s.Grow(1),
+				s.MinHeight(0),
+				s.Width(s.Fill),
+			)
+
+		root.Children(func() {
 		ui.Show(initialScrollPending.Get, func() {
 			ui.AfterFrame(func() {
 				if userScrolling.Peek() {
@@ -1006,7 +1061,6 @@ func View(opts ViewOptions) ui.Element {
 				linePaintEls = nil
 				lineTiers = nil
 				gapEls = nil
-				clockProbeEl = ui.Element{}
 				lineHeightsMu.Unlock()
 				ui.Column().Style(
 					s.Width(s.Fill),
@@ -1030,7 +1084,6 @@ func View(opts ViewOptions) ui.Element {
 				linePaintEls = nil
 				lineTiers = nil
 				gapEls = nil
-				clockProbeEl = ui.Element{}
 				lineHeightsMu.Unlock()
 				msg := st.Err
 				if msg == "" {
@@ -1101,57 +1154,12 @@ func View(opts ViewOptions) ui.Element {
 						return s.Gap(lg)
 					})
 				}
-				// Keep the zero-size boundary probe outside the lyric lines Column so
-				// every direct child of the Column is an in-flow, non-posed box eligible
-				// for MyGo's O(log N) flowIndex viewport culling.
-				ui.Box().Style(s.Width(s.Fill), s.Position(s.Relative)).Children(func() {
-					// Zero-size boundary probe schedules RepaintAfter only until the next lyric
-					// line transition instead of calling AnimationFrame on the ScrollView.
-					probe := ui.Box().
-						Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(0), s.Height(0)).
-						PassThrough(true)
-					lineHeightsMu.Lock()
-					clockProbeEl = probe
-					lineHeightsMu.Unlock()
-					probe.Draw(func(p *ui.Painter, _ ui.Rect) {
-						activeLinesMu.Lock()
-						isSynced := activeSynced
-						ws := activeWordSynced
-						ls := activeLines
-						prevAct := lastPostedAct
-						activeLinesMu.Unlock()
-						if !isSynced || p.ReduceMotion() || !clock.isPlaying() {
-							return
-						}
-						nowMs := clock.nowMs(p.Now(), false)
-						nextAct := findActiveLines(ls, nowMs, ws)
-						if !sameActiveState(prevAct, nextAct) {
-							activeLinesMu.Lock()
-							lastPostedAct = nextAct
-							activeLinesMu.Unlock()
-							c.Post(func() {
-								if !alive.Load() {
-									return
-								}
-								oldAct := activeStateSig.Peek()
-								if nextAct.primary != activeIdxSig.Peek() {
-									activeIdxSig.Set(nextAct.primary)
-								}
-								if !sameActiveState(oldAct, nextAct) {
-									activeStateSig.Set(nextAct)
-								}
-								repaintActiveElements(oldAct, nextAct)
-							})
-						}
-						p.RepaintAfter(nextBoundaryDelay(ls, nowMs, ws))
-					})
-
-					ui.Column().Style(
-						s.Width(s.Fill),
-						s.Margin(topPad, 0, bottomPad, 0),
-						s.Padding(0, sidePad),
-						colGapAttr,
-					).Children(func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Margin(topPad, 0, bottomPad, 0),
+					s.Padding(0, sidePad),
+					colGapAttr,
+				).Children(func() {
 						for i, ln := range lines {
 							if gi, hasGap := gapByLine[i]; hasGap {
 								var gapEl ui.Element
@@ -1222,7 +1230,11 @@ func View(opts ViewOptions) ui.Element {
 										}
 									}).
 									Children(func() {
-										textBox = ui.Box().Style(
+										// Keep s.Blur on a wrapper element so Repaint/AnimationFrame
+										// on the child textBox marks dirtyPaint<<16 on the blur layer.
+										ui.Box().Style(
+											s.Direction(s.Vertical),
+											s.MaxWidth(s.Fill),
 											s.GroupHover(s.Blur(0)),
 											s.Dynamic(func() s.Attr {
 												tier := tierSig.Get()
@@ -1244,7 +1256,9 @@ func View(opts ViewOptions) ui.Element {
 												}
 												return s.Blur(sigma)
 											}),
-										)
+										).Children(func() {
+											textBox = ui.Box()
+										})
 									})
 							})
 
@@ -1539,12 +1553,12 @@ func View(opts ViewOptions) ui.Element {
 							})
 						})
 					})
-				})
 			}
+		})
 		})
 	})
 
-	return root
+	return host
 }
 
 var lyricLineTransition = &ui.Transition{

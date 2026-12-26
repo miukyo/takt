@@ -1201,3 +1201,88 @@ func TestBlurredLyricsViewportCullingAndLowRestyleCost(t *testing.T) {
 		})
 	}
 }
+
+func TestBlurredLyricFadesOutWhenLeavingActiveWithoutScrollOrHover(t *testing.T) {
+	lines := make([]Line, 12)
+	for i := range lines {
+		lines[i] = Line{
+			Text:    fmt.Sprintf("Lyric line %d", i+1),
+			StartMs: int64(i) * 3000,
+			EndMs:   int64(i+1) * 3000,
+		}
+	}
+	stSig := ui.NewSignalFunc(State{
+		VideoID: "fade-blur",
+		Sources: []*SourceResult{{
+			Provider:     "test",
+			IsLineSynced: true,
+			Lines:        lines,
+		}},
+		ActiveIndex: 0,
+	}, nil)
+	pos := ui.NewSignal(1.5)
+	playing := ui.NewSignal(false)
+
+	view := func() {
+		ui.Box().Style(s.Width(420), s.Height(600), s.Background(s.RGB(0, 0, 0))).Children(func() {
+			View(ViewOptions{
+				State:          stSig.Get,
+				PositionSec:    pos.Get,
+				Playing:        playing.Get,
+				BlurEnabled:    func() bool { return true },
+				Compact:        false,
+				OnDarkBackdrop: true,
+			})
+		})
+	}
+	tt := ui.NewTester(view, 420, 600)
+	tt.SetDark(true)
+	for range 4 {
+		tt.Advance(16 * time.Millisecond)
+	}
+
+	line0, ok := tt.Find("Lyric line 1")
+	if !ok {
+		t.Fatalf("missing 'Lyric line 1', texts=%q", tt.Texts())
+	}
+	sumRect := func(r ui.Rect) int {
+		im := tt.Image()
+		x0 := max(int(r.X), 0)
+		y0 := max(int(r.Y), 0)
+		x1 := min(int(r.X+r.W), 420)
+		y1 := min(int(r.Y+r.H), 600)
+		total := 0
+		for y := y0; y < y1; y++ {
+			for x := x0; x < x1; x++ {
+				px := im.RGBAAt(x, y)
+				total += int(px.R) + int(px.G) + int(px.B)
+			}
+		}
+		return total
+	}
+	bActive := sumRect(line0)
+
+	// Advance from line 0 to line 1 while scroll stays clamped at 0, with no hover and no next transition.
+	pos.Set(4.5)
+	for range 28 {
+		tt.Advance(16 * time.Millisecond)
+	}
+	line0After, ok := tt.Find("Lyric line 1")
+	if !ok {
+		t.Fatalf("missing 'Lyric line 1' after transition, texts=%q", tt.Texts())
+	}
+	if line0After != line0 {
+		t.Fatalf("expected scroll clamped without moving line 0: before=%+v after=%+v", line0, line0After)
+	}
+	bInactive := sumRect(line0After)
+	t.Logf("line 0 brightness: active=%d inactive=%d ratio=%.2f", bActive, bInactive, float64(bInactive)/float64(max(bActive, 1)))
+	if bActive == 0 || float64(bInactive) >= float64(bActive)*0.65 {
+		t.Fatalf("expected blurred line 0 to fade out after leaving active (active=%d inactive=%d)", bActive, bInactive)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

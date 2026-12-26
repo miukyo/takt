@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/audio"
 	"github.com/miukyo/innertubex/extraction"
 	"github.com/miukyo/innertubex/pages"
 
@@ -2890,5 +2891,263 @@ func TestEngineYouTubeDiskCacheTwoTracksWithGraceDelay(t *testing.T) {
 	}
 	if got := eng.Snapshot().Quality; got.Source != "YouTube Music" {
 		t.Fatalf("expected downgraded ye to replay from ytCache (YouTube Music), got %+v", got)
+	}
+}
+
+type stallableDecoder struct {
+	sampleRate int
+	channels   int
+	length     int64
+	delivered  atomic.Int64
+	stallAfter int64
+	release    chan struct{}
+	once       sync.Once
+}
+
+func newStallableDecoder(sr int, lengthFrames, stallAfterFrames int64) *stallableDecoder {
+	return &stallableDecoder{
+		sampleRate: sr,
+		channels:   2,
+		length:     lengthFrames,
+		stallAfter: stallAfterFrames,
+		release:    make(chan struct{}),
+	}
+}
+
+func (d *stallableDecoder) SampleRate() int { return d.sampleRate }
+func (d *stallableDecoder) Channels() int   { return d.channels }
+func (d *stallableDecoder) Len() int64      { return d.length }
+
+func (d *stallableDecoder) SetPosition(frame int64) error {
+	d.delivered.Store(frame)
+	return nil
+}
+
+func (d *stallableDecoder) Read(buf []float32) (int, error) {
+	rem := d.stallAfter - d.delivered.Load()
+	if rem <= 0 {
+		<-d.release
+		return 0, io.EOF
+	}
+	frames := int64(len(buf) / d.channels)
+	if frames > rem {
+		frames = rem
+	}
+	n := int(frames) * d.channels
+	clear(buf[:n])
+	d.delivered.Add(frames)
+	return n, nil
+}
+
+func (d *stallableDecoder) Close() error {
+	d.once.Do(func() { close(d.release) })
+	return nil
+}
+
+func TestEnginePlaybackStallShowsBufferingAndRecoversAtPosition(t *testing.T) {
+	t.Run("recovers at stuck position", func(t *testing.T) {
+		eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+		defer eng.Close()
+		eng.loadRetryDelay = 0
+		eng.stallBufferAfter = 80 * time.Millisecond
+		eng.stallRecoverAfter = 200 * time.Millisecond
+
+		wav := makePCMWAV(48000, 2, 16, 48000*5)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wav)
+		}))
+		defer srv.Close()
+
+		srvHost := strings.TrimPrefix(srv.URL, "http://")
+		hc := &http.Client{Transport: hostRewriteRoundTripper{targetBase: srvHost, rt: http.DefaultTransport}}
+		ytClient := ytmusic.NewClientWithHTTP(hc)
+		defer ytClient.Close()
+		eng.yt = ytClient
+
+		var mu sync.Mutex
+		var resolved int
+		eng.resolveStream = func(_ context.Context, videoID string, _ map[string]bool) (*extraction.ExtractedStream, error) {
+			mu.Lock()
+			resolved++
+			mu.Unlock()
+			return &extraction.ExtractedStream{
+				VideoID:    videoID,
+				AudioURL:   "https://rr1.googlevideo.com/videoplayback",
+				MimeType:   "audio/mp4",
+				Codecs:     "mp4a.40.2",
+				ProfileID:  "RECOVERY_PROFILE",
+				ClientName: "RECOVERY_CLIENT",
+			}, nil
+		}
+
+		dec := newStallableDecoder(48000, 48000*60, 0)
+		p := audio.NewPlayer(dec)
+		p.Seek(2 * time.Second)
+		p.Play()
+		track := domain.Track{ID: "stall-rec", Title: "Stall Recover", DurationSec: 60}
+		eng.mu.Lock()
+		eng.queue = []domain.Track{track}
+		eng.index = 0
+		eng.activeTrack = track
+		eng.activePlayer = p
+		eng.activeProfile = "OLD_PROFILE"
+		eng.activeClient = "OLD_CLIENT"
+		eng.mu.Unlock()
+
+		var st tickState
+		base := time.Now()
+		eng.tickOnce(base, &st)
+		if snap := eng.Snapshot(); !snap.Playing || snap.Buffering {
+			t.Fatalf("expected initial Playing=true Buffering=false, got %+v", snap)
+		}
+		stuckPos := st.lastPos
+		if stuckPos != 2*time.Second {
+			t.Fatalf("expected stuckPos=2s, got %v", stuckPos)
+		}
+
+		eng.tickOnce(base.Add(100*time.Millisecond), &st)
+		if snap := eng.Snapshot(); !snap.Buffering || snap.Playing {
+			t.Fatalf("expected Buffering=true Playing=false after stallBufferAfter, got %+v", snap)
+		}
+
+		eng.tickOnce(base.Add(220*time.Millisecond), &st)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := resolved
+			mu.Unlock()
+			if n >= 1 && !eng.Snapshot().Buffering {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		gotResolved := resolved
+		mu.Unlock()
+		if gotResolved != 1 {
+			t.Fatalf("expected 1 recovery resolve, got %d (snap=%+v)", gotResolved, eng.Snapshot())
+		}
+		if snap := eng.Snapshot(); snap.Position < stuckPos {
+			t.Fatalf("expected recovery position >= %v, got %v", stuckPos, snap.Position)
+		}
+	})
+
+	t.Run("stops cleanly and preserves position when recovery is unavailable", func(t *testing.T) {
+		eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+		defer eng.Close()
+		eng.stallBufferAfter = 80 * time.Millisecond
+		eng.stallRecoverAfter = 200 * time.Millisecond
+
+		dec := newStallableDecoder(48000, 48000*60, 0)
+		p := audio.NewPlayer(dec)
+		p.Seek(12 * time.Second)
+		p.Play()
+		track := domain.Track{ID: "stall-stop", Title: "Stall Stop", DurationSec: 60}
+		eng.mu.Lock()
+		eng.queue = []domain.Track{track}
+		eng.index = 0
+		eng.activeTrack = track
+		eng.activePlayer = p
+		eng.mu.Unlock()
+
+		var st tickState
+		base := time.Now()
+		eng.tickOnce(base, &st)
+		stuckPos := st.lastPos
+		eng.tickOnce(base.Add(220*time.Millisecond), &st)
+
+		snap := waitForLoadError(t, eng)
+		if snap.Playing || snap.Buffering {
+			t.Fatalf("expected Playing=false Buffering=false after unrecoverable stall, got %+v", snap)
+		}
+		if !strings.Contains(snap.Error, "Playback interrupted:") {
+			t.Fatalf("unexpected stall error: %q", snap.Error)
+		}
+		if snap.Position != stuckPos {
+			t.Fatalf("expected preserved resume position %v, got %v", stuckPos, snap.Position)
+		}
+	})
+}
+
+func TestEngineTickLoopEmitsWhenPlayerStopsExternally(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	dec := newStallableDecoder(48000, 48000*60, 48000*60)
+	p := audio.NewPlayer(dec)
+	p.Play()
+	eng.mu.Lock()
+	eng.activePlayer = p
+	eng.mu.Unlock()
+
+	var mu sync.Mutex
+	var playingStates []bool
+	eng.SetCallbacks(func(s Snapshot) {
+		mu.Lock()
+		playingStates = append(playingStates, s.Playing)
+		mu.Unlock()
+	}, nil, nil)
+
+	var st tickState
+	eng.tickOnce(time.Now(), &st)
+	if !st.wasPlaying {
+		t.Fatal("expected tickOnce to record wasPlaying=true")
+	}
+
+	// Pause directly on the underlying player, mimicking external NowPlaying.Control.
+	p.Pause()
+	eng.tickOnce(time.Now().Add(250*time.Millisecond), &st)
+	if st.wasPlaying {
+		t.Fatal("expected tickOnce to clear wasPlaying after external pause")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(playingStates) == 0 || playingStates[len(playingStates)-1] {
+		t.Fatalf("expected final emitted snapshot Playing=false after external pause, got %v", playingStates)
+	}
+}
+
+func TestRangeReaderTricklingStallDoesNotResetAttemptsForever(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		rng := r.Header.Get("Range")
+		parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-1023/1024", start))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte{'x'})
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rr := &RangeReader{
+		ctx:              ctx,
+		cancel:           cancel,
+		noRedirHC:        srv.Client(),
+		baseURL:          srv.URL + "/trickle",
+		chunkSize:        1024,
+		totalSize:        1024,
+		allowURL:         func(string) bool { return true },
+		allowRedirect:    func(string) bool { return true },
+		headerTimeout:    time.Second,
+		readStallTimeout: 40 * time.Millisecond,
+		retryBaseDelay:   5 * time.Millisecond,
+	}
+	_, err := rr.fetchRangeRemainder(0, 0, 1023, nil)
+	if !errors.Is(err, ErrStreamStalled) {
+		t.Fatalf("expected ErrStreamStalled, got %v", err)
+	}
+	if got := hits.Load(); got > 3 {
+		t.Fatalf("expected trickling stall to fail within 3 attempts, got %d requests", got)
 	}
 }

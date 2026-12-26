@@ -962,7 +962,7 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 			rr.clearCDN()
 			forceBase = true
 			lastErr = rErr
-			if len(part) > 0 {
+			if len(part) > 0 && !bodyStalled {
 				attempts = 0
 				if !rr.sleepWithCtx(rr.retryBaseDelay) {
 					return nil, io.ErrClosedPipe
