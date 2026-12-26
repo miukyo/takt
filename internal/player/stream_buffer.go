@@ -2,23 +2,34 @@ package player
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"takt/internal/cache"
 )
 
-const unknownStreamSize = int64(1) << 34
+const (
+	unknownStreamSize         = int64(1) << 34
+	defaultStreamStallTimeout = 20 * time.Second
+)
+
+// ErrStreamStalled reports that a stream stopped delivering bytes past its inactivity timeout.
+var ErrStreamStalled = errors.New("player: stream stalled")
 
 // StreamBuffer adapts a sequential io.ReadCloser into a seekable io.ReaderAt
 // backed by a temporary disk file (falling back to RAM if temp creation fails)
 // so mygo/audio/mp4 can decode fragmented streams (such as SABR) without holding
 // the entire track in memory.
 type StreamBuffer struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	src    io.ReadCloser
+	ctx          context.Context
+	cancel       context.CancelFunc
+	src          io.ReadCloser
+	strictSize   bool
+	stallTimeout time.Duration
 
 	mu           sync.Mutex
 	cond         *sync.Cond
@@ -38,10 +49,23 @@ type StreamBuffer struct {
 // expectedSize may be <= 0 when the total byte length is not known ahead of time.
 func NewStreamBuffer(parentCtx context.Context, src io.ReadCloser, expectedSize int64) *StreamBuffer {
 	ctx, cancel := context.WithCancel(parentCtx)
+	return newStreamBuffer(ctx, cancel, src, expectedSize, false, defaultStreamStallTimeout)
+}
+
+func newStreamBuffer(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	src io.ReadCloser,
+	expectedSize int64,
+	strictSize bool,
+	stallTimeout time.Duration,
+) *StreamBuffer {
 	sb := &StreamBuffer{
 		ctx:          ctx,
 		cancel:       cancel,
 		src:          src,
+		strictSize:   strictSize,
+		stallTimeout: stallTimeout,
 		expectedSize: expectedSize,
 	}
 	sb.cond = sync.NewCond(&sb.mu)
@@ -58,12 +82,35 @@ func NewStreamBuffer(parentCtx context.Context, src io.ReadCloser, expectedSize 
 }
 
 func (sb *StreamBuffer) pump() {
+	var stalled atomic.Bool
+	var stallTimer *time.Timer
+	if sb.stallTimeout > 0 {
+		stallTimer = time.AfterFunc(sb.stallTimeout, func() {
+			sb.mu.Lock()
+			if sb.done || sb.closed {
+				sb.mu.Unlock()
+				return
+			}
+			stalled.Store(true)
+			sb.done = true
+			sb.err = ErrStreamStalled
+			sb.cond.Broadcast()
+			sb.mu.Unlock()
+			sb.cancel()
+			_ = sb.src.Close()
+		})
+		defer stallTimer.Stop()
+	}
+
 	tmp := make([]byte, 64*1024)
 	for {
 		n, err := sb.src.Read(tmp)
 		if n > 0 {
+			if stallTimer != nil && !stalled.Load() {
+				stallTimer.Reset(sb.stallTimeout)
+			}
 			sb.mu.Lock()
-			if sb.closed {
+			if sb.closed || sb.done {
 				sb.mu.Unlock()
 				return
 			}
@@ -92,9 +139,18 @@ func (sb *StreamBuffer) pump() {
 			}
 		}
 		if err != nil {
+			if stallTimer != nil {
+				stallTimer.Stop()
+			}
 			sb.mu.Lock()
 			sb.done = true
-			if err != io.EOF {
+			if stalled.Load() && sb.err == nil && !sb.closed {
+				sb.err = ErrStreamStalled
+			} else if err == io.EOF {
+				if sb.strictSize && sb.expectedSize > 0 && sb.written < sb.expectedSize && sb.err == nil {
+					sb.err = io.ErrUnexpectedEOF
+				}
+			} else if sb.err == nil {
 				sb.err = err
 			}
 			sb.cond.Broadcast()
@@ -104,7 +160,9 @@ func (sb *StreamBuffer) pump() {
 		if sb.ctx.Err() != nil {
 			sb.mu.Lock()
 			sb.done = true
-			sb.err = sb.ctx.Err()
+			if sb.err == nil {
+				sb.err = sb.ctx.Err()
+			}
 			sb.cond.Broadcast()
 			sb.mu.Unlock()
 			return

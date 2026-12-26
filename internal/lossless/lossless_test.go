@@ -264,6 +264,22 @@ func TestClientResolveStream(t *testing.T) {
 		t.Fatalf("unexpected retry URL query: %q", retryStream.AudioURL)
 	}
 
+	// Failed-source retry must include n=2 and failed=tidal without re-searching.
+	failedStream, err := client.ResolveStreamWithFailed(context.Background(), track, 2, "tidal")
+	if err != nil {
+		t.Fatalf("ResolveStreamWithFailed(2, tidal): %v", err)
+	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls = %d, want 1 (matchCache hit)", searchCalls)
+	}
+	fu, err := url.Parse(failedStream.AudioURL)
+	if err != nil {
+		t.Fatalf("parse failed-source retry URL: %v", err)
+	}
+	if fu.Query().Get("n") != "2" || fu.Query().Get("failed") != "tidal" || fu.Query().Get("q") != "lossless" || fu.Query().Get("s") != "session-123" {
+		t.Fatalf("unexpected failed-source retry URL query: %q", failedStream.AudioURL)
+	}
+
 	// Disabling keeps HasSession true while Available becomes false.
 	client.Configure(false, "session-123", time.Now().Add(10*time.Minute))
 	if !client.HasSession() || client.Available() {

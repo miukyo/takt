@@ -30,11 +30,12 @@ import (
 )
 
 const (
-	upNextThreshold         = 3
-	upNextRetryCooldown     = 10 * time.Second
-	maxLoadRecoveryAttempts = 2
-	loadRetryBaseDelay      = 350 * time.Millisecond
-	losslessRetryKey        = lossless.ProfileID + "#1"
+	upNextThreshold            = 3
+	upNextRetryCooldown        = 10 * time.Second
+	maxLoadRecoveryAttempts    = 2
+	loadRetryBaseDelay         = 350 * time.Millisecond
+	maxLosslessAttempts        = 3
+	losslessHealthyResetWindow = 60 * time.Second
 )
 
 type upNextPage struct {
@@ -55,6 +56,10 @@ type losslessResolver interface {
 
 type losslessAttemptResolver interface {
 	ResolveStreamAttempt(ctx context.Context, track domain.Track, attempt int) (*extraction.ExtractedStream, error)
+}
+
+type losslessSourceResolver interface {
+	ResolveStreamWithFailed(ctx context.Context, track domain.Track, attempt int, failedSource string) (*extraction.ExtractedStream, error)
 }
 
 type losslessStatusReporter interface {
@@ -89,16 +94,20 @@ type Engine struct {
 	art *artwork.Cache
 
 	mu               sync.Mutex
-	activePlayer     *audio.Player
-	activeStream     io.Closer
-	activeStreamErr  func() error
-	activeTrack      domain.Track
-	activeProfile    string
-	activeClient     string
-	activeQuality    domain.AudioQuality
-	activeExcluded   map[string]bool
-	recoveryAttempt  int
-	activeCancel     context.CancelFunc
+	activePlayer      *audio.Player
+	activeStream      io.Closer
+	activeStreamErr   func() error
+	activeStreamMeta  func() streamResponseMeta
+	activeTrack       domain.Track
+	activeProfile     string
+	activeClient      string
+	activeQuality     domain.AudioQuality
+	activeExcluded    map[string]bool
+	recoveryAttempt   int
+	losslessAttempt   int
+	losslessFailed    string
+	playbackStartedAt time.Time
+	activeCancel      context.CancelFunc
 	histReporter     historyReporter
 	activeReport     *playbackSession
 	releaseNowPl     func()
@@ -1057,12 +1066,16 @@ func (e *Engine) stopActiveLocked() {
 		e.activeStream = nil
 	}
 	e.activeStreamErr = nil
+	e.activeStreamMeta = nil
 	e.activeTrack = domain.Track{}
 	e.activeProfile = ""
 	e.activeClient = ""
 	e.activeQuality = domain.AudioQuality{}
 	e.activeExcluded = nil
 	e.recoveryAttempt = 0
+	e.losslessAttempt = 0
+	e.losslessFailed = ""
+	e.playbackStartedAt = time.Time{}
 	e.loadingPos = 0
 }
 
@@ -1071,6 +1084,18 @@ func (e *Engine) startLoad(gen uint64, track domain.Track) {
 }
 
 func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Duration, excluded map[string]bool, attempt int) {
+	e.startLoadAtWithLossless(gen, track, resumePos, excluded, attempt, 0, "")
+}
+
+func (e *Engine) startLoadAtWithLossless(
+	gen uint64,
+	track domain.Track,
+	resumePos time.Duration,
+	excluded map[string]bool,
+	attempt int,
+	losslessAttempt int,
+	failedSource string,
+) {
 	if excluded == nil {
 		excluded = make(map[string]bool)
 	}
@@ -1093,11 +1118,13 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 	e.activeTrack = track
 	e.activeExcluded = maps.Clone(excluded)
 	e.recoveryAttempt = attempt
+	e.losslessAttempt = losslessAttempt
+	e.losslessFailed = failedSource
 	e.loadingPos = resumePos
 	e.mu.Unlock()
 
 	go func() {
-		stream, err := e.resolveAudio(ctx, track, excluded)
+		stream, err := e.resolveAudioWithLossless(ctx, track, excluded, losslessAttempt, failedSource)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -1113,6 +1140,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 		var reader io.ReadSeeker
 		var closer io.Closer
 		var streamErrFn func() error
+		var streamMetaFn func() streamResponseMeta
 		if stream.SabrBootstrap != nil {
 			sabrSrc := sabr.NewAudioStream(e.streamHTTPClient(), *stream.SabrBootstrap).Reader(ctx)
 			var expected int64
@@ -1136,7 +1164,11 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 					return
 				}
 				if stream.ProfileID == lossless.ProfileID {
-					if e.retryOrFallbackLossless(gen, track, resumePos, excluded, attempt, err) {
+					src := mediaErrorSource(err)
+					if src == "" {
+						src = failedSource
+					}
+					if e.retryOrFallbackLossless(gen, track, resumePos, excluded, losslessAttempt, src, err) {
 						return
 					}
 					e.failLoad(gen, "Could not start stream: "+err.Error())
@@ -1151,6 +1183,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 			reader = rr
 			closer = rr
 			streamErrFn = rr.Err
+			streamMetaFn = rr.ResponseMeta
 		}
 
 		// Attach closer early so skipping while OpenStream reads moov cancels immediately.
@@ -1162,6 +1195,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 		}
 		e.activeStream = closer
 		e.activeStreamErr = streamErrFn
+		e.activeStreamMeta = streamMetaFn
 		e.activeProfile = stream.ProfileID
 		e.activeClient = stream.ClientName
 		e.activeExcluded = maps.Clone(excluded)
@@ -1174,7 +1208,17 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 				return
 			}
 			if stream.ProfileID == lossless.ProfileID {
-				if e.retryOrFallbackLossless(gen, track, resumePos, excluded, attempt, err) {
+				var src string
+				if mp, ok := reader.(streamMetaProvider); ok {
+					src = mp.ResponseMeta().Source
+				}
+				if src == "" {
+					src = mediaErrorSource(err)
+				}
+				if src == "" {
+					src = failedSource
+				}
+				if e.retryOrFallbackLossless(gen, track, resumePos, excluded, losslessAttempt, src, err) {
 					return
 				}
 				e.failLoad(gen, "Could not decode audio: "+err.Error())
@@ -1220,6 +1264,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 		}
 		p.SetPrimary(true).SetVolume(effVol)
 		e.activePlayer = p
+		e.playbackStartedAt = time.Now()
 		e.loadingPos = 0
 		e.buffering = false
 		e.lastErr = ""
@@ -1258,23 +1303,35 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 	}()
 }
 
+func (e *Engine) canResolveYouTube() bool {
+	return e.yt != nil || e.resolveStream != nil
+}
+
 func (e *Engine) canResolveAudio() bool {
-	return e.yt != nil || e.resolveStream != nil || (e.lossless != nil && e.lossless.Available())
+	return e.canResolveYouTube() || (e.lossless != nil && e.lossless.Available())
 }
 
 func (e *Engine) resolveAudio(ctx context.Context, track domain.Track, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+	return e.resolveAudioWithLossless(ctx, track, excluded, 0, "")
+}
+
+func (e *Engine) resolveAudioWithLossless(
+	ctx context.Context,
+	track domain.Track,
+	excluded map[string]bool,
+	losslessAttempt int,
+	failedSource string,
+) (*extraction.ExtractedStream, error) {
 	if e.lossless != nil && !excluded[lossless.ProfileID] && e.canResolveLossless(track) {
-		la := 0
-		if excluded[losslessRetryKey] {
-			la = 1
-		}
 		var (
 			stream *extraction.ExtractedStream
 			err    error
 		)
-		if ar, ok := e.lossless.(losslessAttemptResolver); ok {
-			stream, err = ar.ResolveStreamAttempt(ctx, track, la)
-		} else if la == 0 {
+		if sr, ok := e.lossless.(losslessSourceResolver); ok {
+			stream, err = sr.ResolveStreamWithFailed(ctx, track, losslessAttempt, failedSource)
+		} else if ar, ok := e.lossless.(losslessAttemptResolver); ok {
+			stream, err = ar.ResolveStreamAttempt(ctx, track, losslessAttempt)
+		} else if losslessAttempt == 0 {
 			stream, err = e.lossless.ResolveStream(ctx, track)
 		} else {
 			excluded[lossless.ProfileID] = true
@@ -1312,7 +1369,8 @@ func (e *Engine) retryOrFallbackLossless(
 	track domain.Track,
 	resumePos time.Duration,
 	excluded map[string]bool,
-	attempt int,
+	losslessAttempt int,
+	failedSource string,
 	cause error,
 ) bool {
 	nextExcluded := maps.Clone(excluded)
@@ -1322,21 +1380,27 @@ func (e *Engine) retryOrFallbackLossless(
 	if isUnauthorizedMediaError(cause) {
 		e.invalidateLossless()
 		e.setLosslessStatus("Monochrome session expired — using YouTube Music")
+		if !e.canResolveYouTube() {
+			return false
+		}
 		nextExcluded[lossless.ProfileID] = true
-		return e.scheduleLosslessReload(gen, track, resumePos, nextExcluded, 0, 0)
+		return e.scheduleLosslessReload(gen, track, resumePos, nextExcluded, 0, 0, "", 0)
 	}
-	if !isNotFoundMediaError(cause) && !nextExcluded[losslessRetryKey] {
-		nextExcluded[losslessRetryKey] = true
-		e.setLosslessStatus("Retrying alternate Monochrome source…")
+	if !isNotFoundMediaError(cause) && losslessAttempt+1 < maxLosslessAttempts {
+		nextAttempt := losslessAttempt + 1
+		e.setLosslessStatus(fmt.Sprintf("Reconnecting Monochrome source (%d/%d)…", nextAttempt, maxLosslessAttempts-1))
 		var delay time.Duration
 		if e.loadRetryDelay > 0 {
-			delay = e.loadRetryDelay
+			delay = e.loadRetryDelay * time.Duration(nextAttempt)
 		}
-		return e.scheduleLosslessReload(gen, track, resumePos, nextExcluded, attempt, delay)
+		return e.scheduleLosslessReload(gen, track, resumePos, nextExcluded, 0, nextAttempt, failedSource, delay)
 	}
 	e.setLosslessStatus(fmt.Sprintf("Monochrome stream unavailable (%v) — using YouTube Music", cause))
+	if !e.canResolveYouTube() {
+		return false
+	}
 	nextExcluded[lossless.ProfileID] = true
-	return e.scheduleLosslessReload(gen, track, resumePos, nextExcluded, 0, 0)
+	return e.scheduleLosslessReload(gen, track, resumePos, nextExcluded, 0, 0, "", 0)
 }
 
 func (e *Engine) scheduleLosslessReload(
@@ -1345,6 +1409,8 @@ func (e *Engine) scheduleLosslessReload(
 	resumePos time.Duration,
 	excluded map[string]bool,
 	attempt int,
+	losslessAttempt int,
+	failedSource string,
 	delay time.Duration,
 ) bool {
 	if !e.canResolveAudio() || strings.TrimSpace(track.ID) == "" {
@@ -1357,6 +1423,7 @@ func (e *Engine) scheduleLosslessReload(
 	}
 	newGen := e.nextGenLocked()
 	e.stopActiveLocked()
+	e.loadingPos = resumePos
 	e.buffering = true
 	e.lastErr = ""
 	snap := e.snapshotLocked()
@@ -1369,11 +1436,14 @@ func (e *Engine) scheduleLosslessReload(
 		go func() {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
-			<-timer.C
-			e.startLoadAt(newGen, track, resumePos, excluded, attempt)
+			select {
+			case <-timer.C:
+				e.startLoadAtWithLossless(newGen, track, resumePos, excluded, attempt, losslessAttempt, failedSource)
+			case <-e.stopTick:
+			}
 		}()
 	} else {
-		e.startLoadAt(newGen, track, resumePos, excluded, attempt)
+		e.startLoadAtWithLossless(newGen, track, resumePos, excluded, attempt, losslessAttempt, failedSource)
 	}
 	return true
 }
@@ -1480,6 +1550,7 @@ func (e *Engine) scheduleLoadRetry(
 	}
 	newGen := e.nextGenLocked()
 	e.stopActiveLocked()
+	e.loadingPos = resumePos
 	e.buffering = true
 	e.lastErr = ""
 	snap := e.snapshotLocked()
@@ -1492,8 +1563,11 @@ func (e *Engine) scheduleLoadRetry(
 		go func() {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
-			<-timer.C
-			e.startLoadAt(newGen, track, resumePos, nextExcluded, nextAttempt)
+			select {
+			case <-timer.C:
+				e.startLoadAt(newGen, track, resumePos, nextExcluded, nextAttempt)
+			case <-e.stopTick:
+			}
 		}()
 	} else {
 		e.startLoadAt(newGen, track, resumePos, nextExcluded, nextAttempt)
@@ -1559,11 +1633,14 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 	}
 	p := e.activePlayer
 	streamErrFn := e.activeStreamErr
+	streamMetaFn := e.activeStreamMeta
 	track := e.activeTrack
 	profile := e.activeProfile
 	client := e.activeClient
 	excluded := maps.Clone(e.activeExcluded)
 	attempt := e.recoveryAttempt
+	lAttempt := e.losslessAttempt
+	startedAt := e.playbackStartedAt
 	e.mu.Unlock()
 
 	var decErr error
@@ -1581,13 +1658,30 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 	if err == nil {
 		err = streamErr
 	}
-	premature := dur > 20*time.Second && pos > 5*time.Second && pos < dur-5*time.Second
+	margin := 3 * time.Second
+	if dur <= 0 && track.DurationSec > 0 {
+		dur = time.Duration(track.DurationSec) * time.Second
+		margin = 8 * time.Second
+	}
+	premature := dur > 15*time.Second && pos > 0 && pos < dur-margin
 
 	if err != nil || premature {
-		if streamErr != nil && profile == lossless.ProfileID && isUnauthorizedMediaError(streamErr) {
-			e.invalidateLossless()
-		}
-		if e.scheduleLoadRetry(gen, track, pos, excluded, attempt, profile, client) {
+		if profile == lossless.ProfileID {
+			failedSource := mediaErrorSource(err)
+			if failedSource == "" && streamMetaFn != nil {
+				failedSource = streamMetaFn().Source
+			}
+			cause := err
+			if cause == nil {
+				cause = io.ErrUnexpectedEOF
+			}
+			if !startedAt.IsZero() && time.Since(startedAt) >= losslessHealthyResetWindow {
+				lAttempt = 0
+			}
+			if e.retryOrFallbackLossless(gen, track, pos, excluded, lAttempt, failedSource, cause) {
+				return
+			}
+		} else if e.scheduleLoadRetry(gen, track, pos, excluded, attempt, profile, client) {
 			return
 		}
 		e.mu.Lock()

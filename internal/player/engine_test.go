@@ -1436,7 +1436,7 @@ func (f *fakeLosslessAttemptResolver) SetLastStatus(msg string) {
 }
 
 func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
-	// 502 on attempt 0 -> retry Monochrome with n=1 -> 502 on attempt 1 -> fallback to YouTube Music with fresh retry budget.
+	// 502 on attempt 0 -> retry Monochrome with n=1 -> n=2 -> fallback to YouTube Music with fresh retry budget.
 	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
 	defer eng.Close()
 	eng.loadRetryDelay = 0
@@ -1459,7 +1459,7 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	gen := eng.nextGenLocked()
 	eng.mu.Unlock()
 
-	if !eng.retryOrFallbackLossless(gen, track, 0, excluded, 0, &HTTPStatusError{StatusCode: http.StatusBadGateway}) {
+	if !eng.retryOrFallbackLossless(gen, track, 0, excluded, 0, "", &HTTPStatusError{StatusCode: http.StatusBadGateway}) {
 		t.Fatal("expected failover reload scheduled on 502")
 	}
 	snap := waitForLoadError(t, eng)
@@ -1469,20 +1469,20 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	fake.mu.Lock()
 	gotAttempts := slices.Clone(fake.attempts)
 	fake.mu.Unlock()
-	if !slices.Equal(gotAttempts, []int{1}) {
-		t.Fatalf("observed follow-up attempts = %v, want [1]", gotAttempts)
+	if !slices.Equal(gotAttempts, []int{1, 2}) {
+		t.Fatalf("observed follow-up attempts = %v, want [1 2]", gotAttempts)
 	}
 	if ytCalls.Load() != 1 {
 		t.Fatalf("ytCalls = %d, want 1", ytCalls.Load())
 	}
 
-	// Verify 401 invalidates session and skips n=1 retry, falling straight to YouTube.
+	// Verify 401 invalidates session and skips Monochrome retries, falling straight to YouTube.
 	fake401 := &fakeLosslessAttemptResolver{available: true}
 	eng.SetLossless(fake401)
 	eng.mu.Lock()
 	gen = eng.nextGenLocked()
 	eng.mu.Unlock()
-	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, &HTTPStatusError{StatusCode: http.StatusUnauthorized}) {
+	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, "", &HTTPStatusError{StatusCode: http.StatusUnauthorized}) {
 		t.Fatal("expected reload scheduled on 401")
 	}
 	waitForLoadError(t, eng)
@@ -1496,13 +1496,13 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 		t.Fatalf("expected no Monochrome retry after 401, got attempts=%v", fake401.attempts)
 	}
 
-	// Verify 404 skips n=1 retry and falls straight to YouTube without invalidating session.
+	// Verify 404 skips Monochrome retries and falls straight to YouTube without invalidating session.
 	fake404 := &fakeLosslessAttemptResolver{available: true}
 	eng.SetLossless(fake404)
 	eng.mu.Lock()
 	gen = eng.nextGenLocked()
 	eng.mu.Unlock()
-	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, &HTTPStatusError{StatusCode: http.StatusNotFound}) {
+	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, "", &HTTPStatusError{StatusCode: http.StatusNotFound}) {
 		t.Fatal("expected reload scheduled on 404")
 	}
 	waitForLoadError(t, eng)
@@ -1514,5 +1514,346 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	fake404.mu.Unlock()
 	if n404 != 0 {
 		t.Fatalf("expected no Monochrome retry after 404, got attempts=%v", fake404.attempts)
+	}
+}
+
+type fakeLosslessSourceResolver struct {
+	available bool
+	mu        sync.Mutex
+	calls     []struct {
+		attempt int
+		failed  string
+	}
+	status []string
+}
+
+func (f *fakeLosslessSourceResolver) Available() bool { return f.available }
+
+func (f *fakeLosslessSourceResolver) ResolveStream(ctx context.Context, track domain.Track) (*extraction.ExtractedStream, error) {
+	return f.ResolveStreamWithFailed(ctx, track, 0, "")
+}
+
+func (f *fakeLosslessSourceResolver) ResolveStreamWithFailed(_ context.Context, _ domain.Track, attempt int, failed string) (*extraction.ExtractedStream, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, struct {
+		attempt int
+		failed  string
+	}{attempt: attempt, failed: failed})
+	f.mu.Unlock()
+	return &extraction.ExtractedStream{
+		AudioURL:   fmt.Sprintf("https://example.invalid/listen/x%%3A1?q=lossless&n=%d&failed=%s", attempt, failed),
+		ProfileID:  lossless.ProfileID,
+		ClientName: lossless.ClientName,
+	}, nil
+}
+
+func (f *fakeLosslessSourceResolver) InvalidateSession() {}
+
+func (f *fakeLosslessSourceResolver) SetLastStatus(msg string) {
+	f.mu.Lock()
+	f.status = append(f.status, msg)
+	f.mu.Unlock()
+}
+
+func TestStreamBufferStallAndStrictTruncation(t *testing.T) {
+	t.Run("stall watchdog unblocks ReadAt and closes source", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		sb := newStreamBuffer(ctx, cancel, pr, 1024, true, 60*time.Millisecond)
+		defer sb.Close()
+
+		if _, err := pw.Write([]byte("abcd")); err != nil {
+			t.Fatalf("write prefix: %v", err)
+		}
+		buf := make([]byte, 16)
+		done := make(chan struct {
+			n   int
+			err error
+		}, 1)
+		go func() {
+			n, err := sb.ReadAt(buf, 0)
+			done <- struct {
+				n   int
+				err error
+			}{n: n, err: err}
+		}()
+
+		select {
+		case res := <-done:
+			if res.n != 4 || string(buf[:res.n]) != "abcd" || !errors.Is(res.err, ErrStreamStalled) {
+				t.Fatalf("ReadAt got n=%d data=%q err=%v; want n=4 abcd ErrStreamStalled", res.n, buf[:res.n], res.err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("ReadAt hung instead of firing stall watchdog")
+		}
+		if !errors.Is(sb.Err(), ErrStreamStalled) {
+			t.Fatalf("sb.Err() = %v, want ErrStreamStalled", sb.Err())
+		}
+		// Writing after stall should fail because StreamBuffer closed src.
+		if _, err := pw.Write([]byte("late")); err == nil {
+			t.Fatal("expected pipe closed after stall timeout")
+		}
+	})
+
+	t.Run("strict size reports unexpected EOF on premature close", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		ctx, cancel := context.WithCancel(context.Background())
+		sb := newStreamBuffer(ctx, cancel, pr, 100, true, time.Second)
+		defer sb.Close()
+
+		go func() {
+			_, _ = pw.Write([]byte("short"))
+			_ = pw.Close()
+		}()
+
+		buf := make([]byte, 16)
+		n, err := sb.ReadAt(buf, 0)
+		if n != 5 || string(buf[:n]) != "short" || !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("ReadAt got n=%d data=%q err=%v; want n=5 short ErrUnexpectedEOF", n, buf[:n], err)
+		}
+		if !errors.Is(sb.Err(), io.ErrUnexpectedEOF) {
+			t.Fatalf("sb.Err() = %v, want ErrUnexpectedEOF", sb.Err())
+		}
+	})
+}
+
+func TestRangeReaderSlowProgressStallAndCDN401Recovery(t *testing.T) {
+	t.Run("slow progressing chunk succeeds past readStallTimeout", func(t *testing.T) {
+		payload := []byte("0123456789abcdefghij")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+			w.WriteHeader(http.StatusPartialContent)
+			flusher, _ := w.(http.Flusher)
+			for i := 0; i < len(payload); i += 4 {
+				_, _ = w.Write(payload[i : i+4])
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rr := &RangeReader{
+			ctx:              ctx,
+			cancel:           cancel,
+			noRedirHC:        srv.Client(),
+			baseURL:          srv.URL + "/slow",
+			chunkSize:        int64(len(payload)),
+			totalSize:        int64(len(payload)),
+			allowURL:         func(string) bool { return true },
+			allowRedirect:    func(string) bool { return true },
+			headerTimeout:    time.Second,
+			readStallTimeout: 60 * time.Millisecond,
+			retryBaseDelay:   5 * time.Millisecond,
+		}
+		got, err := rr.fetchRangeRemainder(0, 0, int64(len(payload)-1), nil)
+		if err != nil {
+			t.Fatalf("expected slow progressing chunk to succeed, got %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("got %q, want %q", got, payload)
+		}
+	})
+
+	t.Run("stalled chunk clears CDN and recovers via baseURL", func(t *testing.T) {
+		payload := []byte("recovered-after-stall")
+		var stallHits, okHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/cdn-stall":
+				stallHits.Add(1)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				if flusher, ok := w.(http.Flusher); ok {
+					flusher.Flush()
+				}
+				<-r.Context().Done()
+			case "/base":
+				http.Redirect(w, r, "/cdn-ok", http.StatusFound)
+			case "/cdn-ok":
+				okHits.Add(1)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(payload)-1, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rr := &RangeReader{
+			ctx:              ctx,
+			cancel:           cancel,
+			noRedirHC:        srv.Client(),
+			baseURL:          srv.URL + "/base",
+			cdnURL:           srv.URL + "/cdn-stall",
+			chunkSize:        int64(len(payload)),
+			totalSize:        int64(len(payload)),
+			allowURL:         func(string) bool { return true },
+			allowRedirect:    func(string) bool { return true },
+			headerTimeout:    time.Second,
+			readStallTimeout: 60 * time.Millisecond,
+			retryBaseDelay:   5 * time.Millisecond,
+		}
+		noRedir := *srv.Client()
+		noRedir.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		rr.noRedirHC = &noRedir
+
+		got, err := rr.fetchRangeRemainder(0, 0, int64(len(payload)-1), nil)
+		if err != nil {
+			t.Fatalf("expected stall recovery to succeed, got %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("got %q, want %q", got, payload)
+		}
+		if stallHits.Load() != 1 || okHits.Load() != 1 {
+			t.Fatalf("stallHits=%d okHits=%d, want 1 each", stallHits.Load(), okHits.Load())
+		}
+	})
+
+	t.Run("CDN 401 re-resolves via baseURL and preserves redirect X-Source", func(t *testing.T) {
+		const chunk = 128 * 1024
+		const total = 2 * chunk
+		payload := make([]byte, total)
+		for i := range payload {
+			payload[i] = byte((i*17 + 3) % 251)
+		}
+		var cdn1Rejected atomic.Bool
+		var cdn2Served atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rng := r.Header.Get("Range")
+			parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+			start, _ := strconv.ParseInt(parts[0], 10, 64)
+			end, _ := strconv.ParseInt(parts[1], 10, 64)
+			if end >= total {
+				end = total - 1
+			}
+			switch r.URL.Path {
+			case "/base":
+				w.Header().Set("X-Source", "src-a")
+				target := "/cdn1"
+				if cdn1Rejected.Load() {
+					target = "/cdn2"
+				}
+				w.Header().Set("Location", target)
+				w.WriteHeader(http.StatusFound)
+			case "/cdn1":
+				if start >= chunk {
+					cdn1Rejected.Store(true)
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[start : end+1])
+			case "/cdn2":
+				cdn2Served.Store(true)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(payload[start : end+1])
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		cl := int64(total)
+		stream := &extraction.ExtractedStream{
+			AudioURL:            srv.URL + "/base",
+			ContentLengthBytes:  &cl,
+			RangeChunkSizeBytes: chunk,
+		}
+		rr, err := newRangeReaderWithPolicy(context.Background(), srv.Client(), stream, func(string) bool { return true })
+		if err != nil {
+			t.Fatalf("newRangeReaderWithPolicy: %v", err)
+		}
+		defer rr.Close()
+
+		if got := rr.ResponseMeta().Source; got != "src-a" {
+			t.Fatalf("ResponseMeta().Source = %q, want src-a (from 302 redirect)", got)
+		}
+		got, err := io.ReadAll(rr)
+		if err != nil {
+			t.Fatalf("ReadAll failed after CDN 401 recovery: %v", err)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("stream bytes mismatch: got %d, want %d", len(got), len(payload))
+		}
+		if !cdn1Rejected.Load() || !cdn2Served.Load() {
+			t.Fatalf("expected CDN1 401 -> base -> CDN2 (rejected=%v served=%v)", cdn1Rejected.Load(), cdn2Served.Load())
+		}
+		if rr.Err() != nil {
+			t.Fatalf("expected nil Err after recovery, got %v", rr.Err())
+		}
+	})
+}
+
+func TestEngineLosslessMidStreamRecoveryPreservesPositionAndFailedSource(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.loadRetryDelay = 0
+
+	fake := &fakeLosslessSourceResolver{available: true}
+	eng.SetLossless(fake)
+
+	var ytCalls atomic.Int32
+	eng.resolveStream = func(_ context.Context, _ string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		ytCalls.Add(1)
+		if !excluded[lossless.ProfileID] {
+			t.Errorf("expected lossless excluded on YouTube fallback, got %v", excluded)
+		}
+		return nil, &extraction.StreamResolveError{Reason: extraction.ReasonUnavailable, Message: "yt stop"}
+	}
+
+	track := domain.Track{ID: "yt-mid", Title: "Mid Track", DurationSec: 180}
+	eng.mu.Lock()
+	gen := eng.nextGenLocked()
+	eng.activeTrack = track
+	eng.activeProfile = lossless.ProfileID
+	eng.activeClient = lossless.ClientName
+	eng.activeExcluded = map[string]bool{}
+	eng.activeStreamErr = func() error { return ErrStreamStalled }
+	eng.activeStreamMeta = func() streamResponseMeta { return streamResponseMeta{Source: "source-a"} }
+	eng.losslessAttempt = 0
+	eng.playbackStartedAt = time.Now()
+	eng.mu.Unlock()
+
+	eng.handleTrackEnded(gen)
+	snap := waitForLoadError(t, eng)
+	if !strings.Contains(snap.Error, "yt stop") {
+		t.Fatalf("unexpected final error: %q", snap.Error)
+	}
+
+	fake.mu.Lock()
+	got := slices.Clone(fake.calls)
+	fake.mu.Unlock()
+	if len(got) != 2 || got[0].attempt != 1 || got[0].failed != "source-a" || got[1].attempt != 2 || got[1].failed != "source-a" {
+		t.Fatalf("ResolveStreamWithFailed calls = %+v, want [{1 source-a} {2 source-a}]", got)
+	}
+	if ytCalls.Load() != 1 {
+		t.Fatalf("ytCalls = %d, want 1", ytCalls.Load())
+	}
+
+	// Verify reload preserves requested resume position in Snapshot while buffering.
+	var seenPos time.Duration
+	eng.SetCallbacks(func(s Snapshot) {
+		if s.Buffering && s.Position > 0 && seenPos == 0 {
+			seenPos = s.Position
+		}
+	}, nil, nil)
+	eng.mu.Lock()
+	gen = eng.nextGenLocked()
+	eng.mu.Unlock()
+	if !eng.retryOrFallbackLossless(gen, track, 42*time.Second, map[string]bool{}, 0, "source-a", ErrStreamStalled) {
+		t.Fatal("expected mid-stream reload scheduled")
+	}
+	waitForLoadError(t, eng)
+	if seenPos != 42*time.Second {
+		t.Fatalf("expected resume position 42s preserved during buffering, got %v", seenPos)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miukyo/innertubex/extraction"
@@ -25,16 +26,48 @@ const (
 	minRangeChunkSize     = int64(128 * 1024)
 	maxRangeChunkSize     = int64(512 * 1024)
 	maxHotRangeChunks     = 4
-	maxPrefetchAhead      = 2
+	maxPrefetchAhead      = 4
 	maxMediaRedirects     = 6
-	chunkAttemptTimeout   = 15 * time.Second
-	maxChunkAttempts      = 3
-	maxChunkSubFetches    = 16
+	chunkHeaderTimeout    = 10 * time.Second
+	chunkReadStallTimeout = 10 * time.Second
+	maxChunkAttempts      = 5
+	maxChunkSubFetches    = 32
+	defaultChunkRetryBase = 250 * time.Millisecond
+	maxChunkRetryDelay    = 2 * time.Second
+	maxRetryAfterDelay    = 10 * time.Second
 )
 
 type hotChunkEntry struct {
 	idx  int64
 	data []byte
+}
+
+type chunkFlight struct {
+	done chan struct{}
+	err  error
+}
+
+type mediaSourceError struct {
+	source string
+	err    error
+}
+
+func (e *mediaSourceError) Error() string { return e.err.Error() }
+func (e *mediaSourceError) Unwrap() error { return e.err }
+
+func wrapMediaSourceError(source string, err error) error {
+	if source == "" || err == nil {
+		return err
+	}
+	return &mediaSourceError{source: source, err: err}
+}
+
+func mediaErrorSource(err error) string {
+	var mse *mediaSourceError
+	if errors.As(err, &mse) {
+		return mse.source
+	}
+	return ""
 }
 
 // HTTPStatusError reports a non-success HTTP status returned while fetching media ranges.
@@ -51,7 +84,8 @@ func isTerminalHTTPStatus(err error) bool {
 	if !errors.As(err, &se) {
 		return false
 	}
-	return se.StatusCode == http.StatusForbidden ||
+	return se.StatusCode == http.StatusUnauthorized ||
+		se.StatusCode == http.StatusForbidden ||
 		se.StatusCode == http.StatusNotFound ||
 		se.StatusCode == http.StatusGone
 }
@@ -66,16 +100,19 @@ type streamResponseMeta struct {
 // RangeReader provides random-access chunked HTTP reading over a YouTube direct stream URL.
 // If the server ignores Range on chunk 0 and replies 200 OK, it falls back seamlessly to StreamBuffer.
 type RangeReader struct {
-	ctx           context.Context
-	cancel        context.CancelFunc
-	noRedirHC     *http.Client
-	baseURL       string
-	headers       map[string]string
-	chunkSize     int64
-	totalSize     int64
-	allowURL      func(string) bool
-	allowRedirect func(string) bool
-	wakePrefetch  chan struct{}
+	ctx              context.Context
+	cancel           context.CancelFunc
+	noRedirHC        *http.Client
+	baseURL          string
+	headers          map[string]string
+	chunkSize        int64
+	totalSize        int64
+	allowURL         func(string) bool
+	allowRedirect    func(string) bool
+	wakePrefetch     chan struct{}
+	headerTimeout    time.Duration
+	readStallTimeout time.Duration
+	retryBaseDelay   time.Duration
 
 	fallback *StreamBuffer
 
@@ -89,7 +126,7 @@ type RangeReader struct {
 	haveChunk map[int64]int
 	hotChunks map[int64]*list.Element
 	hotOrder  *list.List
-	inFlight  map[int64]chan struct{}
+	inFlight  map[int64]*chunkFlight
 	prefetch  int64
 	curChunk  int64
 	pos       int64
@@ -151,21 +188,24 @@ func newRangeReaderWithPolicies(
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	rr := &RangeReader{
-		ctx:           ctx,
-		cancel:        cancel,
-		noRedirHC:     noRedir,
-		baseURL:       stream.AudioURL,
-		headers:       cloneHeaders(stream.Headers),
-		chunkSize:     chunkSize,
-		totalSize:     expected,
-		allowURL:      allowURL,
-		allowRedirect: allowRedirect,
-		wakePrefetch:  make(chan struct{}, 1),
-		haveChunk:     make(map[int64]int),
-		hotChunks:     make(map[int64]*list.Element),
-		hotOrder:      list.New(),
-		inFlight:      make(map[int64]chan struct{}),
-		prefetch:      1,
+		ctx:              ctx,
+		cancel:           cancel,
+		noRedirHC:        noRedir,
+		baseURL:          stream.AudioURL,
+		headers:          cloneHeaders(stream.Headers),
+		chunkSize:        chunkSize,
+		totalSize:        expected,
+		allowURL:         allowURL,
+		allowRedirect:    allowRedirect,
+		wakePrefetch:     make(chan struct{}, 1),
+		headerTimeout:    chunkHeaderTimeout,
+		readStallTimeout: chunkReadStallTimeout,
+		retryBaseDelay:   defaultChunkRetryBase,
+		haveChunk:        make(map[int64]int),
+		hotChunks:        make(map[int64]*list.Element),
+		hotOrder:         list.New(),
+		inFlight:         make(map[int64]*chunkFlight),
+		prefetch:         1,
 	}
 	rr.cond = sync.NewCond(&rr.mu)
 	if dir := cache.DefaultDir("streams"); dir != "" {
@@ -183,41 +223,45 @@ func newRangeReaderWithPolicies(
 	}
 
 	reqCtx, reqCancel := context.WithCancel(ctx)
-	timer := time.AfterFunc(chunkAttemptTimeout, reqCancel)
-	resp, resolvedURL, _, err := rr.doGet(reqCtx, 0, end, false)
-	if err != nil {
-		timer.Stop()
+	var headerStalled atomic.Bool
+	headerTimer := time.AfterFunc(rr.headerTimeout, func() {
+		headerStalled.Store(true)
 		reqCancel()
+	})
+	resp, resolvedURL, redirectMeta, _, err := rr.doGet(reqCtx, 0, end, false)
+	headerTimer.Stop()
+	if err != nil {
+		reqCancel()
+		if headerStalled.Load() && ctx.Err() == nil {
+			err = ErrStreamStalled
+		}
 		rr.cleanupTempFile()
 		cancel()
-		return nil, err
+		return nil, wrapMediaSourceError(redirectMeta.Source, err)
 	}
+	mergedMeta := mergeResponseMeta(redirectMeta, resp.Header)
 
 	if resp.StatusCode == http.StatusOK {
-		// Server ignored Range header; stream sequentially through StreamBuffer without the chunk timeout.
-		timer.Stop()
-		rr.setResponseMeta(resp.Header)
+		// Server ignored Range header; transfer request lifetime into StreamBuffer with stall watchdog.
+		rr.setResponseMetaFrom(mergedMeta)
 		rr.cleanupTempFile()
 		size := resp.ContentLength
 		if size <= 0 {
 			size = expected
 		}
-		rr.fallback = NewStreamBuffer(ctx, resp.Body, size)
+		rr.fallback = newStreamBuffer(reqCtx, reqCancel, resp.Body, size, resp.ContentLength > 0, defaultStreamStallTimeout)
 		return rr, nil
 	}
-	defer func() {
-		timer.Stop()
-		reqCancel()
-	}()
-	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusPartialContent {
-		err := &HTTPStatusError{StatusCode: resp.StatusCode}
+		_ = resp.Body.Close()
+		reqCancel()
+		err := wrapMediaSourceError(mergedMeta.Source, &HTTPStatusError{StatusCode: resp.StatusCode})
 		rr.cleanupTempFile()
 		cancel()
 		return nil, err
 	}
-	rr.setResponseMeta(resp.Header)
+	rr.setResponseMetaFrom(mergedMeta)
 	if resolvedURL != "" && resolvedURL != rr.baseURL {
 		rr.cdnURL = resolvedURL
 	}
@@ -229,11 +273,20 @@ func newRangeReaderWithPolicies(
 	if rr.totalSize > 0 && rr.totalSize < want {
 		want = rr.totalSize
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, want))
-	if err != nil {
-		rr.cleanupTempFile()
-		cancel()
-		return nil, err
+	data, _, rErr := readAllWithStallTimeout(resp.Body, want, rr.readStallTimeout, reqCancel)
+	_ = resp.Body.Close()
+	reqCancel()
+	if rErr != nil {
+		if ctx.Err() != nil {
+			rr.cleanupTempFile()
+			cancel()
+			return nil, io.ErrClosedPipe
+		}
+		if len(data) == 0 || rr.totalSize <= 0 {
+			rr.cleanupTempFile()
+			cancel()
+			return nil, wrapMediaSourceError(mergedMeta.Source, rErr)
+		}
 	}
 	if rr.totalSize <= 0 {
 		rr.totalSize = int64(len(data))
@@ -245,7 +298,7 @@ func newRangeReaderWithPolicies(
 		if rErr != nil {
 			rr.cleanupTempFile()
 			cancel()
-			return nil, rErr
+			return nil, wrapMediaSourceError(rr.ResponseMeta().Source, rErr)
 		}
 		data = rest
 	}
@@ -288,17 +341,43 @@ func (rr *RangeReader) ResponseMeta() streamResponseMeta {
 	return rr.respMeta
 }
 
-func (rr *RangeReader) setResponseMeta(h http.Header) {
-	meta := streamResponseMeta{
-		ContentType: strings.TrimSpace(h.Get("Content-Type")),
-		Source:      strings.TrimSpace(h.Get("X-Source")),
+func mergeResponseMeta(prev streamResponseMeta, h http.Header) streamResponseMeta {
+	meta := prev
+	if ct := strings.TrimSpace(h.Get("Content-Type")); ct != "" {
+		meta.ContentType = ct
+	}
+	if src := strings.TrimSpace(h.Get("X-Source")); src != "" {
+		meta.Source = src
 	}
 	if raw := strings.TrimSpace(h.Get("X-Bitrate")); raw != "" {
 		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
 			meta.BitrateKbps = v
 		}
 	}
+	return meta
+}
+
+func (rr *RangeReader) setResponseMetaFrom(meta streamResponseMeta) {
 	rr.mu.Lock()
+	rr.respMeta = meta
+	rr.mu.Unlock()
+}
+
+func (rr *RangeReader) updateResponseMeta(redirectMeta streamResponseMeta, h http.Header) {
+	rr.mu.Lock()
+	meta := mergeResponseMeta(rr.respMeta, h)
+	if redirectMeta.Source != "" {
+		meta.Source = redirectMeta.Source
+	}
+	if src := strings.TrimSpace(h.Get("X-Source")); src != "" {
+		meta.Source = src
+	}
+	if redirectMeta.ContentType != "" && meta.ContentType == "" {
+		meta.ContentType = redirectMeta.ContentType
+	}
+	if redirectMeta.BitrateKbps > 0 && meta.BitrateKbps == 0 {
+		meta.BitrateKbps = redirectMeta.BitrateKbps
+	}
 	rr.respMeta = meta
 	rr.mu.Unlock()
 }
@@ -473,7 +552,7 @@ func (rr *RangeReader) prefetchLoop() {
 		rr.prefetch = idx + 1
 		rr.mu.Unlock()
 
-		if _, err := rr.fetchChunk(idx); err != nil {
+		if _, err := rr.fetchChunk(idx, true); err != nil {
 			if isTerminalHTTPStatus(err) {
 				return
 			}
@@ -499,7 +578,7 @@ func (rr *RangeReader) prefetchLoop() {
 	}
 }
 
-func (rr *RangeReader) fetchChunk(idx int64) ([]byte, error) {
+func (rr *RangeReader) fetchChunk(idx int64, isPrefetch bool) ([]byte, error) {
 	if data, ok, err := rr.readCachedChunk(idx); err != nil {
 		return nil, err
 	} else if ok {
@@ -510,10 +589,10 @@ func (rr *RangeReader) fetchChunk(idx int64) ([]byte, error) {
 		rr.mu.Unlock()
 		return nil, io.ErrClosedPipe
 	}
-	if ch, busy := rr.inFlight[idx]; busy {
+	if fl, busy := rr.inFlight[idx]; busy {
 		rr.mu.Unlock()
 		select {
-		case <-ch:
+		case <-fl.done:
 		case <-rr.ctx.Done():
 			return nil, io.ErrClosedPipe
 		}
@@ -527,17 +606,23 @@ func (rr *RangeReader) fetchChunk(idx int64) ([]byte, error) {
 		if rr.closed {
 			return nil, io.ErrClosedPipe
 		}
+		if fl.err != nil {
+			if !isPrefetch {
+				rr.lastErr = fl.err
+			}
+			return nil, fl.err
+		}
 		if rr.lastErr != nil {
 			return nil, rr.lastErr
 		}
 		return nil, io.ErrUnexpectedEOF
 	}
-	ch := make(chan struct{})
-	rr.inFlight[idx] = ch
+	fl := &chunkFlight{done: make(chan struct{})}
+	rr.inFlight[idx] = fl
 	start := idx * rr.chunkSize
 	if start >= rr.totalSize {
 		delete(rr.inFlight, idx)
-		close(ch)
+		close(fl.done)
 		rr.mu.Unlock()
 		return nil, io.EOF
 	}
@@ -549,11 +634,12 @@ func (rr *RangeReader) fetchChunk(idx int64) ([]byte, error) {
 
 	finish := func(err error) {
 		rr.mu.Lock()
-		if err != nil && !rr.closed {
+		fl.err = err
+		if err != nil && !rr.closed && !isPrefetch {
 			rr.lastErr = err
 		}
 		delete(rr.inFlight, idx)
-		close(ch)
+		close(fl.done)
 		rr.mu.Unlock()
 	}
 
@@ -570,6 +656,44 @@ func (rr *RangeReader) fetchChunk(idx int64) ([]byte, error) {
 	return data, nil
 }
 
+func readAllWithStallTimeout(r io.Reader, limit int64, stallTimeout time.Duration, cancelReq func()) ([]byte, bool, error) {
+	var stalled atomic.Bool
+	var timer *time.Timer
+	if stallTimeout > 0 && cancelReq != nil {
+		timer = time.AfterFunc(stallTimeout, func() {
+			stalled.Store(true)
+			cancelReq()
+		})
+		defer timer.Stop()
+	}
+	var out []byte
+	var buf [32 * 1024]byte
+	for int64(len(out)) < limit {
+		rem := limit - int64(len(out))
+		chunk := buf[:]
+		if rem < int64(len(chunk)) {
+			chunk = buf[:rem]
+		}
+		n, err := r.Read(chunk)
+		if n > 0 {
+			out = append(out, chunk[:n]...)
+			if timer != nil && !stalled.Load() {
+				timer.Reset(stallTimeout)
+			}
+		}
+		if err != nil {
+			if stalled.Load() {
+				return out, true, ErrStreamStalled
+			}
+			if err == io.EOF {
+				return out, false, nil
+			}
+			return out, false, err
+		}
+	}
+	return out, false, nil
+}
+
 func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte) ([]byte, error) {
 	chunkStart := idx * rr.chunkSize
 	want := end - chunkStart + 1
@@ -578,6 +702,7 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 
 	attempts := 0
 	subFetches := 0
+	forceBase := false
 	var lastErr error
 
 	for int64(len(buf)) < want && attempts < maxChunkAttempts && subFetches < maxChunkSubFetches {
@@ -586,21 +711,31 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 		}
 		subFetches++
 		curStart := chunkStart + int64(len(buf))
-		useCachedCDN := attempts == 0
+		useCachedCDN := attempts == 0 && !forceBase
 
 		reqCtx, reqCancel := context.WithCancel(rr.ctx)
-		timer := time.AfterFunc(chunkAttemptTimeout, reqCancel)
-		resp, resolvedURL, usedCDN, err := rr.doGet(reqCtx, curStart, end, useCachedCDN)
+		var headerStalled atomic.Bool
+		headerTimer := time.AfterFunc(rr.headerTimeout, func() {
+			headerStalled.Store(true)
+			reqCancel()
+		})
+		resp, resolvedURL, redirectMeta, usedCDN, err := rr.doGet(reqCtx, curStart, end, useCachedCDN)
+		headerTimer.Stop()
 		if err != nil {
-			timer.Stop()
 			reqCancel()
 			if rr.ctx.Err() != nil {
 				return nil, io.ErrClosedPipe
 			}
+			if headerStalled.Load() {
+				err = ErrStreamStalled
+				attempts += 2
+			} else {
+				attempts++
+			}
 			rr.clearCDN()
+			forceBase = true
 			lastErr = err
-			attempts++
-			if !rr.retrySleep(attempts) {
+			if !rr.retrySleep(attempts, 0) {
 				return nil, io.ErrClosedPipe
 			}
 			continue
@@ -608,12 +743,16 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 
 		status := resp.StatusCode
 		if status != http.StatusPartialContent {
+			retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
 			_ = resp.Body.Close()
-			timer.Stop()
 			reqCancel()
-			if status == http.StatusForbidden || status == http.StatusGone {
+			if status == http.StatusUnauthorized ||
+				status == http.StatusForbidden ||
+				status == http.StatusGone ||
+				status == http.StatusOK {
 				if usedCDN {
 					rr.clearCDN()
+					forceBase = true
 					lastErr = &HTTPStatusError{StatusCode: status}
 					attempts++
 					continue
@@ -625,9 +764,10 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 			}
 			if status == http.StatusTooManyRequests || status >= 500 {
 				rr.clearCDN()
+				forceBase = true
 				lastErr = &HTTPStatusError{StatusCode: status}
 				attempts++
-				if !rr.retrySleep(attempts) {
+				if !rr.retrySleep(attempts, retryAfter) {
 					return nil, io.ErrClosedPipe
 				}
 				continue
@@ -639,18 +779,21 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 		cr := resp.Header.Get("Content-Range")
 		if crStart, ok := parseContentRangeStart(cr); ok && crStart != curStart {
 			_ = resp.Body.Close()
-			timer.Stop()
 			reqCancel()
 			rr.clearCDN()
+			forceBase = true
 			lastErr = fmt.Errorf("player: unexpected Content-Range start %d (want %d)", crStart, curStart)
 			attempts++
 			continue
 		}
 
+		if redirectMeta.Source != "" || strings.TrimSpace(resp.Header.Get("X-Source")) != "" {
+			rr.updateResponseMeta(redirectMeta, resp.Header)
+		}
+
 		rem := want - int64(len(buf))
-		part, rErr := io.ReadAll(io.LimitReader(resp.Body, rem))
+		part, bodyStalled, rErr := readAllWithStallTimeout(resp.Body, rem, rr.readStallTimeout, reqCancel)
 		_ = resp.Body.Close()
-		timer.Stop()
 		reqCancel()
 
 		if rErr != nil {
@@ -661,9 +804,21 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 				buf = append(buf, part...)
 			}
 			rr.clearCDN()
+			forceBase = true
 			lastErr = rErr
-			attempts++
-			if !rr.retrySleep(attempts) {
+			if len(part) > 0 {
+				attempts = 0
+				if !rr.sleepWithCtx(rr.retryBaseDelay) {
+					return nil, io.ErrClosedPipe
+				}
+				continue
+			}
+			if bodyStalled {
+				attempts += 2
+			} else {
+				attempts++
+			}
+			if !rr.retrySleep(attempts, 0) {
 				return nil, io.ErrClosedPipe
 			}
 			continue
@@ -676,11 +831,16 @@ func (rr *RangeReader) fetchRangeRemainder(idx, start, end int64, prefix []byte)
 		}
 		if len(part) == 0 {
 			rr.clearCDN()
+			forceBase = true
 			lastErr = io.ErrUnexpectedEOF
 			attempts++
+			if !rr.retrySleep(attempts, 0) {
+				return nil, io.ErrClosedPipe
+			}
 			continue
 		}
 		buf = append(buf, part...)
+		attempts = 0
 	}
 
 	if int64(len(buf)) < want {
@@ -698,11 +858,27 @@ func (rr *RangeReader) clearCDN() {
 	rr.mu.Unlock()
 }
 
-func (rr *RangeReader) retrySleep(attempt int) bool {
-	if attempt <= 0 || attempt >= maxChunkAttempts {
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	d := time.Duration(secs) * time.Second
+	if d > maxRetryAfterDelay {
+		return maxRetryAfterDelay
+	}
+	return d
+}
+
+func (rr *RangeReader) sleepWithCtx(delay time.Duration) bool {
+	if delay <= 0 {
 		return rr.ctx.Err() == nil
 	}
-	t := time.NewTimer(time.Duration(attempt) * 150 * time.Millisecond)
+	t := time.NewTimer(delay)
 	defer t.Stop()
 	select {
 	case <-t.C:
@@ -712,7 +888,21 @@ func (rr *RangeReader) retrySleep(attempt int) bool {
 	}
 }
 
-func (rr *RangeReader) doGet(ctx context.Context, start, end int64, useCachedCDN bool) (*http.Response, string, bool, error) {
+func (rr *RangeReader) retrySleep(attempt int, retryAfter time.Duration) bool {
+	if attempt <= 0 || attempt >= maxChunkAttempts {
+		return rr.ctx.Err() == nil
+	}
+	delay := rr.retryBaseDelay << min(attempt-1, 3)
+	if delay > maxChunkRetryDelay {
+		delay = maxChunkRetryDelay
+	}
+	if retryAfter > delay {
+		delay = min(retryAfter, maxRetryAfterDelay)
+	}
+	return rr.sleepWithCtx(delay)
+}
+
+func (rr *RangeReader) doGet(ctx context.Context, start, end int64, useCachedCDN bool) (*http.Response, string, streamResponseMeta, bool, error) {
 	rr.mu.Lock()
 	cur := rr.baseURL
 	usedCDN := false
@@ -722,17 +912,18 @@ func (rr *RangeReader) doGet(ctx context.Context, start, end int64, useCachedCDN
 	}
 	rr.mu.Unlock()
 
+	var redirectMeta streamResponseMeta
 	for hop := range maxMediaRedirects {
 		check := rr.allowURL
 		if (hop > 0 || usedCDN) && rr.allowRedirect != nil {
 			check = rr.allowRedirect
 		}
 		if check != nil && !check(cur) {
-			return nil, "", usedCDN, errors.New("player: disallowed media URL")
+			return nil, "", redirectMeta, usedCDN, errors.New("player: disallowed media URL")
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
 		if err != nil {
-			return nil, "", usedCDN, err
+			return nil, "", redirectMeta, usedCDN, err
 		}
 		for k, v := range rr.headers {
 			req.Header.Set(k, v)
@@ -740,27 +931,28 @@ func (rr *RangeReader) doGet(ctx context.Context, start, end int64, useCachedCDN
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 		resp, err := rr.noRedirHC.Do(req)
 		if err != nil {
-			return nil, "", usedCDN, err
+			return nil, "", redirectMeta, usedCDN, err
 		}
 		if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-			return resp, cur, usedCDN, nil
+			return resp, cur, redirectMeta, usedCDN, nil
 		}
+		redirectMeta = mergeResponseMeta(redirectMeta, resp.Header)
 		loc := resp.Header.Get("Location")
 		_ = resp.Body.Close()
 		if loc == "" {
-			return nil, "", usedCDN, errors.New("player: redirect missing Location")
+			return nil, "", redirectMeta, usedCDN, errors.New("player: redirect missing Location")
 		}
 		base, err := url.Parse(cur)
 		if err != nil {
-			return nil, "", usedCDN, err
+			return nil, "", redirectMeta, usedCDN, err
 		}
 		rel, err := url.Parse(loc)
 		if err != nil {
-			return nil, "", usedCDN, err
+			return nil, "", redirectMeta, usedCDN, err
 		}
 		cur = base.ResolveReference(rel).String()
 	}
-	return nil, "", usedCDN, errors.New("player: too many media redirects")
+	return nil, "", redirectMeta, usedCDN, errors.New("player: too many media redirects")
 }
 
 // Read implements io.Reader from the current seek position.
@@ -817,7 +1009,7 @@ func (rr *RangeReader) ReadAt(p []byte, off int64) (int, error) {
 			rr.wake()
 		}
 
-		data, err := rr.fetchChunk(idx)
+		data, err := rr.fetchChunk(idx, false)
 		if err != nil {
 			if written > 0 && errors.Is(err, io.EOF) {
 				return written, nil

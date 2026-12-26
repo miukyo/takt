@@ -223,6 +223,10 @@ func (c *Client) ResolveStream(ctx context.Context, track domain.Track) (*extrac
 }
 
 func (c *Client) ResolveStreamAttempt(ctx context.Context, track domain.Track, attempt int) (*extraction.ExtractedStream, error) {
+	return c.ResolveStreamWithFailed(ctx, track, attempt, "")
+}
+
+func (c *Client) ResolveStreamWithFailed(ctx context.Context, track domain.Track, attempt int, failedSource string) (*extraction.ExtractedStream, error) {
 	session, ok := c.sessionSnapshot()
 	if !ok {
 		return nil, ErrNoSession
@@ -258,7 +262,7 @@ func (c *Client) ResolveStreamAttempt(ctx context.Context, track domain.Track, a
 		c.matchCache[track.ID] = matchID
 		c.mu.Unlock()
 	}
-	streamURL, err := c.streamURL(matchID, session, attempt)
+	streamURL, err := c.streamURL(matchID, session, attempt, failedSource)
 	if err != nil {
 		return nil, err
 	}
@@ -323,7 +327,7 @@ func (c *Client) searchTracks(ctx context.Context, query string, limit int) ([]C
 	return candidates, nil
 }
 
-func (c *Client) streamURL(id, session string, attempt int) (string, error) {
+func (c *Client) streamURL(id, session string, attempt int, failedSource string) (string, error) {
 	escaped := strings.ReplaceAll(url.PathEscape(strings.TrimSpace(id)), ":", "%3A")
 	u, err := url.Parse(strings.TrimRight(c.apiRoot, "/") + "/listen/" + escaped)
 	if err != nil {
@@ -333,6 +337,9 @@ func (c *Client) streamURL(id, session string, attempt int) (string, error) {
 	q.Set("q", "lossless")
 	if attempt > 0 {
 		q.Set("n", fmt.Sprint(attempt))
+	}
+	if failed := strings.TrimSpace(failedSource); failed != "" {
+		q.Set("failed", failed)
 	}
 	if session != "" {
 		q.Set("s", session)
