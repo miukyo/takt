@@ -562,14 +562,14 @@ func renderIntegrationsSettings(st *state.Store) {
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 							ui.Text("FLAC via Monochrome").Style(theme.Headline, s.SingleLine(true))
-							ui.Text("Tried first on every track; YouTube Music is used automatically if unavailable or rejected.").Style(theme.Caption)
+							ui.Text("Thanks to Monochrome (monochrome.st) for lossless audio. YouTube Music is used automatically if FLAC is unavailable or rejected.").Style(theme.Caption)
 						})
 						components.PrimaryButton("Disconnect", icons.LogOut, st.DisconnectLossless).
 							Style(s.Height(30), s.Padding(0, 12))
 					})
 				},
 				func() {
-					settingsRow("Not connected", "Connect once with a browser check to enable lossless FLAC playback. YouTube Music remains the fallback.", func() {
+					settingsRow("Not connected", "Connect once with a browser check to enable lossless FLAC playback via Monochrome (monochrome.st). YouTube Music remains the fallback.", func() {
 						components.PrimaryButton("Connect", icons.LogIn, st.ConnectLossless).
 							Disabled(st.IntegrationsBusy.Get).
 							Style(s.Height(32), s.Padding(0, 14))

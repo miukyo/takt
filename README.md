@@ -39,6 +39,7 @@
 
 #### Playback & Library
 - **YouTube Music** — search, browse, and stream songs, albums, artists, charts, moods, and genres.
+- **Lossless audio** — FLAC playback powered by **[Monochrome](https://monochrome.st)**, with automatic YouTube Music fallback.
 - **Google account sign-in** — access synced playlists, Liked Music, and listening history.
 - **Local library** — favorites, playlists, recently played, albums, artists, and songs.
 - **Queue controls** — shuffle, repeat, next/previous, volume, and mute.
