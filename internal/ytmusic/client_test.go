@@ -1,6 +1,11 @@
 package ytmusic
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/miukyo/innertubex/pages"
@@ -132,6 +137,11 @@ func TestMapSectionsInheritsLeadingArtist(t *testing.T) {
 					Title:   "Never Gonna Give You Up",
 					Artists: []pages.ArtistRef{{ID: "UC1", Name: "Rick Astley"}},
 				},
+				pages.SongItem{
+					ID:      "songPlayCount",
+					Title:   "Blinding Lights",
+					Artists: []pages.ArtistRef{{Name: "123M plays"}},
+				},
 			},
 		},
 		{
@@ -141,7 +151,7 @@ func TestMapSectionsInheritsLeadingArtist(t *testing.T) {
 			},
 		},
 	})
-	if len(sections) != 2 || len(sections[0].Items) != 4 {
+	if len(sections) != 2 || len(sections[0].Items) != 5 {
 		t.Fatalf("unexpected mapped sections: %+v", sections)
 	}
 	first := sections[0].Items[1]
@@ -169,6 +179,14 @@ func TestMapSectionsInheritsLeadingArtist(t *testing.T) {
 	}
 	if third.Track == nil || len(third.Track.Artists) != 1 || third.Track.Artists[0].Name != "Rick Astley" {
 		t.Errorf("existing track artist was overwritten: %+v", third.Track)
+	}
+
+	fourth := sections[0].Items[4]
+	if len(fourth.Artists) != 1 || fourth.Artists[0].Name != "The Weeknd" || fourth.Subtitle != "The Weeknd" {
+		t.Errorf("expected play-count pseudo-artist to inherit leading artist, got %+v", fourth)
+	}
+	if fourth.Track == nil || len(fourth.Track.Artists) != 1 || fourth.Track.Artists[0].Name != "The Weeknd" {
+		t.Errorf("expected play-count track to inherit leading artist, got %+v", fourth.Track)
 	}
 
 	noLeading := sections[1].Items[0]
@@ -247,5 +265,274 @@ func TestMergeUniqueSections(t *testing.T) {
 		if got[i].Items[0].ID != w {
 			t.Errorf("got[%d].Items[0].ID = %q, want %q", i, got[i].Items[0].ID, w)
 		}
+	}
+}
+
+func TestIsPlayCountText(t *testing.T) {
+	positives := []string{
+		"452M plays",
+		"4B plays",
+		"2.8B plays",
+		"8.5M plays",
+		"349K plays",
+		"4.2K plays",
+		"1,234 plays",
+		"980 plays",
+		"1 play",
+		"0 plays",
+		"<1K plays",
+		"< 1K plays",
+		"No plays",
+		"1.2M views",
+		"1 view",
+		"10K+ plays",
+		"1.2M listens",
+		"1\u00a0234 plays",
+		"1.2\u202fM plays",
+	}
+	for _, s := range positives {
+		if !isPlayCountText(s) {
+			t.Errorf("isPlayCountText(%q) = false, want true", s)
+		}
+	}
+
+	negatives := []string{
+		"",
+		"Daft Punk",
+		"Coldplay",
+		"Playboi Carti",
+		"21 Savage",
+		"50 Cent",
+		"100 gecs",
+		"3 Doors Down",
+		"No Doubt",
+		"Various Artists",
+		"10,000 Maniacs",
+		"1975",
+		"Plays",
+	}
+	for _, s := range negatives {
+		if isPlayCountText(s) {
+			t.Errorf("isPlayCountText(%q) = true, want false", s)
+		}
+	}
+}
+
+func TestMapAlbumPageReplacesPlayCountWithAlbumArtists(t *testing.T) {
+	page := &pages.AlbumPage{
+		Album: pages.AlbumItem{
+			ID:      "MPREb_test",
+			Title:   "Nightcall",
+			Artists: []pages.ArtistRef{{ID: "UC3V5kzHK2r4rbbXlf4OpFmw", Name: "Kavinsky"}},
+		},
+		Songs: []pages.SongItem{
+			{
+				ID:      "t1",
+				Title:   "Track 1",
+				Artists: []pages.ArtistRef{{Name: "452M plays"}},
+			},
+			{
+				ID:    "t2",
+				Title: "Track 2",
+				Artists: []pages.ArtistRef{
+					{ID: "UC3V5kzHK2r4rbbXlf4OpFmw", Name: "Kavinsky"},
+					{ID: "UCfeat", Name: "The Weeknd"},
+					{Name: "17M plays"},
+				},
+			},
+			{
+				ID:      "t3",
+				Title:   "Track 3",
+				Artists: []pages.ArtistRef{{Name: "Guest Artist"}},
+			},
+			{
+				ID:      "t4",
+				Title:   "Track 4",
+				Artists: []pages.ArtistRef{{ID: "UCband", Name: "100 Plays"}},
+			},
+		},
+	}
+
+	alb := mapAlbumPage(page)
+	if len(alb.Tracks) != 4 {
+		t.Fatalf("len(alb.Tracks) = %d, want 4", len(alb.Tracks))
+	}
+
+	wantT1 := []domain.ArtistRef{{ID: "UC3V5kzHK2r4rbbXlf4OpFmw", Name: "Kavinsky"}}
+	if !slices.Equal(alb.Tracks[0].Artists, wantT1) {
+		t.Errorf("track 1 artists = %+v, want %+v", alb.Tracks[0].Artists, wantT1)
+	}
+	alb.Tracks[0].Artists[0].Name = "Mutated"
+	if alb.Artists[0].Name != "Kavinsky" {
+		t.Errorf("mutating track 1 artists mutated album artists: %+v", alb.Artists)
+	}
+
+	wantT2 := []domain.ArtistRef{
+		{ID: "UC3V5kzHK2r4rbbXlf4OpFmw", Name: "Kavinsky"},
+		{ID: "UCfeat", Name: "The Weeknd"},
+	}
+	if !slices.Equal(alb.Tracks[1].Artists, wantT2) {
+		t.Errorf("track 2 artists = %+v, want %+v", alb.Tracks[1].Artists, wantT2)
+	}
+
+	wantT3 := []domain.ArtistRef{{Name: "Guest Artist"}}
+	if !slices.Equal(alb.Tracks[2].Artists, wantT3) {
+		t.Errorf("track 3 artists = %+v, want %+v", alb.Tracks[2].Artists, wantT3)
+	}
+
+	wantT4 := []domain.ArtistRef{{ID: "UCband", Name: "100 Plays"}}
+	if !slices.Equal(alb.Tracks[3].Artists, wantT4) {
+		t.Errorf("track 4 artists = %+v, want %+v", alb.Tracks[3].Artists, wantT4)
+	}
+}
+
+func TestClientAlbumParsesSingleArtistAlbumWithoutPlayCountArtist(t *testing.T) {
+	const albumJSON = `{
+		"contents": {
+			"twoColumnBrowseResultsRenderer": {
+				"tabs": [{
+					"tabRenderer": {
+						"content": {
+							"sectionListRenderer": {
+								"contents": [{
+									"musicResponsiveHeaderRenderer": {
+										"title": {"runs": [{"text": "Nightcall"}]},
+										"straplineTextOne": {
+											"runs": [{
+												"text": "Kavinsky",
+												"navigationEndpoint": {
+													"browseEndpoint": {
+														"browseId": "UC3V5kzHK2r4rbbXlf4OpFmw",
+														"browseEndpointContextSupportedConfigs": {
+															"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}
+														}
+													}
+												}
+											}]
+										},
+										"subtitle": {"runs": [{"text": "Album"}, {"text": " • "}, {"text": "2010"}]}
+									}
+								}]
+							}
+						}
+					}
+				}],
+				"secondaryContents": {
+					"sectionListRenderer": {
+						"contents": [{
+							"musicShelfRenderer": {
+								"contents": [
+									{
+										"musicResponsiveListItemRenderer": {
+											"flexColumns": [
+												{
+													"musicResponsiveListItemFlexColumnRenderer": {
+														"text": {
+															"runs": [{
+																"text": "Nightcall",
+																"navigationEndpoint": {"watchEndpoint": {"videoId": "MV_3Dpw-BRY"}}
+															}]
+														}
+													}
+												},
+												{"musicResponsiveListItemFlexColumnRenderer": {}},
+												{
+													"musicResponsiveListItemFlexColumnRenderer": {
+														"text": {"runs": [{"text": "452M plays"}]}
+													}
+												}
+											]
+										}
+									},
+									{
+										"musicResponsiveListItemRenderer": {
+											"flexColumns": [
+												{
+													"musicResponsiveListItemFlexColumnRenderer": {
+														"text": {
+															"runs": [{
+																"text": "Nightcall (Remix)",
+																"navigationEndpoint": {"watchEndpoint": {"videoId": "PwHslqdUopk"}}
+															}]
+														}
+													}
+												},
+												{
+													"musicResponsiveListItemFlexColumnRenderer": {
+														"text": {
+															"runs": [
+																{
+																	"text": "Kavinsky",
+																	"navigationEndpoint": {
+																		"browseEndpoint": {
+																			"browseId": "UC3V5kzHK2r4rbbXlf4OpFmw",
+																			"browseEndpointContextSupportedConfigs": {
+																				"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}
+																			}
+																		}
+																	}
+																},
+																{"text": " & "},
+																{
+																	"text": "Angèle",
+																	"navigationEndpoint": {
+																		"browseEndpoint": {
+																			"browseId": "UCHI8NNGr19cVtjYmmSk3atA",
+																			"browseEndpointContextSupportedConfigs": {
+																				"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}
+																			}
+																		}
+																	}
+																}
+															]
+														}
+													}
+												},
+												{
+													"musicResponsiveListItemFlexColumnRenderer": {
+														"text": {"runs": [{"text": "28M plays"}]}
+													}
+												}
+											]
+										}
+									}
+								]
+							}
+						}]
+					}
+				}
+			}
+		}
+	}`
+
+	c := newClientWithHTTP(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(albumJSON)),
+		}, nil
+	})})
+	defer c.Close()
+	c.it.SetVisitorData("test-visitor")
+
+	alb, err := c.Album(context.Background(), "MPREb_test")
+	if err != nil {
+		t.Fatalf("Album returned error: %v", err)
+	}
+	if alb == nil || len(alb.Tracks) != 2 {
+		t.Fatalf("unexpected album response: %+v", alb)
+	}
+
+	wantT1 := []domain.ArtistRef{{ID: "UC3V5kzHK2r4rbbXlf4OpFmw", Name: "Kavinsky"}}
+	if !slices.Equal(alb.Tracks[0].Artists, wantT1) {
+		t.Errorf("track 1 artists = %+v, want %+v", alb.Tracks[0].Artists, wantT1)
+	}
+
+	wantT2 := []domain.ArtistRef{
+		{ID: "UC3V5kzHK2r4rbbXlf4OpFmw", Name: "Kavinsky"},
+		{ID: "UCHI8NNGr19cVtjYmmSk3atA", Name: "Angèle"},
+	}
+	if !slices.Equal(alb.Tracks[1].Artists, wantT2) {
+		t.Errorf("track 2 artists = %+v, want %+v", alb.Tracks[1].Artists, wantT2)
 	}
 }

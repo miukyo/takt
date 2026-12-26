@@ -180,6 +180,13 @@ func (ck *lyricClock) isPlaying() bool {
 	return ck.playing
 }
 
+type wordRiseReturnState struct {
+	offset    float32
+	from      float32
+	started   time.Time
+	returning bool
+}
+
 type placedSyllable struct {
 	syl    Syllable
 	layout *ui.TextLayout
@@ -1175,6 +1182,7 @@ func View(opts ViewOptions) ui.Element {
 
 							var cache lineLayoutCache
 							var focus focusTween
+							riseStates := make(map[int64]*wordRiseReturnState)
 							var measCapW float32
 							var measBoxW float32
 							var measBoxH float32
@@ -1285,6 +1293,7 @@ func View(opts ViewOptions) ui.Element {
 								bgCol := lerpColor(p.Theme().Resolve(pPal.inactive), p.Theme().Resolve(pPal.bgVocal), focusV)
 
 								availW := max(r.W-px*2, 48)
+								returningRise := false
 								drawLineText := func(tp *ui.Painter, baseX, baseY float32) {
 									y := baseY + py
 									leadTint := fadedCol
@@ -1316,6 +1325,13 @@ func View(opts ViewOptions) ui.Element {
 															scale, glow = EmphasisEnvelope(elapsedSec, float64(durMs)/1000.0)
 														}
 													}
+													riseState := riseStates[ps.syl.StartMs]
+													if riseState == nil {
+														riseState = &wordRiseReturnState{}
+														riseStates[ps.syl.StartMs] = riseState
+													}
+													riseState.offset = dy
+													riseState.returning = false
 													actCol := p.Theme().Resolve(pPal.active)
 													inactCol := p.Theme().Resolve(pPal.inactive)
 													drawWord := func() {
@@ -1335,7 +1351,28 @@ func View(opts ViewOptions) ui.Element {
 														drawWord()
 													}
 												} else {
-													tp.Text(ps.layout, wx, wy, leadTint)
+													dy := float32(0)
+													if riseState := riseStates[ps.syl.StartMs]; riseState != nil && riseState.offset != 0 {
+														now := p.Now()
+														if !riseState.returning {
+															riseState.from = riseState.offset
+															riseState.started = now
+															riseState.returning = true
+														}
+														progress := min(max(float32(now.Sub(riseState.started))/float32(240*time.Millisecond), 0), 1)
+														dy = riseState.from * (1 - ui.EaseOut(progress))
+														if progress >= 1 {
+															delete(riseStates, ps.syl.StartMs)
+														} else {
+															returningRise = true
+														}
+													}
+													if dy != 0 {
+														m := ui.Matrix{A: 1, D: 1, Y: dy}
+														tp.Transform(m, func() { tp.Text(ps.layout, wx, wy, leadTint) })
+													} else {
+														tp.Text(ps.layout, wx, wy, leadTint)
+													}
 												}
 											}
 											y += row.h
@@ -1410,7 +1447,8 @@ func View(opts ViewOptions) ui.Element {
 								} else {
 									drawLineText(p, r.X, r.Y)
 								}
-								if line.IsWordSynced && synced && isActive && clock.isPlaying() && !rm {
+								if line.IsWordSynced && synced && !rm &&
+									((isActive && clock.isPlaying()) || returningRise) {
 									p.AnimationFrame()
 								}
 							})

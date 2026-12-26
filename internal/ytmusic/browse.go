@@ -2,6 +2,8 @@ package ytmusic
 
 import (
 	"context"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/miukyo/innertubex/pages"
@@ -118,14 +120,22 @@ func (c *Client) Album(ctx context.Context, browseID string) (*domain.AlbumDetai
 	if err != nil || page == nil {
 		return nil, err
 	}
+	return mapAlbumPage(page), nil
+}
+
+func mapAlbumPage(page *pages.AlbumPage) *domain.AlbumDetail {
 	year := 0
 	if page.Album.Year != nil {
 		year = *page.Album.Year
 	}
 	thumb := domain.HighResThumb(page.Album.Thumbnail, 544)
+	albumArtists := mapArtistRefs(page.Album.Artists)
 	tracks := make([]domain.Track, 0, len(page.Songs))
 	for _, s := range page.Songs {
 		t := mapSong(s)
+		if len(t.Artists) == 0 && len(albumArtists) > 0 {
+			t.Artists = slices.Clone(albumArtists)
+		}
 		if t.Thumbnail == "" {
 			t.Thumbnail = thumb
 		}
@@ -142,11 +152,11 @@ func (c *Client) Album(ctx context.Context, browseID string) (*domain.AlbumDetai
 		Thumbnail:   thumb,
 		PlaylistID:  page.Album.PlaylistID,
 		Year:        year,
-		Artists:     mapArtistRefs(page.Album.Artists),
+		Artists:     albumArtists,
 		Explicit:    page.Album.Explicit,
 		Tracks:      tracks,
 		Related:     mapSections(page.Sections),
-	}, nil
+	}
 }
 
 // Artist fetches an artist profile page with top songs, albums, and related sections.
@@ -587,14 +597,24 @@ func mapSong(s pages.SongItem) domain.Track {
 	}
 }
 
+var playCountRe = regexp.MustCompile(`(?i)^(?:no|[<≤]?[\s\x{00a0}\x{202f}]*\d+(?:[.,\s\x{00a0}\x{202f}]\d+)*[\s\x{00a0}\x{202f}]*[kmbt]?\+?)[\s\x{00a0}\x{202f}]+(?:plays?|views?|listens?)$`)
+
+func isPlayCountText(s string) bool {
+	return playCountRe.MatchString(strings.TrimSpace(s))
+}
+
 func mapEpisode(e pages.EpisodeItem) domain.Track {
 	dur := 0
 	if e.DurationSeconds != nil {
 		dur = *e.DurationSeconds
 	}
 	var artists []domain.ArtistRef
-	if e.Author != nil && e.Author.Name != "" {
-		artists = []domain.ArtistRef{{ID: e.Author.ID, Name: e.Author.Name}}
+	if e.Author != nil {
+		id := NormalizeArtistID(e.Author.ID)
+		name := strings.TrimSpace(e.Author.Name)
+		if name != "" && (id != "" || !isPlayCountText(name)) {
+			artists = []domain.ArtistRef{{ID: id, Name: name}}
+		}
 	}
 	return domain.Track{
 		ID:          e.ID,
@@ -613,9 +633,18 @@ func mapArtistRefs(refs []pages.ArtistRef) []domain.ArtistRef {
 	}
 	out := make([]domain.ArtistRef, 0, len(refs))
 	for _, r := range refs {
-		if strings.TrimSpace(r.Name) != "" || r.ID != "" {
-			out = append(out, domain.ArtistRef{ID: NormalizeArtistID(r.ID), Name: r.Name})
+		id := NormalizeArtistID(r.ID)
+		name := strings.TrimSpace(r.Name)
+		if name == "" && id == "" {
+			continue
 		}
+		if id == "" && isPlayCountText(name) {
+			continue
+		}
+		out = append(out, domain.ArtistRef{ID: id, Name: name})
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
