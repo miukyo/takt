@@ -70,6 +70,20 @@ func (s *Store) SetSpotifyClient(c *spotify.Client) {
 	s.integMu.Unlock()
 }
 
+// SetSpotifyMatchCache overrides the Spotify-to-YouTube-Music match cache (primarily for tests).
+func (s *Store) SetSpotifyMatchCache(mc *spotify.MatchCache) {
+	s.integMu.Lock()
+	s.spotifyMatchCache = mc
+	s.integMu.Unlock()
+}
+
+func (s *Store) matchCache() *spotify.MatchCache {
+	s.integMu.Lock()
+	mc := s.spotifyMatchCache
+	s.integMu.Unlock()
+	return mc
+}
+
 // SetOpenExternalFunc overrides the OS browser launcher (primarily for tests).
 func (s *Store) SetOpenExternalFunc(fn func(string) error) {
 	s.integMu.Lock()
@@ -360,14 +374,33 @@ func (s *Store) ResetLyricsProviderOrder() {
 	s.SetLyricsProviderOrder(amlyrics.DefaultProviderOrder())
 }
 
-// RefreshCacheSizes measures the artwork and lyrics disk cache folders in the background.
+// RefreshCacheSizes measures the artwork, lyrics, and lossless audio disk cache folders in the background.
 func (s *Store) RefreshCacheSizes() {
 	go func() {
 		artBytes := cache.DirSize(cache.DefaultDir("artwork"))
 		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics"))
+		lossBytes := cache.DirSize(cache.DefaultDir("lossless-audio"))
 		s.Post(func() {
 			s.ArtworkCacheBytes.Set(artBytes)
 			s.LyricsCacheBytes.Set(lyrBytes)
+			s.LosslessCacheBytes.Set(lossBytes)
+		})
+	}()
+}
+
+// ClearLosslessCache deletes cached lossless audio files from disk and refreshes cache sizes.
+func (s *Store) ClearLosslessCache() {
+	pl := s.Player
+	go func() {
+		if pl != nil {
+			pl.ClearLosslessCache()
+		} else {
+			cache.CleanDir(cache.DefaultDir("lossless-audio"))
+		}
+		lossBytes := cache.DirSize(cache.DefaultDir("lossless-audio"))
+		s.Post(func() {
+			s.LosslessCacheBytes.Set(lossBytes)
+			s.Toast("Lossless audio cache cleared")
 		})
 	}()
 }
@@ -1019,7 +1052,7 @@ func (s *Store) loadSpotifyPlaylist(id, title string) {
 // PlaySpotifyPlaylist matches the active Spotify playlist onto YouTube Music and begins playback.
 func (s *Store) PlaySpotifyPlaylist() {
 	pl := s.SpotifyActivePlaylist.Peek()
-	if pl == nil || len(pl.Tracks) == 0 || s.YT == nil || s.Player == nil || s.SpotifyImportBusy.Peek() {
+	if pl == nil || len(pl.Tracks) == 0 || (s.YT == nil && s.spotifySearchFn == nil) || s.Player == nil || s.SpotifyImportBusy.Peek() {
 		return
 	}
 	s.SpotifyImportBusy.Set(true)
@@ -1028,7 +1061,7 @@ func (s *Store) PlaySpotifyPlaylist() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
-		matched := spotify.ResolveTracks(ctx, pl.Tracks, 4, s.spotifySearch, func(done, total int) {
+		matched := spotify.ResolveTracksCached(ctx, pl.Tracks, 4, s.matchCache(), s.spotifySearch, func(done, total int) {
 			s.Post(func() {
 				s.SpotifyImportProgress.Set(fmt.Sprintf("Matching %d / %d tracks…", done, total))
 			})
@@ -1063,7 +1096,7 @@ func (s *Store) PlaySpotifyTrack(index int) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		matched, ok := spotify.MatchTrack(ctx, spTrack, s.spotifySearch)
+		matched, ok := spotify.MatchTrackCached(ctx, spTrack, s.matchCache(), s.spotifySearch)
 		s.Post(func() {
 			s.SpotifyImportBusy.Set(false)
 			s.SpotifyImportProgress.Set("")
@@ -1094,7 +1127,7 @@ func (s *Store) ImportSpotifyToYouTubePlaylist() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		matched := spotify.ResolveTracks(ctx, pl.Tracks, 4, s.spotifySearch, func(done, total int) {
+		matched := spotify.ResolveTracksCached(ctx, pl.Tracks, 4, s.matchCache(), s.spotifySearch, func(done, total int) {
 			s.Post(func() {
 				s.SpotifyImportProgress.Set(fmt.Sprintf("Matching %d / %d tracks…", done, total))
 			})

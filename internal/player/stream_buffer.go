@@ -43,6 +43,8 @@ type StreamBuffer struct {
 	closed       bool
 	err          error
 	pos          int64
+	saveFn       func(io.Reader, int64)
+	saved        bool
 }
 
 // NewStreamBuffer starts reading src in the background into a temp file (or RAM fallback).
@@ -153,8 +155,18 @@ func (sb *StreamBuffer) pump() {
 			} else if sb.err == nil {
 				sb.err = err
 			}
+			var saveFn func(io.Reader, int64)
+			var saveSize int64
+			if sb.isCompleteLocked() && !sb.saved && !sb.closed && sb.saveFn != nil {
+				sb.saved = true
+				saveFn = sb.saveFn
+				saveSize = sb.written
+			}
 			sb.cond.Broadcast()
 			sb.mu.Unlock()
+			if saveFn != nil {
+				go sb.runSave(saveFn, saveSize)
+			}
 			return
 		}
 		if sb.ctx.Err() != nil {
@@ -312,6 +324,99 @@ func (sb *StreamBuffer) Size() int64 {
 		return sb.expectedSize
 	}
 	return 0
+}
+
+// IsFullyBuffered reports whether the entire stream completed cleanly without error.
+func (sb *StreamBuffer) IsFullyBuffered() bool {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return sb.isCompleteLocked()
+}
+
+func (sb *StreamBuffer) isCompleteLocked() bool {
+	return sb.done && sb.err == nil && sb.written > 0 &&
+		(!sb.strictSize || sb.expectedSize <= 0 || sb.written >= sb.expectedSize)
+}
+
+// EnableSaveOnComplete invokes fn once with a safe snapshot reader after the stream completes cleanly.
+func (sb *StreamBuffer) EnableSaveOnComplete(fn func(r io.Reader, size int64)) {
+	if fn == nil {
+		return
+	}
+	sb.mu.Lock()
+	sb.saveFn = fn
+	var run bool
+	var size int64
+	if sb.isCompleteLocked() && !sb.saved && !sb.closed {
+		sb.saved = true
+		run = true
+		size = sb.written
+	}
+	sb.mu.Unlock()
+	if run {
+		go sb.runSave(fn, size)
+	}
+}
+
+func (sb *StreamBuffer) runSave(fn func(io.Reader, int64), size int64) {
+	fn(&streamBufferSnapshotReader{sb: sb, size: size}, size)
+}
+
+type streamBufferSnapshotReader struct {
+	sb   *StreamBuffer
+	off  int64
+	size int64
+}
+
+func (r *streamBufferSnapshotReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.off >= r.size {
+		return 0, io.EOF
+	}
+	want := len(p)
+	if rem := r.size - r.off; rem < int64(want) {
+		want = int(rem)
+	}
+	sb := r.sb
+	sb.mu.Lock()
+	if sb.closed {
+		sb.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	f := sb.file
+	if f == nil {
+		n := copy(p[:want], sb.buf[r.off:])
+		sb.mu.Unlock()
+		r.off += int64(n)
+		if n == 0 {
+			return 0, io.EOF
+		}
+		return n, nil
+	}
+	sb.activeIO++
+	sb.mu.Unlock()
+
+	n, err := f.ReadAt(p[:want], r.off)
+
+	sb.mu.Lock()
+	sb.activeIO--
+	closed := sb.closed
+	sb.cond.Broadcast()
+	sb.mu.Unlock()
+
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	r.off += int64(n)
+	if err != nil && err != io.EOF {
+		return n, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 // Close cancels reading, unblocks waiters, closes and removes the backing temp file.

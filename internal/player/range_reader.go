@@ -27,6 +27,7 @@ const (
 	maxRangeChunkSize     = int64(512 * 1024)
 	maxHotRangeChunks     = 4
 	maxPrefetchAhead      = 4
+	maxWholeBufferBytes   = int64(128 << 20)
 	maxMediaRedirects     = 6
 	chunkHeaderTimeout    = 10 * time.Second
 	chunkReadStallTimeout = 10 * time.Second
@@ -109,6 +110,7 @@ type RangeReader struct {
 	totalSize        int64
 	allowURL         func(string) bool
 	allowRedirect    func(string) bool
+	bufferWhole      bool
 	wakePrefetch     chan struct{}
 	headerTimeout    time.Duration
 	readStallTimeout time.Duration
@@ -132,6 +134,16 @@ type RangeReader struct {
 	pos       int64
 	lastErr   error
 	closed    bool
+	saveFn    func(io.Reader, int64)
+	saved     bool
+}
+
+type rangeReaderOptions struct {
+	allowURL        func(string) bool
+	allowRedirect   func(string) bool
+	bufferWhole     bool
+	startupHeaderTO time.Duration
+	startupStallTO  time.Duration
 }
 
 // NewRangeReader creates a chunked range reader for stream, fetching chunk 0 upfront.
@@ -155,8 +167,30 @@ func newRangeReaderWithPolicies(
 	allowURL func(string) bool,
 	allowRedirect func(string) bool,
 ) (*RangeReader, error) {
+	return newRangeReaderWithOptions(parentCtx, hc, stream, rangeReaderOptions{
+		allowURL:      allowURL,
+		allowRedirect: allowRedirect,
+	})
+}
+
+func newRangeReaderWithOptions(
+	parentCtx context.Context,
+	hc *http.Client,
+	stream *extraction.ExtractedStream,
+	opts rangeReaderOptions,
+) (*RangeReader, error) {
+	allowURL := opts.allowURL
+	allowRedirect := opts.allowRedirect
 	if allowRedirect == nil {
 		allowRedirect = allowURL
+	}
+	startupHeaderTO := opts.startupHeaderTO
+	if startupHeaderTO <= 0 {
+		startupHeaderTO = chunkHeaderTimeout
+	}
+	startupStallTO := opts.startupStallTO
+	if startupStallTO <= 0 {
+		startupStallTO = chunkReadStallTimeout
 	}
 	if stream == nil || strings.TrimSpace(stream.AudioURL) == "" {
 		return nil, errors.New("player: empty stream URL")
@@ -197,6 +231,7 @@ func newRangeReaderWithPolicies(
 		totalSize:        expected,
 		allowURL:         allowURL,
 		allowRedirect:    allowRedirect,
+		bufferWhole:      opts.bufferWhole,
 		wakePrefetch:     make(chan struct{}, 1),
 		headerTimeout:    chunkHeaderTimeout,
 		readStallTimeout: chunkReadStallTimeout,
@@ -224,7 +259,7 @@ func newRangeReaderWithPolicies(
 
 	reqCtx, reqCancel := context.WithCancel(ctx)
 	var headerStalled atomic.Bool
-	headerTimer := time.AfterFunc(rr.headerTimeout, func() {
+	headerTimer := time.AfterFunc(startupHeaderTO, func() {
 		headerStalled.Store(true)
 		reqCancel()
 	})
@@ -273,7 +308,7 @@ func newRangeReaderWithPolicies(
 	if rr.totalSize > 0 && rr.totalSize < want {
 		want = rr.totalSize
 	}
-	data, _, rErr := readAllWithStallTimeout(resp.Body, want, rr.readStallTimeout, reqCancel)
+	data, _, rErr := readAllWithStallTimeout(resp.Body, want, startupStallTO, reqCancel)
 	_ = resp.Body.Close()
 	reqCancel()
 	if rErr != nil {
@@ -456,8 +491,100 @@ func (rr *RangeReader) storeChunk(idx int64, data []byte) error {
 	rr.haveChunk[idx] = len(data)
 	rr.putHotLocked(idx, data)
 	rr.lastErr = nil
+	saveFn, saveSize := rr.prepareSaveLocked()
 	rr.mu.Unlock()
+	if saveFn != nil {
+		go rr.runSave(saveFn, saveSize)
+	}
 	return nil
+}
+
+// IsFullyBuffered reports whether every chunk of the stream is stored cleanly without error.
+func (rr *RangeReader) IsFullyBuffered() bool {
+	if rr.fallback != nil {
+		return rr.fallback.IsFullyBuffered()
+	}
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	return rr.totalSize > 0 && rr.lastErr == nil && rr.allChunksCachedLocked()
+}
+
+// EnableSaveOnComplete invokes fn once with a safe snapshot reader after all chunks are cached to disk.
+func (rr *RangeReader) EnableSaveOnComplete(fn func(r io.Reader, size int64)) {
+	if fn == nil {
+		return
+	}
+	if rr.fallback != nil {
+		rr.fallback.EnableSaveOnComplete(fn)
+		return
+	}
+	rr.mu.Lock()
+	rr.saveFn = fn
+	saveFn, saveSize := rr.prepareSaveLocked()
+	rr.mu.Unlock()
+	if saveFn != nil {
+		go rr.runSave(saveFn, saveSize)
+	}
+}
+
+func (rr *RangeReader) prepareSaveLocked() (func(io.Reader, int64), int64) {
+	if rr.saveFn == nil || rr.saved || rr.closed || rr.file == nil || rr.lastErr != nil || rr.totalSize <= 0 || !rr.allChunksCachedLocked() {
+		return nil, 0
+	}
+	rr.saved = true
+	return rr.saveFn, rr.totalSize
+}
+
+func (rr *RangeReader) runSave(fn func(io.Reader, int64), size int64) {
+	fn(&rangeReaderSnapshotReader{rr: rr, size: size}, size)
+}
+
+type rangeReaderSnapshotReader struct {
+	rr   *RangeReader
+	off  int64
+	size int64
+}
+
+func (r *rangeReaderSnapshotReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if r.off >= r.size {
+		return 0, io.EOF
+	}
+	want := len(p)
+	if rem := r.size - r.off; rem < int64(want) {
+		want = int(rem)
+	}
+	rr := r.rr
+	rr.mu.Lock()
+	if rr.closed || rr.file == nil {
+		rr.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	f := rr.file
+	rr.activeIO++
+	rr.mu.Unlock()
+
+	n, err := f.ReadAt(p[:want], r.off)
+
+	rr.mu.Lock()
+	rr.activeIO--
+	closed := rr.closed
+	rr.cond.Broadcast()
+	rr.mu.Unlock()
+
+	if closed {
+		return 0, io.ErrClosedPipe
+	}
+	r.off += int64(n)
+	if err != nil && err != io.EOF {
+		return n, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 func (rr *RangeReader) readCachedChunk(idx int64) ([]byte, bool, error) {
@@ -516,15 +643,29 @@ func (rr *RangeReader) allChunksCachedLocked() bool {
 func (rr *RangeReader) prefetchLoop() {
 	for {
 		rr.mu.Lock()
-		if rr.closed || rr.ctx.Err() != nil || rr.allChunksCachedLocked() {
+		if rr.closed || rr.ctx.Err() != nil {
 			rr.mu.Unlock()
+			return
+		}
+		if rr.allChunksCachedLocked() {
+			saveFn, saveSize := rr.prepareSaveLocked()
+			rr.mu.Unlock()
+			if saveFn != nil {
+				go rr.runSave(saveFn, saveSize)
+			}
 			return
 		}
 		totalChunks := (rr.totalSize + rr.chunkSize - 1) / rr.chunkSize
 		cur := rr.curChunk
-		limit := cur + maxPrefetchAhead
-		if limit >= totalChunks {
+		whole := rr.bufferWhole && rr.totalSize > 0 && rr.totalSize <= maxWholeBufferBytes
+		var limit int64
+		if whole {
 			limit = totalChunks - 1
+		} else {
+			limit = cur + maxPrefetchAhead
+			if limit >= totalChunks {
+				limit = totalChunks - 1
+			}
 		}
 		idx := rr.prefetch
 		found := false
@@ -536,6 +677,21 @@ func (rr *RangeReader) prefetchLoop() {
 				break
 			}
 			idx++
+		}
+		if !found && whole {
+			backLimit := rr.prefetch - 1
+			if backLimit > limit {
+				backLimit = limit
+			}
+			for b := int64(0); b <= backLimit; b++ {
+				_, have := rr.haveChunk[b]
+				_, busy := rr.inFlight[b]
+				if !have && !busy {
+					idx = b
+					found = true
+					break
+				}
+			}
 		}
 		if !found {
 			if idx > limit {

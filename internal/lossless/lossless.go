@@ -31,6 +31,8 @@ const (
 	minScore         = 85
 	searchLimit      = 6
 	maxMatchCache    = 64
+	noMatchTTL       = 30 * time.Minute
+	maxNoMatchCache  = 256
 )
 
 var (
@@ -56,10 +58,11 @@ type Client struct {
 	enabled    bool
 	session    string
 	expiresAt  time.Time
-	lastStatus string
-	matchCache map[string]string
-	onRejected func()
-	onStatus   func(string)
+	lastStatus   string
+	matchCache   map[string]string
+	noMatchCache map[string]time.Time
+	onRejected   func()
+	onStatus     func(string)
 }
 
 func NewClient(hc *http.Client) *Client {
@@ -67,12 +70,13 @@ func NewClient(hc *http.Client) *Client {
 		hc = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &Client{
-		hc:         hc,
-		catalogURL: defaultCatalogURL,
-		apiRoot:    defaultAPIRoot,
-		sessionURL: defaultSessionURL,
-		now:        time.Now,
-		matchCache: make(map[string]string),
+		hc:           hc,
+		catalogURL:   defaultCatalogURL,
+		apiRoot:      defaultAPIRoot,
+		sessionURL:   defaultSessionURL,
+		now:          time.Now,
+		matchCache:   make(map[string]string),
+		noMatchCache: make(map[string]time.Time),
 	}
 }
 
@@ -125,6 +129,30 @@ func (c *Client) LastStatus() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.lastStatus
+}
+
+// Enabled reports whether the user has Prefer Lossless enabled regardless of session state.
+func (c *Client) Enabled() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.enabled
+}
+
+// MarkUnavailable remembers a track ID as unavailable on Monochrome for noMatchTTL.
+func (c *Client) MarkUnavailable(trackID string) {
+	id := strings.TrimSpace(trackID)
+	if c == nil || id == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.noMatchCache == nil || len(c.noMatchCache) >= maxNoMatchCache {
+		c.noMatchCache = make(map[string]time.Time, maxNoMatchCache/4)
+	}
+	c.noMatchCache[id] = c.now()
+	c.mu.Unlock()
 }
 
 // HasSession reports whether a non-expired session token is configured regardless of Enabled.
@@ -239,7 +267,11 @@ func (c *Client) ResolveStreamWithFailed(ctx context.Context, track domain.Track
 	}
 	c.mu.RLock()
 	matchID := c.matchCache[track.ID]
+	noMatchAt, hasNoMatch := c.noMatchCache[track.ID]
 	c.mu.RUnlock()
+	if matchID == "" && attempt == 0 && hasNoMatch && c.now().Sub(noMatchAt) < noMatchTTL {
+		return nil, ErrNoMatch
+	}
 	if matchID == "" {
 		query := searchQueryForTrack(track)
 		candidates, err := c.searchTracks(ctx, query, searchLimit)
@@ -251,6 +283,7 @@ func (c *Client) ResolveStreamWithFailed(ctx context.Context, track domain.Track
 		}
 		match := findTrackMatch(candidates, track)
 		if match == nil {
+			c.MarkUnavailable(track.ID)
 			c.SetLastStatus(fmt.Sprintf("No Monochrome match for %q — using YouTube Music", track.Title))
 			return nil, ErrNoMatch
 		}

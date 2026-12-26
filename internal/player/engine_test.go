@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -1709,11 +1711,12 @@ func TestEngineUsesLosslessStreamWhenAvailable(t *testing.T) {
 }
 
 type fakeLosslessAttemptResolver struct {
-	available   bool
-	invalidated bool
-	mu          sync.Mutex
-	attempts    []int
-	status      []string
+	available         bool
+	invalidated       bool
+	mu                sync.Mutex
+	attempts          []int
+	status            []string
+	markedUnavailable []string
 }
 
 func (f *fakeLosslessAttemptResolver) Available() bool { return f.available }
@@ -1735,6 +1738,12 @@ func (f *fakeLosslessAttemptResolver) ResolveStreamAttempt(_ context.Context, _ 
 
 func (f *fakeLosslessAttemptResolver) InvalidateSession() { f.invalidated = true }
 
+func (f *fakeLosslessAttemptResolver) MarkUnavailable(trackID string) {
+	f.mu.Lock()
+	f.markedUnavailable = append(f.markedUnavailable, trackID)
+	f.mu.Unlock()
+}
+
 func (f *fakeLosslessAttemptResolver) SetLastStatus(msg string) {
 	f.mu.Lock()
 	f.status = append(f.status, msg)
@@ -1742,7 +1751,7 @@ func (f *fakeLosslessAttemptResolver) SetLastStatus(msg string) {
 }
 
 func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
-	// 502 on attempt 0 -> retry Monochrome with n=1 -> n=2 -> fallback to YouTube Music with fresh retry budget.
+	// Initial startup: 502 on attempt 0 -> retry Monochrome once with n=1 -> fallback to YouTube Music.
 	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
 	defer eng.Close()
 	eng.loadRetryDelay = 0
@@ -1765,7 +1774,7 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	gen := eng.nextGenLocked()
 	eng.mu.Unlock()
 
-	if !eng.retryOrFallbackLossless(gen, track, 0, excluded, 0, "", &HTTPStatusError{StatusCode: http.StatusBadGateway}) {
+	if !eng.retryOrFallbackLosslessMode(gen, track, 0, excluded, 0, "", &HTTPStatusError{StatusCode: http.StatusBadGateway}, false, nil) {
 		t.Fatal("expected failover reload scheduled on 502")
 	}
 	snap := waitForLoadError(t, eng)
@@ -1775,8 +1784,8 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	fake.mu.Lock()
 	gotAttempts := slices.Clone(fake.attempts)
 	fake.mu.Unlock()
-	if !slices.Equal(gotAttempts, []int{1, 2}) {
-		t.Fatalf("observed follow-up attempts = %v, want [1 2]", gotAttempts)
+	if !slices.Equal(gotAttempts, []int{1}) {
+		t.Fatalf("observed follow-up attempts = %v, want [1]", gotAttempts)
 	}
 	if ytCalls.Load() != 1 {
 		t.Fatalf("ytCalls = %d, want 1", ytCalls.Load())
@@ -1788,7 +1797,7 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	eng.mu.Lock()
 	gen = eng.nextGenLocked()
 	eng.mu.Unlock()
-	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, "", &HTTPStatusError{StatusCode: http.StatusUnauthorized}) {
+	if !eng.retryOrFallbackLosslessMode(gen, track, 0, map[string]bool{}, 0, "", &HTTPStatusError{StatusCode: http.StatusUnauthorized}, false, nil) {
 		t.Fatal("expected reload scheduled on 401")
 	}
 	waitForLoadError(t, eng)
@@ -1802,13 +1811,13 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 		t.Fatalf("expected no Monochrome retry after 401, got attempts=%v", fake401.attempts)
 	}
 
-	// Verify 404 skips Monochrome retries and falls straight to YouTube without invalidating session.
+	// Verify 404 skips Monochrome retries, marks track unavailable, and does not invalidate session.
 	fake404 := &fakeLosslessAttemptResolver{available: true}
 	eng.SetLossless(fake404)
 	eng.mu.Lock()
 	gen = eng.nextGenLocked()
 	eng.mu.Unlock()
-	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, "", &HTTPStatusError{StatusCode: http.StatusNotFound}) {
+	if !eng.retryOrFallbackLosslessMode(gen, track, 0, map[string]bool{}, 0, "", &HTTPStatusError{StatusCode: http.StatusNotFound}, false, nil) {
 		t.Fatal("expected reload scheduled on 404")
 	}
 	waitForLoadError(t, eng)
@@ -1817,9 +1826,13 @@ func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
 	}
 	fake404.mu.Lock()
 	n404 := len(fake404.attempts)
+	marked := slices.Clone(fake404.markedUnavailable)
 	fake404.mu.Unlock()
 	if n404 != 0 {
 		t.Fatalf("expected no Monochrome retry after 404, got attempts=%v", fake404.attempts)
+	}
+	if !slices.Equal(marked, []string{"yt-f1"}) {
+		t.Fatalf("markedUnavailable = %v, want [yt-f1]", marked)
 	}
 }
 
@@ -2161,5 +2174,335 @@ func TestEngineLosslessMidStreamRecoveryPreservesPositionAndFailedSource(t *test
 	waitForLoadError(t, eng)
 	if seenPos != 42*time.Second {
 		t.Fatalf("expected resume position 42s preserved during buffering, got %v", seenPos)
+	}
+}
+
+func TestRangeReaderBufferWholeAndSaveOnComplete(t *testing.T) {
+	const chunk = 128 * 1024
+	const total = 4 * chunk
+	payload := make([]byte, total)
+	for i := range payload {
+		payload[i] = byte((i*29 + 11) % 251)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rng := r.Header.Get("Range")
+		parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+		start, _ := strconv.ParseInt(parts[0], 10, 64)
+		end, _ := strconv.ParseInt(parts[1], 10, 64)
+		if end >= total {
+			end = total - 1
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(payload[start : end+1])
+	}))
+	defer srv.Close()
+
+	cl := int64(total)
+	stream := &extraction.ExtractedStream{
+		AudioURL:            srv.URL + "/audio",
+		ContentLengthBytes:  &cl,
+		RangeChunkSizeBytes: chunk,
+	}
+	rr, err := newRangeReaderWithOptions(context.Background(), srv.Client(), stream, rangeReaderOptions{
+		allowURL:    func(string) bool { return true },
+		bufferWhole: true,
+	})
+	if err != nil {
+		t.Fatalf("newRangeReaderWithOptions: %v", err)
+	}
+	defer rr.Close()
+
+	savedCh := make(chan []byte, 1)
+	rr.EnableSaveOnComplete(func(r io.Reader, size int64) {
+		data, rErr := io.ReadAll(r)
+		if rErr != nil {
+			t.Errorf("save reader error: %v", rErr)
+			return
+		}
+		if size != total {
+			t.Errorf("save size = %d, want %d", size, total)
+		}
+		savedCh <- data
+	})
+
+	// Jump to chunk 3 so chunks 1 and 2 must be backfilled by bufferWhole prefetchLoop.
+	tail := make([]byte, 32)
+	if _, err := rr.ReadAt(tail, 3*chunk); err != nil {
+		t.Fatalf("ReadAt tail chunk: %v", err)
+	}
+	if !bytes.Equal(tail, payload[3*chunk:3*chunk+32]) {
+		t.Fatal("tail chunk mismatch")
+	}
+
+	select {
+	case saved := <-savedCh:
+		if !bytes.Equal(saved, payload) {
+			t.Fatalf("saved bytes mismatch: got %d, want %d", len(saved), len(payload))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for bufferWhole EnableSaveOnComplete callback")
+	}
+	if !rr.IsFullyBuffered() {
+		t.Fatal("expected IsFullyBuffered() = true")
+	}
+}
+
+func TestLosslessAudioCacheOpenPutPruneAndEngineReplay(t *testing.T) {
+	dir := t.TempDir()
+	lc := NewLosslessAudioCache(dir)
+	if lc == nil {
+		t.Fatal("NewLosslessAudioCache returned nil")
+	}
+
+	wav := makePCMWAV(48000, 2, 16, 4800) // 0.1s valid WAV
+	if err := lc.PutFromReader("trk-1", bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("PutFromReader: %v", err)
+	}
+	if !lc.Has("trk-1") {
+		t.Fatal("expected Has(trk-1) = true")
+	}
+	f, ok := lc.Open("trk-1")
+	if !ok {
+		t.Fatal("expected Open(trk-1) = true")
+	}
+	got, err := io.ReadAll(f)
+	_ = f.Close()
+	if err != nil || !bytes.Equal(got, wav) {
+		t.Fatalf("cached file mismatch: err=%v len=%d want=%d", err, len(got), len(wav))
+	}
+
+	// Verify Engine plays cached lossless track directly from disk with 0 network calls.
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.SetLosslessCacheDir(dir)
+
+	fake := &fakeLosslessResolver{available: true, err: errors.New("should not resolve")}
+	eng.SetLossless(fake)
+	var ytCalls atomic.Int32
+	eng.resolveStream = func(context.Context, string, map[string]bool) (*extraction.ExtractedStream, error) {
+		ytCalls.Add(1)
+		return nil, errors.New("should not call youtube")
+	}
+
+	eng.PlayTrack(domain.Track{ID: "trk-1", Title: "Cached Song"}, false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := eng.Snapshot()
+		if !snap.Buffering && snap.Quality.Valid() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if fake.calls != 0 || ytCalls.Load() != 0 {
+		t.Fatalf("expected 0 network resolves on cache hit, got lossless=%d yt=%d", fake.calls, ytCalls.Load())
+	}
+	if q := eng.Snapshot().Quality; q.Source != "Monochrome" || !q.Lossless {
+		t.Fatalf("expected cached lossless quality, got %+v", q)
+	}
+
+	// Verify LRU pruning removes oldest files when total exceeds maxBytes.
+	pruneDir := t.TempDir()
+	pc := NewLosslessAudioCache(pruneDir)
+	pc.maxBytes = 250
+	for i, name := range []string{"old.audio", "mid.audio", "new.audio"} {
+		p := filepath.Join(pruneDir, name)
+		if err := os.WriteFile(p, make([]byte, 100), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		mt := time.Now().Add(time.Duration(i-3) * time.Hour)
+		_ = os.Chtimes(p, mt, mt)
+	}
+	pc.Prune()
+	if _, err := os.Stat(filepath.Join(pruneDir, "old.audio")); !os.IsNotExist(err) {
+		t.Fatal("expected old.audio evicted by Prune")
+	}
+	if _, err := os.Stat(filepath.Join(pruneDir, "new.audio")); err != nil {
+		t.Fatal("expected new.audio retained by Prune")
+	}
+
+	// ClearLosslessCache deletes stored files once the active player releases its Windows file handle.
+	eng.mu.Lock()
+	eng.stopActiveLocked()
+	eng.mu.Unlock()
+	eng.ClearLosslessCache()
+	if lc.Has("trk-1") {
+		t.Fatal("expected trk-1 removed after ClearLosslessCache")
+	}
+}
+
+type slowLosslessResolver struct {
+	available bool
+	delay     time.Duration
+	calls     atomic.Int32
+}
+
+func (s *slowLosslessResolver) Available() bool { return s.available }
+
+func (s *slowLosslessResolver) ResolveStream(ctx context.Context, _ domain.Track) (*extraction.ExtractedStream, error) {
+	s.calls.Add(1)
+	select {
+	case <-time.After(s.delay):
+		return nil, lossless.ErrNoMatch
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *slowLosslessResolver) InvalidateSession() {}
+
+func TestEngineFastLosslessFallbackWithSpeculativeYouTube(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.loadRetryDelay = 0
+	eng.losslessResolveTO = 120 * time.Millisecond
+	eng.ytFallbackDelay = 20 * time.Millisecond
+
+	slow := &slowLosslessResolver{available: true, delay: 2 * time.Second}
+	eng.SetLossless(slow)
+
+	ytStarted := make(chan struct{}, 1)
+	eng.resolveStream = func(_ context.Context, _ string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		select {
+		case ytStarted <- struct{}{}:
+		default:
+		}
+		if !excluded[lossless.ProfileID] {
+			t.Errorf("expected lossless excluded on speculative YouTube resolve")
+		}
+		time.Sleep(60 * time.Millisecond)
+		return nil, &extraction.StreamResolveError{Reason: extraction.ReasonUnavailable, Message: "fast-yt-fallback"}
+	}
+
+	start := time.Now()
+	eng.PlayTrack(domain.Track{ID: "yt-fast", Title: "Slow Monochrome"}, false)
+	select {
+	case <-ytStarted:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("expected speculative YouTube resolve to start before Monochrome timeout")
+	}
+	snap := waitForLoadError(t, eng)
+	elapsed := time.Since(start)
+	if !strings.Contains(snap.Error, "fast-yt-fallback") {
+		t.Fatalf("unexpected error: %q", snap.Error)
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("fallback took too long: %v (expected < 500ms with 120ms Monochrome timeout and parallel YT)", elapsed)
+	}
+}
+
+type trackingReadSeekCloser struct {
+	*bytes.Reader
+	closed atomic.Bool
+}
+
+func (t *trackingReadSeekCloser) Close() error {
+	t.closed.Store(true)
+	return nil
+}
+
+func TestEnginePreloadsNextQueueTrackAndCancelsOnReorder(t *testing.T) {
+	dir := t.TempDir()
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.SetLosslessCacheDir(dir)
+	eng.SetLossless(&fakeLosslessResolver{available: true, err: lossless.ErrNoMatch})
+	eng.preloadDelay = 20 * time.Millisecond
+
+	// Seed track 1 in lossless cache so PlayTracks starts playback cleanly and schedules preload for t2.
+	wav := makePCMWAV(48000, 2, 16, 4800)
+	if err := eng.losslessCache.PutFromReader("p1", bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("PutFromReader p1: %v", err)
+	}
+
+	preloadedTrack2 := make(chan struct{}, 1)
+	eng.resolveStream = func(_ context.Context, videoID string, _ map[string]bool) (*extraction.ExtractedStream, error) {
+		if videoID == "p2" {
+			select {
+			case preloadedTrack2 <- struct{}{}:
+			default:
+			}
+		}
+		return nil, &extraction.StreamResolveError{Reason: extraction.ReasonUnavailable, Message: "preload-probe"}
+	}
+
+	t1 := domain.Track{ID: "p1", Title: "First"}
+	t2 := domain.Track{ID: "p2", Title: "Second"}
+	t3 := domain.Track{ID: "p3", Title: "Third"}
+	eng.PlayTracks([]domain.Track{t1, t2, t3}, 0, false)
+
+	select {
+	case <-preloadedTrack2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Engine to start preloading next track p2 after p1 started")
+	}
+
+	// Reordering upcoming tracks discards stale preload for p2 and closes its reader.
+	staleReader := &trackingReadSeekCloser{Reader: bytes.NewReader(wav)}
+	staleCtx, staleCancel := context.WithCancel(context.Background())
+	staleDone := make(chan struct{})
+	close(staleDone)
+	eng.mu.Lock()
+	eng.preload = &preloadedTrack{
+		trackID:   "p2",
+		cancel:    staleCancel,
+		done:      staleDone,
+		reader:    staleReader,
+		closer:    staleReader,
+		createdAt: time.Now(),
+	}
+	eng.mu.Unlock()
+	_ = staleCtx
+
+	eng.MoveUpcoming([]int{1}, 0) // moves p3 before p2
+	if !staleReader.closed.Load() {
+		t.Fatal("expected MoveUpcoming to discard and close stale preload for p2")
+	}
+
+	// Seed a ready preload for p3 and verify Next() reuses it with 0 extra resolve calls.
+	var resolveCalls atomic.Int32
+	eng.resolveStream = func(_ context.Context, _ string, _ map[string]bool) (*extraction.ExtractedStream, error) {
+		resolveCalls.Add(1)
+		return nil, &extraction.StreamResolveError{Reason: extraction.ReasonUnavailable, Message: "unexpected-resolve"}
+	}
+	goodReader := &trackingReadSeekCloser{Reader: bytes.NewReader(wav)}
+	goodDone := make(chan struct{})
+	close(goodDone)
+	_, goodCancel := context.WithCancel(context.Background())
+	eng.mu.Lock()
+	if eng.preloadTimer != nil {
+		eng.preloadTimer.Stop()
+		eng.preloadTimer = nil
+	}
+	eng.preload = &preloadedTrack{
+		trackID: "p3",
+		cancel:  goodCancel,
+		done:    goodDone,
+		stream: &extraction.ExtractedStream{
+			VideoID:    "p3",
+			MimeType:   "audio/wav",
+			ProfileID:  "WAV_TEST",
+			ClientName: "test",
+		},
+		reader:    goodReader,
+		closer:    goodReader,
+		createdAt: time.Now(),
+	}
+	eng.mu.Unlock()
+
+	eng.Next()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := eng.Snapshot()
+		if snap.Current != nil && snap.Current.ID == "p3" && !snap.Buffering && snap.Quality.Valid() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := eng.Snapshot(); got.Current == nil || got.Current.ID != "p3" || !got.Quality.Valid() {
+		t.Fatalf("expected Next() to play preloaded p3, got current=%+v quality=%+v err=%q", got.Current, got.Quality, got.Error)
+	}
+	if resolveCalls.Load() != 0 {
+		t.Fatalf("expected 0 resolve calls when reusing preloaded p3, got %d", resolveCalls.Load())
 	}
 }

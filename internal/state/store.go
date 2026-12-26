@@ -121,6 +121,7 @@ type Store struct {
 	discordRPC          *discord.Client
 	scrobbler           *scrobble.Manager
 	spotifyClient       *spotify.Client
+	spotifyMatchCache   *spotify.MatchCache
 	spotifyToken        spotify.TokenInfo
 	spotifyClientToken  string
 	spotifyLoginCancel  func()
@@ -253,6 +254,7 @@ type Store struct {
 	LyricsProviderOrder    *ui.Signal[[]string]
 	ArtworkCacheBytes      *ui.Signal[int64]
 	LyricsCacheBytes       *ui.Signal[int64]
+	LosslessCacheBytes     *ui.Signal[int64]
 
 	// Integrations & Spotify
 	IntegrationsStatus       *ui.Signal[string]
@@ -350,8 +352,9 @@ func NewStore(
 		amLyricsFetcher:  amlyrics.NewFetcher(amlyrics.FetcherConfig{CacheDir: cache.DefaultDir("lyrics"), ProviderOrder: initial.LyricsProviderOrder}),
 
 		integCfg:         defaultInteg,
-		spotifyClient:    &spotify.Client{},
-		spotifyHarvestFn: spotify.HarvestSpotifyToken,
+		spotifyClient:     &spotify.Client{},
+		spotifyMatchCache: spotify.NewMatchCache(cache.DefaultDir("spotify-matches")),
+		spotifyHarvestFn:  spotify.HarvestSpotifyToken,
 		spotifyLoginFn:   spotify.OpenSpotifyLogin,
 		spotifyCookieFn:  auth.ReadBrowserSpotifyCookie,
 		losslessClient:   lossless.NewClient(nil),
@@ -474,6 +477,7 @@ func NewStore(
 		LyricsProviderOrder:    ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
 		ArtworkCacheBytes:      ui.NewSignal(int64(0)),
 		LyricsCacheBytes:       ui.NewSignal(int64(0)),
+		LosslessCacheBytes:     ui.NewSignal(int64(0)),
 
 		IntegrationsStatus:       ui.NewSignal(""),
 		IntegrationsErr:          ui.NewSignal(""),

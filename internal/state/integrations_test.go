@@ -152,9 +152,12 @@ func TestPlaySpotifyTrackMatchesAndPlaysSelectedTrack(t *testing.T) {
 	defer eng.Close()
 	st := NewStore(nil, eng, nil, lib, domain.LibrarySnapshot{})
 	st.SetPoster(func(fn func()) { fn() }, func(string) {})
+	st.SetSpotifyMatchCache(spotify.NewMatchCache(t.TempDir()))
 
 	var queried string
+	var searchCalls int
 	st.spotifySearchFn = func(_ context.Context, query string) ([]domain.Track, error) {
+		searchCalls++
 		queried = query
 		if query == "Dreams Fleetwood Mac" {
 			return []domain.Track{{
@@ -173,16 +176,20 @@ func TestPlaySpotifyTrackMatchesAndPlaysSelectedTrack(t *testing.T) {
 		},
 	})
 
-	st.PlaySpotifyTrack(1)
-	deadline := time.Now().Add(2 * time.Second)
-	var snap player.Snapshot
-	for {
-		snap = eng.Snapshot()
-		if snap.Current != nil || time.Now().After(deadline) {
-			break
+	waitPlay := func() player.Snapshot {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			snap := eng.Snapshot()
+			if snap.Current != nil || time.Now().After(deadline) {
+				return snap
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
+
+	st.PlaySpotifyTrack(1)
+	snap := waitPlay()
 	if snap.Current == nil || snap.Current.ID != "yt-dreams" {
 		t.Fatalf("current track = %+v, want matched yt-dreams", snap.Current)
 	}
@@ -192,8 +199,21 @@ func TestPlaySpotifyTrackMatchesAndPlaysSelectedTrack(t *testing.T) {
 	if queried != "Dreams Fleetwood Mac" {
 		t.Fatalf("search query = %q, want selected track title and artist", queried)
 	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls after first play = %d, want 1", searchCalls)
+	}
 	if st.SpotifyImportBusy.Peek() || st.SpotifyImportProgress.Peek() != "" {
 		t.Fatalf("Spotify matching state not cleared: busy=%v progress=%q", st.SpotifyImportBusy.Peek(), st.SpotifyImportProgress.Peek())
+	}
+
+	// Second play of the same Spotify track must hit MatchCache without re-searching.
+	st.PlaySpotifyTrack(1)
+	deadline := time.Now().Add(2 * time.Second)
+	for st.SpotifyImportBusy.Peek() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls after cached replay = %d, want 1", searchCalls)
 	}
 }
 

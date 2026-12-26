@@ -376,3 +376,47 @@ func TestClientCreateSessionRejectsEmptySession(t *testing.T) {
 		t.Fatal("empty session response must not make client available")
 	}
 }
+
+func TestClientEnabledNoMatchCacheAndMarkUnavailable(t *testing.T) {
+	var searchCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		searchCalls++
+		_ = json.NewEncoder(w).Encode(map[string]any{"tracks": []any{}})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.Client())
+	client.catalogURL = srv.URL + "/catalog"
+	client.apiRoot = srv.URL
+	client.Configure(true, "sess-1", time.Now().Add(time.Hour))
+	if !client.Enabled() {
+		t.Fatal("expected Enabled() = true")
+	}
+
+	missTrack := domain.Track{ID: "yt-miss", Title: "Obscure Track", Artists: []domain.ArtistRef{{Name: "Nobody"}}}
+	if _, err := client.ResolveStream(context.Background(), missTrack); !errors.Is(err, ErrNoMatch) {
+		t.Fatalf("first miss err = %v, want ErrNoMatch", err)
+	}
+	if _, err := client.ResolveStream(context.Background(), missTrack); !errors.Is(err, ErrNoMatch) {
+		t.Fatalf("second miss err = %v, want ErrNoMatch", err)
+	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls = %d, want 1 (noMatchCache hit)", searchCalls)
+	}
+
+	// MarkUnavailable skips catalog search immediately for attempt 0.
+	unavailTrack := domain.Track{ID: "yt-404", Title: "Missing Track", Artists: []domain.ArtistRef{{Name: "Artist"}}}
+	client.MarkUnavailable(unavailTrack.ID)
+	if _, err := client.ResolveStream(context.Background(), unavailTrack); !errors.Is(err, ErrNoMatch) {
+		t.Fatalf("marked unavailable err = %v, want ErrNoMatch", err)
+	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls after MarkUnavailable = %d, want 1", searchCalls)
+	}
+
+	// Disabling sets Enabled() = false.
+	client.Configure(false, "sess-1", time.Now().Add(time.Hour))
+	if client.Enabled() {
+		t.Fatal("expected Enabled() = false after Configure(false, ...)")
+	}
+}
