@@ -2,6 +2,7 @@ package storage
 
 import (
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -118,5 +119,67 @@ func TestStoreCloseWaitsForPendingWrite(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	if loaded := NewStore(path).Load(); loaded.Volume != 0.33 {
 		t.Fatalf("SaveAsync after Close wrote to disk: %+v", loaded)
+	}
+}
+
+func TestStoreUnshuffledOrderRoundTripAndNormalization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	st := NewStore(path)
+
+	q := []domain.Track{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}}
+	order := []int{0, 2, 3, 1}
+	if err := st.SaveSync(domain.LibrarySnapshot{
+		Queue:           q,
+		QueueIndex:      1,
+		Shuffle:         true,
+		UnshuffledOrder: order,
+	}); err != nil {
+		t.Fatalf("SaveSync valid shuffled order: %v", err)
+	}
+	loaded := NewStore(path).Load()
+	if !slices.Equal(loaded.UnshuffledOrder, order) {
+		t.Fatalf("UnshuffledOrder round-trip = %v, want %v", loaded.UnshuffledOrder, order)
+	}
+	order[0] = 99
+	if loaded.UnshuffledOrder[0] != 0 {
+		t.Fatalf("expected cloned UnshuffledOrder, got %v", loaded.UnshuffledOrder)
+	}
+
+	// Cleared when Shuffle is false.
+	if err := st.SaveSync(domain.LibrarySnapshot{
+		Queue:           q,
+		Shuffle:         false,
+		UnshuffledOrder: []int{0, 1, 2, 3},
+	}); err != nil {
+		t.Fatalf("SaveSync shuffle=false: %v", err)
+	}
+	if got := NewStore(path).Load().UnshuffledOrder; got != nil {
+		t.Fatalf("expected UnshuffledOrder cleared when Shuffle=false, got %v", got)
+	}
+
+	// Cleared when queue is empty.
+	if err := st.SaveSync(domain.LibrarySnapshot{
+		Queue:           nil,
+		Shuffle:         true,
+		UnshuffledOrder: []int{0, 1},
+	}); err != nil {
+		t.Fatalf("SaveSync empty queue: %v", err)
+	}
+	if got := NewStore(path).Load().UnshuffledOrder; got != nil {
+		t.Fatalf("expected UnshuffledOrder cleared for empty queue, got %v", got)
+	}
+
+	// Cleared when permutation is wrong length, out of bounds, or has duplicates.
+	for _, bad := range [][]int{{0, 1}, {0, 1, 2, 4}, {0, 1, 1, 3}, {-1, 0, 1, 2}} {
+		if err := st.SaveSync(domain.LibrarySnapshot{
+			Queue:           q,
+			Shuffle:         true,
+			UnshuffledOrder: bad,
+		}); err != nil {
+			t.Fatalf("SaveSync bad order %v: %v", bad, err)
+		}
+		if got := NewStore(path).Load().UnshuffledOrder; got != nil {
+			t.Fatalf("expected invalid UnshuffledOrder %v cleared, got %v", bad, got)
+		}
 	}
 }

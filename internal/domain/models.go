@@ -254,6 +254,7 @@ type LibrarySnapshot struct {
 	RecentSearches         []string   `json:"recentSearches"`
 	Queue                  []Track    `json:"queue,omitempty"`
 	QueueIndex             int        `json:"queueIndex,omitempty"`
+	UnshuffledOrder        []int      `json:"unshuffledOrder,omitempty"`
 	PlaybackPositionMs     int64      `json:"playbackPositionMs,omitempty"`
 	Volume                 float64    `json:"volume"`
 	Shuffle                bool       `json:"shuffle"`

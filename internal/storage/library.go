@@ -169,6 +169,7 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	if len(out.Queue) == 0 {
 		out.QueueIndex = 0
 		out.PlaybackPositionMs = 0
+		out.UnshuffledOrder = nil
 	} else {
 		if out.QueueIndex < 0 {
 			out.QueueIndex = 0
@@ -177,6 +178,9 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 		}
 		if out.PlaybackPositionMs < 0 {
 			out.PlaybackPositionMs = 0
+		}
+		if !out.Shuffle || !isValidPermutation(out.UnshuffledOrder, len(out.Queue)) {
+			out.UnshuffledOrder = nil
 		}
 	}
 	if out.Volume < 0 || out.Volume > 1 {
@@ -205,11 +209,29 @@ func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 		out.Queue = make([]domain.Track, len(in.Queue))
 		copy(out.Queue, in.Queue)
 	}
+	if in.UnshuffledOrder != nil {
+		out.UnshuffledOrder = make([]int, len(in.UnshuffledOrder))
+		copy(out.UnshuffledOrder, in.UnshuffledOrder)
+	}
 	if in.LyricsProviderOrder != nil {
 		out.LyricsProviderOrder = make([]string, len(in.LyricsProviderOrder))
 		copy(out.LyricsProviderOrder, in.LyricsProviderOrder)
 	}
 	return out
+}
+
+func isValidPermutation(order []int, n int) bool {
+	if n <= 0 || len(order) != n {
+		return false
+	}
+	seen := make([]bool, n)
+	for _, idx := range order {
+		if idx < 0 || idx >= n || seen[idx] {
+			return false
+		}
+		seen[idx] = true
+	}
+	return true
 }
 
 func writeAtomic(path string, snap domain.LibrarySnapshot) error {

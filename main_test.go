@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -1617,6 +1618,283 @@ func TestSurfacesDoNotClickThrough(t *testing.T) {
 	}
 	if st.Route.Peek().Kind != domain.RouteHome {
 		t.Fatalf("expected outside click dismissing Audio Quality popover to be swallowed, got route %+v", st.Route.Peek())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestQueueDragReorderAndShuffleUI(t *testing.T) {
+	dir := t.TempDir()
+	lib := storage.NewStore(filepath.Join(dir, "library.json"))
+	t.Cleanup(lib.Close)
+	snap := domain.LibrarySnapshot{Volume: 0.75}
+	eng := player.NewEngine(nil, nil, snap)
+	st := state.NewStore(nil, eng, nil, lib, snap)
+	t.Cleanup(eng.Close)
+
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.Advance(32 * time.Millisecond)
+
+	tracks := []domain.Track{
+		{ID: "q1", Title: "Queue Song One"},
+		{ID: "q2", Title: "Queue Song Two"},
+		{ID: "q3", Title: "Queue Song Three"},
+		{ID: "q4", Title: "Queue Song Four"},
+		{ID: "q5", Title: "Queue Song Five"},
+	}
+	eng.PlayTracks(tracks, 0, false)
+	tt.Advance(32 * time.Millisecond)
+
+	if err := tt.Click("Up Next"); err != nil {
+		t.Fatalf("click Up Next: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+
+	queueIDs := func() []string {
+		q := st.Queue.Peek()
+		out := make([]string, len(q))
+		for i, tr := range q {
+			out[i] = tr.ID
+		}
+		return out
+	}
+
+	// Clicking the drag handle alone must not jump to that track.
+	if err := tt.Click("Reorder Queue Song Three"); err != nil {
+		t.Fatalf("click drag handle: %v", err)
+	}
+	tt.Advance(64 * time.Millisecond)
+	if cur := st.CurrentTrack.Peek(); cur == nil || cur.ID != "q1" {
+		t.Fatalf("clicking drag handle unexpectedly changed active track to %+v", cur)
+	}
+
+	// Drag Queue Song Four's grip handle above Queue Song Two.
+	h4, ok := tt.Find("Reorder Queue Song Four")
+	if !ok {
+		t.Fatalf("missing drag handle for Queue Song Four; texts=%q", tt.Texts())
+	}
+	h2, ok := tt.Find("Reorder Queue Song Two")
+	if !ok {
+		t.Fatalf("missing drag handle for Queue Song Two; texts=%q", tt.Texts())
+	}
+	from := h4.Center()
+	to := ui.Point{X: h2.Center().X, Y: h2.Y + 2}
+	tt.Press(from, 0)
+	tt.MoveTo(ui.Point{X: from.X, Y: from.Y - 12})
+	tt.MoveTo(to)
+	tt.Release(to)
+	tt.Advance(320 * time.Millisecond)
+
+	wantReordered := []string{"q1", "q4", "q2", "q3", "q5"}
+	if got := queueIDs(); !slices.Equal(got, wantReordered) {
+		t.Fatalf("queue after Inspector drag = %v, want %v", got, wantReordered)
+	}
+
+	// Shuffle ON reorders upcoming tracks in UI; advancing once and turning Shuffle OFF
+	// keeps played tracks in place and restores unplayed tracks to wantReordered.
+	if err := tt.Click("Shuffle"); err != nil {
+		t.Fatalf("click Shuffle ON: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if !st.Shuffle.Peek() {
+		t.Fatal("expected Shuffle enabled")
+	}
+	shufIDs := queueIDs()
+	if slices.Equal(shufIDs[1:], wantReordered[1:]) {
+		t.Fatalf("expected shuffled upcoming order different from %v, got %v", wantReordered[1:], shufIDs[1:])
+	}
+
+	if err := tt.Click("Next Track"); err != nil {
+		t.Fatalf("click Next Track: %v", err)
+	}
+	tt.Advance(64 * time.Millisecond)
+	playedPrefix := queueIDs()[:2]
+	playedSet := map[string]bool{playedPrefix[0]: true, playedPrefix[1]: true}
+
+	if err := tt.Click("Shuffle"); err != nil {
+		t.Fatalf("click Shuffle OFF: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if st.Shuffle.Peek() {
+		t.Fatal("expected Shuffle disabled")
+	}
+	afterUnshuf := queueIDs()
+	if !slices.Equal(afterUnshuf[:2], playedPrefix) {
+		t.Fatalf("played prefix changed on unshuffle: got %v want %v", afterUnshuf[:2], playedPrefix)
+	}
+	var wantRem []string
+	for _, id := range wantReordered {
+		if !playedSet[id] {
+			wantRem = append(wantRem, id)
+		}
+	}
+	if !slices.Equal(afterUnshuf[2:], wantRem) {
+		t.Fatalf("unshuffled remaining = %v, want %v", afterUnshuf[2:], wantRem)
+	}
+
+	// Close Inspector, open Full View Up Next, and drag the last remaining track above the first remaining track.
+	st.ToggleInspectorTab(0)
+	tt.Advance(250 * time.Millisecond)
+	st.OpenFullView(1)
+	tt.Advance(350 * time.Millisecond)
+	beforeFV := st.Queue.Peek()
+	firstUpTitle := beforeFV[2].Title
+	lastUpTitle := beforeFV[len(beforeFV)-1].Title
+	fvLast, ok := tt.Find("Full View Reorder " + lastUpTitle)
+	if !ok {
+		t.Fatalf("missing Full View drag handle for %q; texts=%q", lastUpTitle, tt.Texts())
+	}
+	fvFirst, ok := tt.Find("Full View Reorder " + firstUpTitle)
+	if !ok {
+		t.Fatalf("missing Full View drag handle for %q; texts=%q", firstUpTitle, tt.Texts())
+	}
+	fvFrom := fvLast.Center()
+	fvTo := ui.Point{X: fvFirst.Center().X, Y: fvFirst.Y + 2}
+	tt.Press(fvFrom, 0)
+	tt.MoveTo(ui.Point{X: fvFrom.X, Y: fvFrom.Y - 12})
+	tt.MoveTo(fvTo)
+	tt.Release(fvTo)
+	tt.Advance(320 * time.Millisecond)
+
+	afterFV := queueIDs()
+	if afterFV[2] != beforeFV[len(beforeFV)-1].ID {
+		t.Fatalf("expected Full View drag to move %s to first upcoming slot, got %v", beforeFV[len(beforeFV)-1].ID, afterFV)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestQueueShuffleLongListViewportAndRestartRestore(t *testing.T) {
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "library.json")
+	lib := storage.NewStore(libPath)
+	t.Cleanup(lib.Close)
+	snap := domain.LibrarySnapshot{Volume: 0.75}
+	eng := player.NewEngine(nil, nil, snap)
+	st := state.NewStore(nil, eng, nil, lib, snap)
+	t.Cleanup(eng.Close)
+
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.Advance(32 * time.Millisecond)
+
+	tracks := make([]domain.Track, 20)
+	for i := range tracks {
+		tracks[i] = domain.Track{
+			ID:    fmt.Sprintf("lt%02d", i+1),
+			Title: fmt.Sprintf("Long Track %02d", i+1),
+		}
+	}
+	eng.PlayTracks(tracks, 0, false)
+	st.OpenFullView(1)
+	tt.Advance(350 * time.Millisecond)
+
+	queueIDs := func(q []domain.Track) []string {
+		out := make([]string, len(q))
+		for i, tr := range q {
+			out[i] = tr.ID
+		}
+		return out
+	}
+
+	// Cycle Full View Shuffle ON/OFF 5 times on a scrollable 20-track queue:
+	// the true first upcoming row (Queue[1]) must stay visible near the top every time.
+	for i := range 5 {
+		wantShuf := i%2 == 0
+		if err := tt.Click("Full View Shuffle"); err != nil {
+			t.Fatalf("toggle %d click Full View Shuffle: %v", i, err)
+		}
+		tt.Advance(350 * time.Millisecond)
+		if got := st.Shuffle.Peek(); got != wantShuf {
+			t.Fatalf("toggle %d: Shuffle = %v, want %v", i, got, wantShuf)
+		}
+		q := st.Queue.Peek()
+		firstUpLabel := "Full View Reorder " + q[1].Title
+		rect, ok := tt.Find(firstUpLabel)
+		if !ok {
+			t.Fatalf("toggle %d (shuffle=%v): first upcoming row %q missing/scrolled out of view", i, wantShuf, firstUpLabel)
+		}
+		if rect.Y >= 320 {
+			t.Fatalf("toggle %d (shuffle=%v): first upcoming row %q scrolled down to Y=%.1f, want < 320", i, wantShuf, firstUpLabel, rect.Y)
+		}
+	}
+
+	// Shuffle is ON after 5 toggles. Click upcoming track at Queue[5]; skipped tracks must stay upcoming.
+	shufBefore := slices.Clone(st.Queue.Peek())
+	clicked := shufBefore[5]
+	skippedIDs := queueIDs(shufBefore[1:5])
+	hRect, ok := tt.Find("Full View Reorder " + clicked.Title)
+	if !ok {
+		t.Fatalf("missing row handle for clicked upcoming track %q", clicked.Title)
+	}
+	tt.ClickAt(ui.Point{X: hRect.X + hRect.W + 100, Y: hRect.Center().Y})
+	tt.Advance(320 * time.Millisecond)
+	if gotIdx := st.QueueIndex.Peek(); gotIdx != 1 {
+		t.Fatalf("after clicking shuffled upcoming track, QueueIndex = %d, want 1", gotIdx)
+	}
+	if cur := st.CurrentTrack.Peek(); cur == nil || cur.ID != clicked.ID {
+		t.Fatalf("after clicking shuffled upcoming track, Current = %+v, want %s", cur, clicked.ID)
+	}
+	afterClick := st.Queue.Peek()
+	upcomingSet := map[string]bool{}
+	for _, tr := range afterClick[2:] {
+		upcomingSet[tr.ID] = true
+	}
+	for _, id := range skippedIDs {
+		if !upcomingSet[id] {
+			t.Fatalf("skipped unplayed track %s missing from Queue[2:]: %v", id, queueIDs(afterClick[2:]))
+		}
+	}
+
+	// Disable Shuffle: all 18 unplayed tracks must return in exact initial order with Queue[2] visible near top.
+	if err := tt.Click("Full View Shuffle"); err != nil {
+		t.Fatalf("click Full View Shuffle OFF: %v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	afterUnshuf := st.Queue.Peek()
+	var wantRem []string
+	for _, tr := range tracks {
+		if tr.ID != shufBefore[0].ID && tr.ID != clicked.ID {
+			wantRem = append(wantRem, tr.ID)
+		}
+	}
+	if !slices.Equal(queueIDs(afterUnshuf[2:]), wantRem) {
+		t.Fatalf("unshuffled remaining = %v, want %v", queueIDs(afterUnshuf[2:]), wantRem)
+	}
+	firstRemRect, ok := tt.Find("Full View Reorder " + afterUnshuf[2].Title)
+	if !ok || firstRemRect.Y >= 320 {
+		t.Fatalf("expected first unplayed track %q visible near top after Shuffle OFF, ok=%v rect=%+v", afterUnshuf[2].Title, ok, firstRemRect)
+	}
+
+	// Turn Shuffle ON again, persist to disk, rebuild Engine+Store from disk, and verify Shuffle OFF restores initial order.
+	if err := tt.Click("Full View Shuffle"); err != nil {
+		t.Fatalf("click Full View Shuffle ON before restart: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	st.FlushPlayback()
+	lib.Close()
+
+	reloaded := storage.NewStore(libPath).Load()
+	if !reloaded.Shuffle || len(reloaded.UnshuffledOrder) != len(tracks) {
+		t.Fatalf("expected persisted Shuffle=true with UnshuffledOrder len=%d, got shuffle=%v order=%v", len(tracks), reloaded.Shuffle, reloaded.UnshuffledOrder)
+	}
+	lib2 := storage.NewStore(libPath)
+	t.Cleanup(lib2.Close)
+	eng2 := player.NewEngine(nil, nil, reloaded)
+	t.Cleanup(eng2.Close)
+	eng2.ToggleShuffle()
+	restoredAfterRestart := eng2.Snapshot()
+	if !slices.Equal(queueIDs(restoredAfterRestart.Queue[2:]), wantRem) {
+		t.Fatalf("after restart unshuffle remaining = %v, want %v", queueIDs(restoredAfterRestart.Queue[2:]), wantRem)
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {

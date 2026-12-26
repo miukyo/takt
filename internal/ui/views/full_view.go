@@ -1,7 +1,6 @@
 package views
 
 import (
-	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -566,30 +565,27 @@ func fullViewRightColumn(st *state.Store) {
 }
 
 func fullViewQueue(st *state.Store) {
-	ui.ScrollView().
-		Scrollbars(false).
+	ui.Column().
 		Style(
 			s.Grow(1),
 			s.MinHeight(0),
 			s.Width(s.Fill),
+			s.Padding(68, 4, 0, 4),
+			s.Gap(6),
 			theme.InspectorTabMotion,
 		).
 		Children(func() {
-			ui.Column().Style(
-				s.Margin(68, 0, 64, 0),
-				s.Padding(0, 4),
-				s.Gap(6),
-			).Children(func() {
-				ui.Show(
-					func() bool { return len(st.Queue.Get()) == 0 },
-					func() {
-						ui.Column().Style(s.Width(s.Fill), s.Padding(60, 20), s.Gap(10), s.Align(s.Center)).Children(func() {
-							ui.Icon(icons.Queue).Style(s.Width(28), s.Height(28), s.TextColor(s.RGBA(255, 255, 255, 0.55)))
-							ui.Text("Nothing Queued").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGBA(255, 255, 255, 0.92)))
-							ui.Text("Pick a song to start listening.").Style(s.FontSize(13), s.TextColor(s.RGBA(255, 255, 255, 0.62)))
-						})
-					},
-					func() {
+			ui.Show(
+				func() bool { return len(st.Queue.Get()) == 0 },
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(60, 20), s.Gap(10), s.Align(s.Center)).Children(func() {
+						ui.Icon(icons.Queue).Style(s.Width(28), s.Height(28), s.TextColor(s.RGBA(255, 255, 255, 0.55)))
+						ui.Text("Nothing Queued").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGBA(255, 255, 255, 0.92)))
+						ui.Text("Pick a song to start listening.").Style(s.FontSize(13), s.TextColor(s.RGBA(255, 255, 255, 0.62)))
+					})
+				},
+				func() {
+					ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(6)).Children(func() {
 						ui.Show(func() bool { return st.CurrentTrack.Get() != nil }, func() {
 							ui.Text("Now Playing").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(s.RGBA(255, 255, 255, 0.58)))
 							ui.Dynamic(func() {
@@ -640,72 +636,10 @@ func fullViewQueue(st *state.Store) {
 							})
 						})
 
-						type fvQueued struct {
-							idx   int
-							track domain.Track
-						}
-						upcoming := func() []fvQueued {
-							q := st.Queue.Get()
-							cur := st.QueueIndex.Get()
-							if cur < 0 || cur+1 >= len(q) {
-								return nil
-							}
-							out := make([]fvQueued, 0, len(q)-cur-1)
-							for i := cur + 1; i < len(q); i++ {
-								out = append(out, fvQueued{idx: i, track: q[i]})
-							}
-							return out
-						}
-						ui.For(upcoming, func(it fvQueued) string {
-							return fmt.Sprintf("fv:%d:%s", it.idx, it.track.ID)
-						}, func(it fvQueued) {
-							ui.Row().
-								Style(
-									s.Width(s.Fill),
-									s.Padding(8),
-									s.Gap(12),
-									s.Align(s.Center),
-									s.Radius(14),
-									s.Hover(s.Background(s.RGBA(255, 255, 255, 0.10))),
-									s.Cursor(s.CursorPointer),
-									theme.RowMotion,
-								).
-								Focusable().
-								Role(ui.RoleButton).
-								Label(it.track.Title).
-								OnClick(func() {
-									if st.Player != nil {
-										st.Player.JumpToQueueIndex(it.idx)
-									}
-								}).
-								Children(func() {
-									components.Artwork(st.Art, it.track.Thumbnail, 40, 10, false)
-									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-										ui.Text(it.track.Title).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(s.RGBA(255, 255, 255, 0.94)), s.SingleLine(true))
-										if by := domain.JoinArtists(it.track.Artists); by != "" {
-											ui.Text(by).Style(s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.SingleLine(true))
-										}
-									})
-									ui.ButtonBase().
-										Style(
-											s.Width(28),
-											s.Height(28),
-											s.Radius(14),
-											s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))),
-											s.Align(s.Center),
-											s.Justify(s.Center),
-											s.Cursor(s.CursorPointer),
-										).
-										Label("Remove " + it.track.Title).
-										OnClick(func() {
-											if st.Player != nil {
-												st.Player.RemoveFromQueue(it.idx)
-											}
-										}).
-										Children(func() {
-											ui.Icon(icons.Close).Style(s.Width(13), s.Height(13), s.TextColor(s.RGBA(255, 255, 255, 0.72)))
-										})
-								})
+						components.QueueList(st, components.QueueListOptions{
+							OnDarkBackdrop: true,
+							BottomPadding:  64,
+							HideScrollbars: true,
 						})
 
 						ui.Show(st.QueueLoading.Get, func() {
@@ -714,9 +648,9 @@ func fullViewQueue(st *state.Store) {
 								ui.Text("Adding more Up Next…").Style(s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.65)))
 							})
 						})
-					},
-				)
-			})
+					})
+				},
+			)
 		})
 }
 

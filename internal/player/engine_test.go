@@ -784,6 +784,172 @@ func TestEngineUpNextSkippedWhenLoopActive(t *testing.T) {
 	}
 }
 
+func TestEngineUpNextSkippedWhenShuffleActive(t *testing.T) {
+	waitQueue := func(eng *Engine, want int) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := eng.Snapshot()
+			if len(snap.Queue) == want && !snap.QueueLoading {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		snap := eng.Snapshot()
+		t.Fatalf("timed out waiting for queue len=%d loading=false; got len=%d loading=%v", want, len(snap.Queue), snap.QueueLoading)
+	}
+
+	var calls atomic.Int32
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7, Shuffle: true})
+	defer eng.Close()
+
+	eng.mu.Lock()
+	eng.upNextCooldown = time.Millisecond
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		calls.Add(1)
+		return upNextPage{Tracks: []domain.Track{{ID: "u1", Title: "Up 1"}, {ID: "u2", Title: "Up 2"}}}, nil
+	}
+	eng.mu.Unlock()
+
+	seed := []domain.Track{
+		{ID: "t1", Title: "One"},
+		{ID: "t2", Title: "Two"},
+		{ID: "t3", Title: "Three"},
+		{ID: "t4", Title: "Four"},
+	}
+
+	// Shuffle ON skips Up Next across all queue triggers.
+	eng.PlayTrack(seed[0], true)
+	eng.PlayTracks(seed, 0, true)
+	eng.JumpToQueueIndex(1)
+	eng.RemoveFromQueue(3)
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected 0 Up Next fetches under Shuffle, got %d", got)
+	}
+
+	// Toggling Shuffle OFF when remaining <= threshold resumes Up Next immediately.
+	eng.ToggleShuffle()
+	if eng.Snapshot().Shuffle {
+		t.Fatal("expected Shuffle OFF after toggle")
+	}
+	waitQueue(eng, 5)
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 fetch after toggling Shuffle OFF, got %d", calls.Load())
+	}
+
+	// Toggling Shuffle ON while an Up Next fetch is in flight cancels and discards it cleanly.
+	started := make(chan struct{})
+	release := make(chan struct{})
+	eng.mu.Lock()
+	eng.fetchUpNext = func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error) {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return upNextPage{}, ctx.Err()
+		case <-release:
+			return upNextPage{Tracks: []domain.Track{{ID: "late", Title: "Late"}}}, nil
+		}
+	}
+	eng.upNextEnabled = true
+	eng.upNextCont = nil
+	eng.upNextLastFail = time.Time{}
+	eng.mu.Unlock()
+
+	eng.PlayTrack(domain.Track{ID: "solo", Title: "Solo"}, true)
+	<-started
+	eng.ToggleShuffle()
+	close(release)
+	time.Sleep(30 * time.Millisecond)
+	snap := eng.Snapshot()
+	if !snap.Shuffle || snap.QueueLoading || len(snap.Queue) != 1 {
+		t.Fatalf("expected cancelled Up Next on Shuffle ON; shuffle=%v loading=%v queue=%+v", snap.Shuffle, snap.QueueLoading, snap.Queue)
+	}
+}
+
+func TestEngineMoveUpcomingAndShuffleOrder(t *testing.T) {
+	trackIDs := func(tracks []domain.Track) []string {
+		out := make([]string, len(tracks))
+		for i, tr := range tracks {
+			out[i] = tr.ID
+		}
+		return out
+	}
+
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	orig := []domain.Track{
+		{ID: "t1", Title: "One"},
+		{ID: "t2", Title: "Two"},
+		{ID: "t3", Title: "Three"},
+		{ID: "t4", Title: "Four"},
+		{ID: "t5", Title: "Five"},
+	}
+	eng.PlayTracks(orig, 0, false)
+	origSnap := eng.Snapshot()
+	if len(origSnap.QueueUIDs) != 5 {
+		t.Fatalf("QueueUIDs len = %d, want 5", len(origSnap.QueueUIDs))
+	}
+
+	// Out-of-bounds and no-op moves must leave queue and UIDs unchanged.
+	var changes int
+	eng.SetCallbacks(func(Snapshot) { changes++ }, nil, nil)
+	changes = 0
+	eng.MoveUpcoming([]int{-1, 99}, 0)
+	eng.MoveUpcoming([]int{1}, 1)
+	eng.MoveUpcoming([]int{1}, 2)
+	if changes != 0 || !slices.Equal(trackIDs(eng.Snapshot().Queue), []string{"t1", "t2", "t3", "t4", "t5"}) {
+		t.Fatalf("no-op MoveUpcoming mutated queue: changes=%d queue=%v", changes, trackIDs(eng.Snapshot().Queue))
+	}
+
+	// Reordering while Shuffle OFF updates unshuffled baseline: move t4 (upcoming idx 2) before t2 (idx 0).
+	uid4 := origSnap.QueueUIDs[3]
+	eng.MoveUpcoming([]int{2}, 0)
+	afterMove := eng.Snapshot()
+	wantBase := []string{"t1", "t4", "t2", "t3", "t5"}
+	if !slices.Equal(trackIDs(afterMove.Queue), wantBase) {
+		t.Fatalf("queue after MoveUpcoming = %v, want %v", trackIDs(afterMove.Queue), wantBase)
+	}
+	if afterMove.QueueUIDs[1] != uid4 {
+		t.Fatalf("QueueUIDs did not follow moved track: got %d want %d", afterMove.QueueUIDs[1], uid4)
+	}
+
+	// Toggle Shuffle ON, reorder upcoming while shuffled, advance once, then Toggle Shuffle OFF.
+	// Already-played prefix must stay intact while remaining unplayed tracks restore to wantBase order.
+	eng.ToggleShuffle()
+	shufSnap := eng.Snapshot()
+	if !shufSnap.Shuffle || slices.Equal(trackIDs(shufSnap.Queue[1:]), wantBase[1:]) {
+		t.Fatalf("expected shuffled upcoming order different from %v, got %v", wantBase[1:], trackIDs(shufSnap.Queue[1:]))
+	}
+	movedInShufID := shufSnap.Queue[3].ID
+	eng.MoveUpcoming([]int{2}, 0)
+	if got := eng.Snapshot().Queue[1].ID; got != movedInShufID {
+		t.Fatalf("expected moved track %s at upcoming index 0 while shuffled, got %s", movedInShufID, got)
+	}
+	eng.Next()
+	playedPrefix := trackIDs(eng.Snapshot().Queue[:2])
+	playedSet := map[string]bool{playedPrefix[0]: true, playedPrefix[1]: true}
+
+	eng.ToggleShuffle()
+	restored := eng.Snapshot()
+	if restored.Shuffle || restored.QueueIndex != 1 {
+		t.Fatalf("expected Shuffle OFF at index 1, got shuffle=%v idx=%d", restored.Shuffle, restored.QueueIndex)
+	}
+	if !slices.Equal(trackIDs(restored.Queue[:2]), playedPrefix) {
+		t.Fatalf("played prefix changed after unshuffle: got %v want %v", trackIDs(restored.Queue[:2]), playedPrefix)
+	}
+	var wantRem []string
+	for _, id := range wantBase {
+		if !playedSet[id] {
+			wantRem = append(wantRem, id)
+		}
+	}
+	if !slices.Equal(trackIDs(restored.Queue[2:]), wantRem) {
+		t.Fatalf("unshuffled remaining = %v, want %v (baseline %v)", trackIDs(restored.Queue[2:]), wantRem, wantBase)
+	}
+}
+
 func TestEngineShufflePreservesUnplayedTracksAndOrder(t *testing.T) {
 	trackIDs := func(tracks []domain.Track) []string {
 		out := make([]string, len(tracks))
@@ -947,6 +1113,146 @@ func TestEngineShufflePreservesUnplayedTracksAndOrder(t *testing.T) {
 	}
 	if !slices.Equal(trackIDs(afterUnshuf.Queue[2:]), wantAfter) {
 		t.Fatalf("after EnqueueNext+RemoveFromQueue unshuffle remaining = %v, want %v", trackIDs(afterUnshuf.Queue[2:]), wantAfter)
+	}
+}
+
+func TestEngineShufflePersistenceAndPlayFromUpcoming(t *testing.T) {
+	trackIDs := func(tracks []domain.Track) []string {
+		out := make([]string, len(tracks))
+		for i, tr := range tracks {
+			out[i] = tr.ID
+		}
+		return out
+	}
+
+	orig := make([]domain.Track, 8)
+	for i := range orig {
+		orig[i] = domain.Track{
+			ID:    fmt.Sprintf("p%d", i+1),
+			Title: fmt.Sprintf("Persist Track %d", i+1),
+		}
+	}
+
+	// 1. Restarting NewEngine from a saved shuffled LibrarySnapshot + UnshuffledOrder
+	// restores the exact initial queue order when Shuffle is toggled OFF (preserving Queue[:index+1]).
+	eng1 := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	eng1.PlayTracks(orig, 0, false)
+	eng1.ToggleShuffle()
+	eng1.Next()
+	savedSnap := eng1.Snapshot()
+	eng1.Close()
+
+	if !savedSnap.Shuffle || len(savedSnap.UnshuffledOrder) != len(orig) {
+		t.Fatalf("expected saved shuffled UnshuffledOrder len=%d, got shuffle=%v order=%v", len(orig), savedSnap.Shuffle, savedSnap.UnshuffledOrder)
+	}
+	playedPrefix := trackIDs(savedSnap.Queue[:savedSnap.QueueIndex+1])
+	playedSet := map[string]bool{}
+	for _, id := range playedPrefix {
+		playedSet[id] = true
+	}
+
+	eng2 := NewEngine(nil, nil, domain.LibrarySnapshot{
+		Volume:          0.7,
+		Shuffle:         savedSnap.Shuffle,
+		Queue:           savedSnap.Queue,
+		QueueIndex:      savedSnap.QueueIndex,
+		UnshuffledOrder: savedSnap.UnshuffledOrder,
+	})
+	defer eng2.Close()
+
+	eng2.ToggleShuffle()
+	restored := eng2.Snapshot()
+	if restored.Shuffle {
+		t.Fatal("expected Shuffle OFF after toggle on restored engine")
+	}
+	if restored.UnshuffledOrder != nil {
+		t.Fatalf("expected nil UnshuffledOrder when Shuffle OFF, got %v", restored.UnshuffledOrder)
+	}
+	if !slices.Equal(trackIDs(restored.Queue[:restored.QueueIndex+1]), playedPrefix) {
+		t.Fatalf("played prefix changed after restart unshuffle: got %v want %v", trackIDs(restored.Queue[:restored.QueueIndex+1]), playedPrefix)
+	}
+	var wantRem []string
+	for _, tr := range orig {
+		if !playedSet[tr.ID] {
+			wantRem = append(wantRem, tr.ID)
+		}
+	}
+	if !slices.Equal(trackIDs(restored.Queue[restored.QueueIndex+1:]), wantRem) {
+		t.Fatalf("restored unshuffled remaining = %v, want %v", trackIDs(restored.Queue[restored.QueueIndex+1:]), wantRem)
+	}
+
+	// 2. Invalid/missing UnshuffledOrder falls back safely without dropping tracks.
+	for _, badOrder := range [][]int{nil, {0, 1}, {0, 0, 1, 2, 3, 4, 5, 6}, {-1, 0, 1, 2, 3, 4, 5, 6}} {
+		engBad := NewEngine(nil, nil, domain.LibrarySnapshot{
+			Volume:          0.7,
+			Shuffle:         true,
+			Queue:           savedSnap.Queue,
+			QueueIndex:      savedSnap.QueueIndex,
+			UnshuffledOrder: badOrder,
+		})
+		engBad.ToggleShuffle()
+		got := trackIDs(engBad.Snapshot().Queue)
+		engBad.Close()
+		if !slices.Equal(got, trackIDs(savedSnap.Queue)) {
+			t.Fatalf("bad UnshuffledOrder %v altered queue: got %v want %v", badOrder, got, trackIDs(savedSnap.Queue))
+		}
+	}
+
+	// 3. PlayFromUpcoming while Shuffle ON moves the clicked song to index+1 so skipped songs remain unplayed.
+	eng3 := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng3.Close()
+	eng3.PlayTracks(orig, 0, false)
+	eng3.ToggleShuffle()
+	shuf := eng3.Snapshot()
+	clickedIdx := 5
+	clickedID := shuf.Queue[clickedIdx].ID
+	skippedIDs := trackIDs(shuf.Queue[1:clickedIdx])
+	eng3.PlayFromUpcoming(clickedIdx)
+
+	afterClick := eng3.Snapshot()
+	if afterClick.QueueIndex != 1 || afterClick.Current.ID != clickedID {
+		t.Fatalf("PlayFromUpcoming(%d) under Shuffle got idx=%d id=%s, want idx=1 id=%s", clickedIdx, afterClick.QueueIndex, afterClick.Current.ID, clickedID)
+	}
+	upcomingSet := map[string]bool{}
+	for _, tr := range afterClick.Queue[2:] {
+		upcomingSet[tr.ID] = true
+	}
+	for _, id := range skippedIDs {
+		if !upcomingSet[id] {
+			t.Fatalf("skipped unplayed track %s missing from upcoming queue %v", id, trackIDs(afterClick.Queue[2:]))
+		}
+	}
+	// Prev() returns to the actual previously played song (index 0).
+	eng3.Prev()
+	if got := eng3.Snapshot(); got.QueueIndex != 0 || got.Current.ID != shuf.Queue[0].ID {
+		t.Fatalf("Prev after PlayFromUpcoming got idx=%d id=%s, want 0 %s", got.QueueIndex, got.Current.ID, shuf.Queue[0].ID)
+	}
+	// Advance to clicked track again, then disable Shuffle: all remaining unplayed songs restore in initial order.
+	eng3.Next()
+	eng3.ToggleShuffle()
+	afterUnshuf := eng3.Snapshot()
+	var wantAfter []string
+	for _, tr := range orig {
+		if tr.ID != shuf.Queue[0].ID && tr.ID != clickedID {
+			wantAfter = append(wantAfter, tr.ID)
+		}
+	}
+	if !slices.Equal(trackIDs(afterUnshuf.Queue[2:]), wantAfter) {
+		t.Fatalf("unshuffled remaining after PlayFromUpcoming = %v, want %v", trackIDs(afterUnshuf.Queue[2:]), wantAfter)
+	}
+
+	// 4. PlayFromUpcoming while Shuffle OFF jumps directly to idx like JumpToQueueIndex.
+	eng3.PlayTracks(orig, 0, false)
+	eng3.PlayFromUpcoming(4)
+	if got := eng3.Snapshot(); got.QueueIndex != 4 || got.Current.ID != orig[4].ID {
+		t.Fatalf("PlayFromUpcoming(4) with Shuffle OFF got idx=%d id=%s, want 4 %s", got.QueueIndex, got.Current.ID, orig[4].ID)
+	}
+
+	// 5. PlayTracks with 3 tracks and shuffle=true visibly reorders upcoming tracks.
+	eng3.PlayTracks(orig[:3], 0, true)
+	three := trackIDs(eng3.Snapshot().Queue[1:])
+	if slices.Equal(three, []string{"p2", "p3"}) {
+		t.Fatalf("expected PlayTracks(3, shuffle=true) to visibly reorder upcoming tracks, got %v", three)
 	}
 }
 

@@ -204,6 +204,7 @@ type Store struct {
 	Shuffle      *ui.Signal[bool]
 	Repeat       *ui.Signal[domain.RepeatMode]
 	Queue        *ui.Signal[[]domain.Track]
+	QueueUIDs    *ui.Signal[[]uint64]
 	QueueIndex   *ui.Signal[int]
 	QueueLoading *ui.Signal[bool]
 	AudioQuality *ui.Signal[domain.AudioQuality]
@@ -310,6 +311,10 @@ func NewStore(
 	home := domain.Route{Kind: domain.RouteHome, Title: "Home"}
 	defaultInteg := integrations.DefaultConfig()
 	queue := slices.Clone(initial.Queue)
+	queueUIDs := []uint64{}
+	if eng != nil {
+		queueUIDs = slices.Clone(eng.Snapshot().QueueUIDs)
+	}
 	queueIndex := initial.QueueIndex
 	var currentTrack *domain.Track
 	positionSec := float64(0)
@@ -422,7 +427,8 @@ func NewStore(
 		Muted:        ui.NewSignal(false),
 		Shuffle:      ui.NewSignal(initial.Shuffle),
 		Repeat:       ui.NewSignal(initial.Repeat),
-		Queue:        ui.NewSignalFunc(queue, nil),
+		Queue:        ui.NewSignalFunc(queue, sameQueueTracks),
+		QueueUIDs:    ui.NewSignalFunc(queueUIDs, slices.Equal),
 		QueueIndex:   ui.NewSignal(queueIndex),
 		QueueLoading: ui.NewSignal(false),
 		AudioQuality: ui.NewSignal(domain.AudioQuality{}),
@@ -809,8 +815,22 @@ func sameQueueIDs(a, b []domain.Track) bool {
 	return true
 }
 
+func sameQueueTracks(a, b []domain.Track) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Title != b[i].Title || a[i].Thumbnail != b[i].Thumbnail {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Store) applySnapshot(snap player.Snapshot) {
-	queueChanged := s.QueueIndex.Peek() != snap.QueueIndex || !sameQueueIDs(s.Queue.Peek(), snap.Queue)
+	queueChanged := s.QueueIndex.Peek() != snap.QueueIndex ||
+		!sameQueueIDs(s.Queue.Peek(), snap.Queue) ||
+		!slices.Equal(s.QueueUIDs.Peek(), snap.QueueUIDs)
 	s.CurrentTrack.Set(snap.Current)
 	s.Playing.Set(snap.Playing)
 	s.Buffering.Set(snap.Buffering)
@@ -835,6 +855,7 @@ func (s *Store) applySnapshot(snap player.Snapshot) {
 	s.Shuffle.Set(snap.Shuffle)
 	s.Repeat.Set(snap.Repeat)
 	s.Queue.Set(slices.Clone(snap.Queue))
+	s.QueueUIDs.Set(slices.Clone(snap.QueueUIDs))
 	s.QueueIndex.Set(snap.QueueIndex)
 	s.QueueLoading.Set(snap.QueueLoading)
 	s.AudioQuality.Set(snap.Quality)
@@ -865,19 +886,27 @@ func (s *Store) persistCurrent() {
 	queue := slices.Clone(s.Queue.Peek())
 	queueIndex := s.QueueIndex.Peek()
 	pos := s.PositionSec.Peek()
+	shuffle := s.Shuffle.Peek()
+	var unshuffledOrder []int
 	if s.Player != nil {
 		ps := s.Player.Snapshot()
 		queue = slices.Clone(ps.Queue)
 		queueIndex = ps.QueueIndex
 		pos = ps.Position.Seconds()
+		shuffle = ps.Shuffle
+		unshuffledOrder = slices.Clone(ps.UnshuffledOrder)
 	}
 	posMs := max(int64(pos*1000), 0)
 	if len(queue) == 0 {
 		queue = []domain.Track{}
 		queueIndex = 0
 		posMs = 0
+		unshuffledOrder = nil
 	} else if queueIndex < 0 || queueIndex >= len(queue) {
 		queueIndex = 0
+	}
+	if !shuffle {
+		unshuffledOrder = nil
 	}
 	snap := domain.LibrarySnapshot{
 		Favorites:              slices.Clone(s.Favorites.Peek()),
@@ -885,9 +914,10 @@ func (s *Store) persistCurrent() {
 		RecentSearches:         slices.Clone(s.RecentSearches.Peek()),
 		Queue:                  queue,
 		QueueIndex:             queueIndex,
+		UnshuffledOrder:        unshuffledOrder,
 		PlaybackPositionMs:     posMs,
 		Volume:                 s.Volume.Peek(),
-		Shuffle:                s.Shuffle.Peek(),
+		Shuffle:                shuffle,
 		Repeat:                 s.Repeat.Peek(),
 		Appearance:             normalizeAppearance(s.Appearance.Peek()),
 		DisableLyricsBlur:      !s.LyricsBlur.Peek(),

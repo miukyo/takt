@@ -81,9 +81,11 @@ type Snapshot struct {
 	Muted        bool
 	Shuffle      bool
 	Repeat       domain.RepeatMode
-	Queue        []domain.Track
-	QueueIndex   int
-	QueueLoading bool
+	Queue           []domain.Track
+	QueueUIDs       []uint64
+	QueueIndex      int
+	UnshuffledOrder []int
+	QueueLoading    bool
 	Error        string
 	Quality      domain.AudioQuality
 }
@@ -196,7 +198,14 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 			e.nextQueueUID++
 			e.queueUIDs[i] = e.nextQueueUID
 		}
-		e.unshuffledUIDs = slices.Clone(e.queueUIDs)
+		if prefs.Shuffle && isValidPermutation(prefs.UnshuffledOrder, len(q)) {
+			e.unshuffledUIDs = make([]uint64, len(q))
+			for i, curIdx := range prefs.UnshuffledOrder {
+				e.unshuffledUIDs[i] = e.queueUIDs[curIdx]
+			}
+		} else {
+			e.unshuffledUIDs = slices.Clone(e.queueUIDs)
+		}
 		pos := time.Duration(max(prefs.PlaybackPositionMs, 0)) * time.Millisecond
 		if dur := q[idx].DurationSec; dur > 0 {
 			if maxPos := time.Duration(dur) * time.Second; pos > maxPos {
@@ -366,7 +375,7 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 				restUIDs = append(restUIDs, uids[i])
 			}
 		}
-		shuffleSlice(restTracks, restUIDs, false)
+		shuffleSlice(restTracks, restUIDs, true)
 		q = append([]domain.Track{firstTrack}, restTracks...)
 		uids = append([]uint64{firstUID}, restUIDs...)
 		idx = 0
@@ -408,6 +417,30 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 
 // JumpToQueueIndex plays the track at idx in the active queue.
 func (e *Engine) JumpToQueueIndex(idx int) {
+	e.jumpToQueueIndexAt(idx, 0)
+}
+
+// PlayFromUpcoming plays the track at idx in the active queue. While Shuffle is on,
+// clicking a later upcoming track moves it immediately after the current track so
+// skipped songs stay unplayed in Playing Next instead of moving behind QueueIndex.
+func (e *Engine) PlayFromUpcoming(idx int) {
+	e.mu.Lock()
+	if !e.closed && e.shuffle && e.index >= 0 && idx > e.index+1 && idx < len(e.queue) {
+		e.ensureQueueUIDsLocked()
+		target := e.index + 1
+		q := slices.Clone(e.queue)
+		uids := slices.Clone(e.queueUIDs)
+		clickedTrack := q[idx]
+		clickedUID := uids[idx]
+		copy(q[target+1:idx+1], q[target:idx])
+		copy(uids[target+1:idx+1], uids[target:idx])
+		q[target] = clickedTrack
+		uids[target] = clickedUID
+		e.queue = q
+		e.queueUIDs = uids
+		idx = target
+	}
+	e.mu.Unlock()
 	e.jumpToQueueIndexAt(idx, 0)
 }
 
@@ -528,6 +561,87 @@ func (e *Engine) RemoveFromQueue(idx int) {
 	e.queue = next
 	e.queueUIDs = nextUIDs
 	e.maybeFillUpNextLocked()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+}
+
+// MoveUpcoming moves the specified 0-based upcoming queue row indices (relative to QueueIndex+1)
+// before target index to (up to len(upcoming)), preserving original unshuffled order when Shuffle is on.
+func (e *Engine) MoveUpcoming(rows []int, to int) {
+	e.mu.Lock()
+	base := e.index + 1
+	upLen := len(e.queue) - base
+	if e.index < 0 || upLen < 2 || len(rows) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	e.ensureQueueUIDsLocked()
+	seen := make([]bool, upLen)
+	validRows := make([]int, 0, len(rows))
+	for _, r := range rows {
+		if r >= 0 && r < upLen && !seen[r] {
+			seen[r] = true
+			validRows = append(validRows, r)
+		}
+	}
+	slices.Sort(validRows)
+	if len(validRows) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	if to < 0 {
+		to = 0
+	} else if to > upLen {
+		to = upLen
+	}
+	if len(validRows) == 1 && (to == validRows[0] || to == validRows[0]+1) {
+		e.mu.Unlock()
+		return
+	}
+
+	upTracks := e.queue[base:]
+	upUIDs := e.queueUIDs[base:]
+	movedTracks := make([]domain.Track, len(validRows))
+	movedUIDs := make([]uint64, len(validRows))
+	for i, r := range validRows {
+		movedTracks[i] = upTracks[r]
+		movedUIDs[i] = upUIDs[r]
+	}
+	nextUpTracks := make([]domain.Track, 0, upLen)
+	nextUpUIDs := make([]uint64, 0, upLen)
+	insertAt := -1
+	for i := range upLen {
+		if i == to {
+			insertAt = len(nextUpUIDs)
+		}
+		if !seen[i] {
+			nextUpTracks = append(nextUpTracks, upTracks[i])
+			nextUpUIDs = append(nextUpUIDs, upUIDs[i])
+		}
+	}
+	if insertAt < 0 {
+		insertAt = len(nextUpUIDs)
+	}
+	nextUpTracks = slices.Insert(nextUpTracks, insertAt, movedTracks...)
+	nextUpUIDs = slices.Insert(nextUpUIDs, insertAt, movedUIDs...)
+	if slices.Equal(nextUpUIDs, upUIDs) {
+		e.mu.Unlock()
+		return
+	}
+
+	q := slices.Clone(e.queue)
+	uids := slices.Clone(e.queueUIDs)
+	copy(q[base:], nextUpTracks)
+	copy(uids[base:], nextUpUIDs)
+	e.queue = q
+	e.queueUIDs = uids
+	if !e.shuffle {
+		e.unshuffledUIDs = slices.Clone(uids)
+	}
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
@@ -851,6 +965,11 @@ func (e *Engine) ToggleShuffle() {
 		e.queue = q
 		e.queueUIDs = uids
 	}
+	if e.shuffle {
+		e.cancelUpNextFetchLocked()
+	} else {
+		e.maybeFillUpNextLocked()
+	}
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	onPrefs := e.onPrefs
@@ -993,6 +1112,46 @@ func (e *Engine) ensureQueueUIDsLocked() {
 	}
 	e.queueUIDs = uids
 	e.unshuffledUIDs = slices.Clone(uids)
+}
+
+func isValidPermutation(order []int, n int) bool {
+	if n <= 0 || len(order) != n {
+		return false
+	}
+	seen := make([]bool, n)
+	for _, idx := range order {
+		if idx < 0 || idx >= n || seen[idx] {
+			return false
+		}
+		seen[idx] = true
+	}
+	return true
+}
+
+func (e *Engine) unshuffledOrderLocked() []int {
+	n := len(e.queue)
+	if !e.shuffle || n == 0 {
+		return nil
+	}
+	e.ensureQueueUIDsLocked()
+	posByUID := make(map[uint64]int, n)
+	for i, uid := range e.queueUIDs {
+		posByUID[uid] = i
+	}
+	order := make([]int, 0, n)
+	seen := make([]bool, n)
+	for _, uid := range e.unshuffledUIDs {
+		if pos, ok := posByUID[uid]; ok && !seen[pos] {
+			seen[pos] = true
+			order = append(order, pos)
+		}
+	}
+	for i := range n {
+		if !seen[i] {
+			order = append(order, i)
+		}
+	}
+	return order
 }
 
 func shuffleSlice(tracks []domain.Track, uids []uint64, avoidIdentity bool) {
@@ -1757,7 +1916,7 @@ func (e *Engine) resetUpNextLocked(enabled bool) {
 }
 
 func (e *Engine) maybeFillUpNextLocked() {
-	if e.closed || e.repeat != domain.RepeatOff || !e.upNextEnabled || e.upNextFetching || e.fetchUpNext == nil || e.index < 0 || len(e.queue) == 0 {
+	if e.closed || e.repeat != domain.RepeatOff || e.shuffle || !e.upNextEnabled || e.upNextFetching || e.fetchUpNext == nil || e.index < 0 || len(e.queue) == 0 {
 		return
 	}
 	remaining := len(e.queue) - 1 - e.index
@@ -1822,7 +1981,7 @@ func (e *Engine) runUpNextFill(
 		e.mu.Unlock()
 		return
 	}
-	if e.repeat != domain.RepeatOff {
+	if e.repeat != domain.RepeatOff || e.shuffle {
 		e.upNextFetching = false
 		e.upNextCancel = nil
 		snap := e.snapshotLocked()
@@ -1860,7 +2019,7 @@ func (e *Engine) runUpNextFill(
 	}
 	e.upNextFetching = false
 	e.upNextCancel = nil
-	if e.repeat != domain.RepeatOff {
+	if e.repeat != domain.RepeatOff || e.shuffle {
 		snap := e.snapshotLocked()
 		cb := e.onChange
 		e.mu.Unlock()
@@ -1891,9 +2050,6 @@ func (e *Engine) runUpNextFill(
 		e.unshuffledUIDs = append(slices.Clone(e.unshuffledUIDs), addedUIDs...)
 		batch := slices.Clone(added)
 		batchUIDs := slices.Clone(addedUIDs)
-		if e.shuffle && len(batch) > 1 {
-			shuffleSlice(batch, batchUIDs, false)
-		}
 		e.queue = append(slices.Clone(e.queue), batch...)
 		e.queueUIDs = append(slices.Clone(e.queueUIDs), batchUIDs...)
 		e.upNextLastFail = time.Time{}
@@ -1944,17 +2100,20 @@ func (e *Engine) emit() {
 }
 
 func (e *Engine) snapshotLocked() Snapshot {
+	e.ensureQueueUIDsLocked()
 	snap := Snapshot{
-		Buffering:    e.buffering,
-		Volume:       e.volume,
-		Muted:        e.muted,
-		Shuffle:      e.shuffle,
-		Repeat:       e.repeat,
-		Queue:        slices.Clone(e.queue),
-		QueueIndex:   e.index,
-		QueueLoading: e.upNextFetching,
-		Error:        e.lastErr,
-		Quality:      e.activeQuality,
+		Buffering:       e.buffering,
+		Volume:          e.volume,
+		Muted:           e.muted,
+		Shuffle:         e.shuffle,
+		Repeat:          e.repeat,
+		Queue:           slices.Clone(e.queue),
+		QueueUIDs:       slices.Clone(e.queueUIDs),
+		QueueIndex:      e.index,
+		UnshuffledOrder: e.unshuffledOrderLocked(),
+		QueueLoading:    e.upNextFetching,
+		Error:           e.lastErr,
+		Quality:         e.activeQuality,
 	}
 	if e.index >= 0 && e.index < len(e.queue) {
 		t := e.queue[e.index]
