@@ -2662,3 +2662,233 @@ func TestEngineLosslessDiskCacheTwoTracksWithGraceDelay(t *testing.T) {
 		t.Fatal("expected current track C kept in cache")
 	}
 }
+
+type hostRewriteRoundTripper struct {
+	targetBase string
+	rt         http.RoundTripper
+}
+
+func (h hostRewriteRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	u := *r.URL
+	u.Scheme = "http"
+	u.Host = h.targetBase
+	clone.URL = &u
+	clone.Host = h.targetBase
+	return h.rt.RoundTrip(clone)
+}
+
+func TestEngineYouTubeDiskCacheTwoTracksWithGraceDelay(t *testing.T) {
+	wav := makePCMWAV(48000, 2, 16, 4800)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mode := r.URL.Query().Get("mode")
+		if mode == "200" {
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wav)
+			return
+		}
+		rng := r.Header.Get("Range")
+		if !strings.HasPrefix(rng, "bytes=") {
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", strconv.Itoa(len(wav)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wav)
+			return
+		}
+		parts := strings.Split(strings.TrimPrefix(rng, "bytes="), "-")
+		start, _ := strconv.Atoi(parts[0])
+		end := len(wav) - 1
+		if parts[1] != "" {
+			if parsed, err := strconv.Atoi(parts[1]); err == nil && parsed < end {
+				end = parsed
+			}
+		}
+		if start < 0 || start >= len(wav) || end < start {
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(wav)))
+		w.Header().Set("Content-Length", strconv.Itoa(end-start+1))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(wav[start : end+1])
+	}))
+	defer srv.Close()
+
+	srvHost := strings.TrimPrefix(srv.URL, "http://")
+	hc := &http.Client{Transport: hostRewriteRoundTripper{targetBase: srvHost, rt: http.DefaultTransport}}
+	ytClient := ytmusic.NewClientWithHTTP(hc)
+	defer ytClient.Close()
+
+	ytDir := t.TempDir()
+	losslessDir := t.TempDir()
+	eng := NewEngine(ytClient, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.SetYouTubeCacheDir(ytDir)
+	eng.SetLosslessCacheDir(losslessDir)
+	eng.cacheRetainDelay = 80 * time.Millisecond
+	eng.preloadDelay = 0
+	eng.loadRetryDelay = 0
+
+	var mu sync.Mutex
+	resolveCounts := make(map[string]int)
+	br := 128000
+	sr := 44100
+	cl := int64(len(wav))
+	eng.resolveStream = func(_ context.Context, videoID string, _ map[string]bool) (*extraction.ExtractedStream, error) {
+		mu.Lock()
+		resolveCounts[videoID]++
+		mu.Unlock()
+		mode := "206"
+		if videoID == "yb" {
+			mode = "200"
+		}
+		return &extraction.ExtractedStream{
+			VideoID:            videoID,
+			AudioURL:           "https://rr1.googlevideo.com/videoplayback?id=" + videoID + "&mode=" + mode,
+			MimeType:           "audio/mp4",
+			Codecs:             "mp4a.40.2",
+			Itag:               140,
+			Bitrate:            &br,
+			SampleRate:         &sr,
+			ContentLengthBytes: &cl,
+			ClientName:         "VISIONOS",
+			ProfileID:          "VISIONOS_0_1__nopo",
+		}, nil
+	}
+	getResolves := func(id string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return resolveCounts[id]
+	}
+
+	waitLoaded := func(id string) Snapshot {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := eng.Snapshot()
+			if snap.Current != nil && snap.Current.ID == id && !snap.Buffering && snap.Quality.Valid() {
+				return snap
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s to load (snap=%+v)", id, eng.Snapshot())
+		return Snapshot{}
+	}
+	waitCached := func(id string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if eng.ytCache.Has(id) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s to be saved in ytCache", id)
+	}
+
+	tA := domain.Track{ID: "ya", Title: "YT Track A"}
+	tB := domain.Track{ID: "yb", Title: "YT Track B"}
+	tC := domain.Track{ID: "yc", Title: "YT Track C"}
+	tD := domain.Track{ID: "yd", Title: "YT Track D"}
+	tE := domain.Track{ID: "ye", Title: "YT Track E"}
+
+	// Play A (206 RangeReader) and verify both A and preloaded B (200 StreamBuffer) cache to disk.
+	eng.PlayTracks([]domain.Track{tA, tB, tC}, 0, false)
+	snapA := waitLoaded(tA.ID)
+	if snapA.Quality.Source != "YouTube Music" || snapA.Quality.Itag != 140 || snapA.Quality.BitrateKbps != 128 {
+		t.Fatalf("unexpected initial quality for ya: %+v", snapA.Quality)
+	}
+	waitCached(tA.ID)
+	waitCached(tB.ID)
+
+	// Next() plays preloaded/cached B without an extra resolve call.
+	resolvesB := getResolves(tB.ID)
+	eng.Next()
+	waitLoaded(tB.ID)
+	if got := getResolves(tB.ID); got != resolvesB {
+		t.Fatalf("expected Next() to play cached yb without re-resolving, before=%d after=%d", resolvesB, got)
+	}
+
+	// Prev() within grace window replays A from ytCache with preserved quality metadata and 0 extra resolves.
+	time.Sleep(20 * time.Millisecond)
+	if !eng.ytCache.Has(tA.ID) {
+		t.Fatal("expected previous YouTube track ya retained during grace window")
+	}
+	resolvesA := getResolves(tA.ID)
+	eng.Prev()
+	snapAReplay := waitLoaded(tA.ID)
+	if got := getResolves(tA.ID); got != resolvesA {
+		t.Fatalf("expected Prev() to replay ya from ytCache, before=%d after=%d", resolvesA, got)
+	}
+	if snapAReplay.Quality.Source != "YouTube Music" || snapAReplay.Quality.Itag != 140 || snapAReplay.Quality.BitrateKbps != 128 {
+		t.Fatalf("expected preserved quality metadata on cached ya replay, got %+v", snapAReplay.Quality)
+	}
+
+	// Advance A -> B -> C and wait past grace window: A must be evicted while C remains.
+	eng.Next()
+	waitLoaded(tB.ID)
+	waitCached(tC.ID)
+	eng.Next()
+	waitLoaded(tC.ID)
+	time.Sleep(180 * time.Millisecond)
+	if eng.ytCache.Has(tA.ID) {
+		t.Fatal("expected previous YouTube track ya deleted after grace window elapsed")
+	}
+	if !eng.ytCache.Has(tC.ID) {
+		t.Fatal("expected current YouTube track yc kept in ytCache")
+	}
+
+	// Corrupt cached file for yd must be deleted and transparently recovered via network resolve.
+	if err := eng.ytCache.PutFromReader(tD.ID, strings.NewReader("not-valid-audio-data"), int64(len("not-valid-audio-data"))); err != nil {
+		t.Fatalf("seed corrupt yd: %v", err)
+	}
+	eng.PlayTrack(tD, false)
+	waitLoaded(tD.ID)
+	if getResolves(tD.ID) != 1 {
+		t.Fatalf("expected corrupt yd cache to fall back to network resolve, got %d", getResolves(tD.ID))
+	}
+
+	// YouTube cache must not interfere with Lossless manual upgrade and downgrade.
+	if err := eng.ytCache.PutFromReader(tE.ID, bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("seed ytCache ye: %v", err)
+	}
+	if err := eng.losslessCache.PutFromReader(tE.ID, bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("seed losslessCache ye: %v", err)
+	}
+	eng.SetLossless(&fakeLosslessResolver{available: true, err: lossless.ErrNoMatch})
+	eng.SetLosslessMode(domain.LosslessModeManual)
+	eng.SetLosslessTracks(nil)
+
+	eng.PlayTrack(tE, false)
+	snapEYT := waitLoaded(tE.ID)
+	if snapEYT.Quality.Source != "YouTube Music" {
+		t.Fatalf("expected manual un-opted ye to play from ytCache (YouTube Music), got %+v", snapEYT.Quality)
+	}
+	eng.SetTrackLossless(tE.ID, true)
+	eng.ReloadCurrentTrack()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := eng.Snapshot(); !snap.Buffering && snap.Quality.Source == "Monochrome" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := eng.Snapshot().Quality; got.Source != "Monochrome" {
+		t.Fatalf("expected upgraded ye to play from losslessCache (Monochrome), got %+v", got)
+	}
+	eng.SetTrackLossless(tE.ID, false)
+	eng.ReloadCurrentTrack()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := eng.Snapshot(); !snap.Buffering && snap.Quality.Source == "YouTube Music" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := eng.Snapshot().Quality; got.Source != "YouTube Music" {
+		t.Fatalf("expected downgraded ye to replay from ytCache (YouTube Music), got %+v", got)
+	}
+}

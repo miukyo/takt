@@ -1,8 +1,14 @@
 package ytmusic
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,5 +197,280 @@ func TestSignedInFirstCooldownAndExclusions(t *testing.T) {
 	c.ClearAuthSession()
 	if c.shouldTrySignedInFirst(nil) {
 		t.Fatal("cleared auth must not try signed-in-first")
+	}
+}
+
+func testWatchHTML(visitorData string) string {
+	return `<html><script>ytcfg.set({"INNERTUBE_CLIENT_VERSION":"2.20260708.00.00","VISITOR_DATA":"` + visitorData + `","PLAYER_JS_URL":"/s/player/abcd1234/player_ias.vflset/en_US/base.js"});var playerConfig={"signatureTimestamp":20123};</script></html>`
+}
+
+func testSWData(visitorData string) string {
+	return ")]}'\n" + `[[null,null,[[["","","","","","","","","","","","","","` + visitorData + `"]]]]]`
+}
+
+func testMP4PlayerResponse(videoID string) string {
+	b, _ := json.Marshal(map[string]any{
+		"playabilityStatus": map[string]any{"status": "OK"},
+		"videoDetails": map[string]any{
+			"videoId":       videoID,
+			"lengthSeconds": "180",
+		},
+		"streamingData": map[string]any{
+			"expiresInSeconds": "21600",
+			"adaptiveFormats": []map[string]any{
+				{
+					"itag":            140,
+					"mimeType":        `audio/mp4; codecs="mp4a.40.2"`,
+					"bitrate":         130500,
+					"audioSampleRate": "44100",
+					"contentLength":   "2800000",
+					"url":             "https://rr1.googlevideo.com/videoplayback?itag=140&expire=2000000000",
+				},
+			},
+		},
+	})
+	return string(b)
+}
+
+func testPlayabilityErrorResponse(videoID, status, reason string, ageReason *int) string {
+	ps := map[string]any{"status": status, "reason": reason}
+	if ageReason != nil {
+		ps["desktopLegacyAgeGateReason"] = *ageReason
+	}
+	b, _ := json.Marshal(map[string]any{
+		"playabilityStatus": ps,
+		"videoDetails":      map[string]any{"videoId": videoID},
+	})
+	return string(b)
+}
+
+func testHTTPResponse(status int, contentType, body string) *http.Response {
+	hdr := make(http.Header)
+	if contentType != "" {
+		hdr.Set("Content-Type", contentType)
+	}
+	return &http.Response{
+		StatusCode: status,
+		Header:     hdr,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+type decodedPlayerReq struct {
+	VideoID string `json:"videoId"`
+	Context struct {
+		Client struct {
+			ClientName    string `json:"clientName"`
+			ClientVersion string `json:"clientVersion"`
+			VisitorData   string `json:"visitorData"`
+			DeviceModel   string `json:"deviceModel"`
+		} `json:"client"`
+	} `json:"context"`
+}
+
+func TestResolveAudioStreamRecoversFromUnavailableWithFreshAnonymousSession(t *testing.T) {
+	var sawFreshAnon atomic.Bool
+	var swCalls atomic.Int32
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Path == "/sw.js_data":
+			swCalls.Add(1)
+			return testHTTPResponse(http.StatusOK, "application/json", testSWData("FRESH_VD")), nil
+		case strings.HasPrefix(r.URL.Path, "/watch"):
+			return testHTTPResponse(http.StatusOK, "text/html", testWatchHTML("STALE_VD")), nil
+		case strings.HasPrefix(r.URL.Path, "/embed/"):
+			return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+		case strings.HasSuffix(r.URL.Path, "/navigation/resolve_url"):
+			return testHTTPResponse(http.StatusOK, "application/json", `{}`), nil
+		case strings.HasSuffix(r.URL.Path, "/youtubei/v1/player"):
+			var req decodedPlayerReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			cookie := r.Header.Get("Cookie")
+			if cookie == "" && req.Context.Client.VisitorData == "FRESH_VD" {
+				sawFreshAnon.Store(true)
+				return testHTTPResponse(http.StatusOK, "application/json", testMP4PlayerResponse(req.VideoID)), nil
+			}
+			return testHTTPResponse(http.StatusOK, "application/json", testPlayabilityErrorResponse(req.VideoID, "UNPLAYABLE", "Sign in to confirm you're not a bot", nil)), nil
+		default:
+			return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+		}
+	})}
+
+	c := newClientWithHTTP(hc)
+	defer c.Close()
+	if err := c.SetAuthSession("SAPISID=sap; SID=sid", "", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession: %v", err)
+	}
+	c.it.SetVisitorData("STALE_VD")
+	origExt := c.currentExtractor()
+
+	stream, err := c.ResolveAudioStream(context.Background(), "vid12345678", nil)
+	if err != nil {
+		t.Fatalf("ResolveAudioStream error = %v, want recovery", err)
+	}
+	if stream == nil || stream.VideoID != "vid12345678" {
+		t.Fatalf("unexpected stream: %+v", stream)
+	}
+	if !sawFreshAnon.Load() || swCalls.Load() == 0 {
+		t.Fatalf("expected fresh anonymous visitor recovery (sawFreshAnon=%v swCalls=%d)", sawFreshAnon.Load(), swCalls.Load())
+	}
+	if c.currentExtractor() == origExt {
+		t.Fatal("expected c.resetExtractor() to replace poisoned extractor")
+	}
+}
+
+func TestResolveAudioStreamRecoversReplacementVideoIDWithFullBudget(t *testing.T) {
+	var mu sync.Mutex
+	newIDAttempts := 0
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Path == "/sw.js_data":
+			return testHTTPResponse(http.StatusOK, "application/json", testSWData("FRESH_VD")), nil
+		case strings.HasPrefix(r.URL.Path, "/watch"):
+			return testHTTPResponse(http.StatusOK, "text/html", testWatchHTML("INIT_VD")), nil
+		case strings.HasPrefix(r.URL.Path, "/embed/"):
+			return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+		case strings.HasSuffix(r.URL.Path, "/navigation/resolve_url"):
+			return testHTTPResponse(http.StatusOK, "application/json", `{"endpoint":{"watchEndpoint":{"videoId":"newVid67890"}}}`), nil
+		case strings.HasSuffix(r.URL.Path, "/youtubei/v1/player"):
+			var req decodedPlayerReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if req.VideoID == "oldVid12345" {
+				return testHTTPResponse(http.StatusOK, "application/json", testPlayabilityErrorResponse(req.VideoID, "ERROR", "Video unavailable", nil)), nil
+			}
+			mu.Lock()
+			newIDAttempts++
+			n := newIDAttempts
+			mu.Unlock()
+			if n <= 1 {
+				return testHTTPResponse(http.StatusOK, "application/json", testPlayabilityErrorResponse(req.VideoID, "UNPLAYABLE", "Not available", nil)), nil
+			}
+			return testHTTPResponse(http.StatusOK, "application/json", testMP4PlayerResponse(req.VideoID)), nil
+		default:
+			return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+		}
+	})}
+
+	c := newClientWithHTTP(hc)
+	defer c.Close()
+	c.it.SetVisitorData("INIT_VD")
+
+	stream, err := c.ResolveAudioStream(context.Background(), "oldVid12345", nil)
+	if err != nil {
+		t.Fatalf("ResolveAudioStream error = %v, want replacement recovery", err)
+	}
+	if stream == nil || stream.VideoID != "newVid67890" {
+		t.Fatalf("expected replacement VideoID newVid67890, got %+v", stream)
+	}
+}
+
+func TestResolveAudioStreamRecoversViaFallbackOverrideWhenAutoUnavailable(t *testing.T) {
+	newMock := func(allowVisionOS, allowSamsung bool, hitVisionOS, hitSamsung *atomic.Bool) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case r.URL.Path == "/sw.js_data":
+				return testHTTPResponse(http.StatusOK, "application/json", testSWData("FRESH_VD")), nil
+			case strings.HasPrefix(r.URL.Path, "/watch"):
+				return testHTTPResponse(http.StatusOK, "text/html", testWatchHTML("INIT_VD")), nil
+			case strings.HasPrefix(r.URL.Path, "/embed/"):
+				return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+			case strings.HasSuffix(r.URL.Path, "/navigation/resolve_url"):
+				return testHTTPResponse(http.StatusOK, "application/json", `{}`), nil
+			case strings.HasSuffix(r.URL.Path, "/youtubei/v1/player"):
+				var req decodedPlayerReq
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				isVisionOS := req.Context.Client.ClientName == "VISIONOS" && req.Context.Client.ClientVersion == "1.02"
+				isSamsung := req.Context.Client.ClientName == "TVHTML5" && req.Context.Client.DeviceModel == "UKS9800"
+				if isVisionOS {
+					hitVisionOS.Store(true)
+					if allowVisionOS {
+						return testHTTPResponse(http.StatusOK, "application/json", testMP4PlayerResponse(req.VideoID)), nil
+					}
+				}
+				if isSamsung {
+					hitSamsung.Store(true)
+					if allowSamsung {
+						return testHTTPResponse(http.StatusOK, "application/json", testMP4PlayerResponse(req.VideoID)), nil
+					}
+				}
+				return testHTTPResponse(http.StatusOK, "application/json", testPlayabilityErrorResponse(req.VideoID, "UNPLAYABLE", "Video unavailable", nil)), nil
+			default:
+				return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+			}
+		})}
+	}
+
+	var hitV, hitS atomic.Bool
+	c1 := newClientWithHTTP(newMock(true, true, &hitV, &hitS))
+	defer c1.Close()
+	c1.it.SetVisitorData("INIT_VD")
+	s1, err := c1.ResolveAudioStream(context.Background(), "vid12345678", nil)
+	if err != nil {
+		t.Fatalf("VISIONOS override failed: %v", err)
+	}
+	if s1.ProfileID != "VISIONOS__nopo" {
+		t.Fatalf("ProfileID = %q, want VISIONOS__nopo", s1.ProfileID)
+	}
+
+	hitV.Store(false)
+	hitS.Store(false)
+	c2 := newClientWithHTTP(newMock(false, true, &hitV, &hitS))
+	defer c2.Close()
+	c2.it.SetVisitorData("INIT_VD")
+	s2, err := c2.ResolveAudioStream(context.Background(), "vid12345678", map[string]bool{"VISIONOS": true})
+	if err != nil {
+		t.Fatalf("TVHTML5_SAMSUNG override failed: %v", err)
+	}
+	if hitV.Load() {
+		t.Fatal("excluded VISIONOS override must not be attempted")
+	}
+	if s2.ProfileID != "TVHTML5_SAMSUNG__nopo" {
+		t.Fatalf("ProfileID = %q, want TVHTML5_SAMSUNG__nopo", s2.ProfileID)
+	}
+
+	hitV.Store(false)
+	hitS.Store(false)
+	c3 := newClientWithHTTP(newMock(true, true, &hitV, &hitS))
+	defer c3.Close()
+	c3.it.SetVisitorData("INIT_VD")
+	_, err = c3.ResolveAudioStream(context.Background(), "vid12345678", map[string]bool{"VISIONOS": true, "TVHTML5_SAMSUNG": true})
+	if err == nil {
+		t.Fatal("expected error when both fallback overrides are excluded")
+	}
+	if hitV.Load() || hitS.Load() {
+		t.Fatalf("excluded overrides must not be called (visionOS=%v samsung=%v)", hitV.Load(), hitS.Load())
+	}
+}
+
+func TestResolveAudioStreamDoesNotRecoverAgeRestricted(t *testing.T) {
+	var swCalls atomic.Int32
+	ageReason := 1
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Path == "/sw.js_data":
+			swCalls.Add(1)
+			return testHTTPResponse(http.StatusOK, "application/json", testSWData("FRESH_VD")), nil
+		case strings.HasPrefix(r.URL.Path, "/watch"):
+			return testHTTPResponse(http.StatusOK, "text/html", testWatchHTML("INIT_VD")), nil
+		case strings.HasSuffix(r.URL.Path, "/youtubei/v1/player"):
+			var req decodedPlayerReq
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			return testHTTPResponse(http.StatusOK, "application/json", testPlayabilityErrorResponse(req.VideoID, "LOGIN_REQUIRED", "Sign in to confirm your age", &ageReason)), nil
+		default:
+			return testHTTPResponse(http.StatusNotFound, "text/plain", ""), nil
+		}
+	})}
+
+	c := newClientWithHTTP(hc)
+	defer c.Close()
+	c.it.SetVisitorData("INIT_VD")
+
+	_, err := c.ResolveAudioStream(context.Background(), "vid12345678", nil)
+	var rErr *extraction.StreamResolveError
+	if !errors.As(err, &rErr) || rErr.Reason != extraction.ReasonAgeRestricted {
+		t.Fatalf("expected ReasonAgeRestricted, got %v", err)
+	}
+	if swCalls.Load() != 0 {
+		t.Fatalf("expected 0 recovery /sw.js_data calls for age-restricted track, got %d", swCalls.Load())
 	}
 }

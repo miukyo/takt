@@ -32,9 +32,10 @@ func (f *cachedAudioFile) Size() int64 { return f.size }
 
 // LosslessAudioCache stores completed lossless audio files on disk with size and TTL limits.
 type LosslessAudioCache struct {
-	dir      string
-	maxBytes int64
-	ttl      time.Duration
+	dir       string
+	keyPrefix string
+	maxBytes  int64
+	ttl       time.Duration
 
 	writes  atomic.Uint64
 	pruning atomic.Bool
@@ -44,6 +45,16 @@ type LosslessAudioCache struct {
 // NewLosslessAudioCache creates a bounded streaming disk cache rooted at dir.
 // It returns nil if dir is empty or cannot be created.
 func NewLosslessAudioCache(dir string) *LosslessAudioCache {
+	return newAudioCache(dir, "v1|lossless|")
+}
+
+// NewYouTubeAudioCache creates a bounded streaming disk cache for YouTube audio rooted at dir.
+// It returns nil if dir is empty or cannot be created.
+func NewYouTubeAudioCache(dir string) *LosslessAudioCache {
+	return newAudioCache(dir, "v1|yt|")
+}
+
+func newAudioCache(dir, keyPrefix string) *LosslessAudioCache {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return nil
@@ -51,10 +62,14 @@ func NewLosslessAudioCache(dir string) *LosslessAudioCache {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil
 	}
+	if keyPrefix == "" {
+		keyPrefix = "v1|lossless|"
+	}
 	return &LosslessAudioCache{
-		dir:      dir,
-		maxBytes: defaultLosslessCacheMaxBytes,
-		ttl:      defaultLosslessCacheTTL,
+		dir:       dir,
+		keyPrefix: keyPrefix,
+		maxBytes:  defaultLosslessCacheMaxBytes,
+		ttl:       defaultLosslessCacheTTL,
 	}
 }
 
@@ -67,7 +82,11 @@ func (c *LosslessAudioCache) Dir() string {
 }
 
 func (c *LosslessAudioCache) keyPath(trackID string) string {
-	sum := sha256.Sum256([]byte("v1|lossless|" + strings.TrimSpace(trackID)))
+	prefix := c.keyPrefix
+	if prefix == "" {
+		prefix = "v1|lossless|"
+	}
+	sum := sha256.Sum256([]byte(prefix + strings.TrimSpace(trackID)))
 	return filepath.Join(c.dir, hex.EncodeToString(sum[:])+".audio")
 }
 

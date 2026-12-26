@@ -117,6 +117,16 @@ type Snapshot struct {
 	Loudness        LoudnessStatus
 }
 
+type cachedYTStreamMeta struct {
+	ClientName string
+	ProfileID  string
+	MimeType   string
+	Codecs     string
+	Itag       int
+	Bitrate    int
+	SampleRate int
+}
+
 // Engine manages pure-Go audio streaming, queue progression, and OS media controls.
 type Engine struct {
 	yt  *ytmusic.Client
@@ -131,6 +141,7 @@ type Engine struct {
 	activeProfile     string
 	activeClient      string
 	activeQuality     domain.AudioQuality
+	activeFromCache   bool
 	activeExcluded    map[string]bool
 	recoveryAttempt   int
 	losslessAttempt   int
@@ -154,6 +165,8 @@ type Engine struct {
 	resolveStream     audioStreamResolver
 	lossless          losslessResolver
 	losslessCache     *LosslessAudioCache
+	ytCache           *LosslessAudioCache
+	ytCacheMeta       map[string]cachedYTStreamMeta
 	losslessMode      string
 	losslessTracks    map[string]struct{}
 	cacheRetainDelay  time.Duration
@@ -245,6 +258,7 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		e.fetchUpNext = e.defaultFetchUpNext
 		e.histReporter = yt
 		e.losslessCache = NewLosslessAudioCache(cache.DefaultDir("lossless-audio"))
+		e.ytCache = NewYouTubeAudioCache(cache.DefaultDir("yt-audio"))
 	}
 	if q := slices.Clone(prefs.Queue); len(q) > 0 {
 		idx := prefs.QueueIndex
@@ -513,6 +527,35 @@ func (e *Engine) SetLosslessCacheDir(dir string) {
 	e.mu.Lock()
 	e.losslessCache = c
 	e.mu.Unlock()
+}
+
+// SetYouTubeCacheDir configures the persistent YouTube audio disk cache directory.
+func (e *Engine) SetYouTubeCacheDir(dir string) {
+	c := NewYouTubeAudioCache(dir)
+	e.mu.Lock()
+	e.ytCache = c
+	e.ytCacheMeta = nil
+	e.mu.Unlock()
+}
+
+// PruneAudioCaches retains only the active 2-track queue window (plus grace tracks) and enforces cache limits.
+func (e *Engine) PruneAudioCaches() {
+	e.mu.Lock()
+	lc := e.losslessCache
+	yc := e.ytCache
+	now := time.Now()
+	keep, nextExpiry := e.cacheKeepSetLocked(now)
+	e.pruneYTCacheMetaLocked(keep)
+	e.armCacheCleanupTimerLocked(now, nextExpiry)
+	e.mu.Unlock()
+	if lc != nil {
+		lc.RetainOnly(keep)
+		lc.Prune()
+	}
+	if yc != nil {
+		yc.RetainOnly(keep)
+		yc.Prune()
+	}
 }
 
 // ClearLosslessCache removes all cached lossless audio files from disk.
@@ -1659,6 +1702,7 @@ func (e *Engine) stopActiveLocked() {
 	e.activeProfile = ""
 	e.activeClient = ""
 	e.activeQuality = domain.AudioQuality{}
+	e.activeFromCache = false
 	e.activeExcluded = nil
 	e.recoveryAttempt = 0
 	e.losslessAttempt = 0
@@ -1852,7 +1896,7 @@ func (e *Engine) schedulePreloadLocked(gen uint64) *preloadedTrack {
 		return nil
 	}
 	stale := e.clearPreloadLocked()
-	if e.canUseLosslessCacheLocked(nextTrack) && e.losslessCache.Has(nextTrack.ID) {
+	if e.hasDiskCacheForTrackLocked(nextTrack) {
 		return stale
 	}
 	e.schedulePreloadTimerLocked(gen, nextTrack)
@@ -1895,12 +1939,13 @@ func (e *Engine) beginPreload(gen uint64, track domain.Track) {
 		e.mu.Unlock()
 		return
 	}
-	if e.canUseLosslessCacheLocked(track) && e.losslessCache.Has(track.ID) {
+	if e.hasDiskCacheForTrackLocked(track) {
 		e.mu.Unlock()
 		return
 	}
 	stale := e.preload
 	saveCache := e.losslessCache
+	saveYTCache := e.ytCache
 	ctx, cancel := context.WithCancel(context.Background())
 	pre := &preloadedTrack{
 		trackID: track.ID,
@@ -1926,19 +1971,7 @@ func (e *Engine) beginPreload(gen uint64, track domain.Track) {
 		pre.mu.Unlock()
 		return
 	}
-	if stream.ProfileID == lossless.ProfileID && saveCache != nil && track.ID != "" {
-		if saver, ok := closer.(streamCacheSaver); ok {
-			lc := saveCache
-			tid := track.ID
-			saver.EnableSaveOnComplete(func(r io.Reader, size int64) {
-				if !e.isTrackAllowedInLosslessCache(tid) {
-					return
-				}
-				_ = lc.PutFromReader(tid, r, size)
-				e.pruneLosslessCacheNow()
-			})
-		}
-	}
+	e.attachAudioCacheSaver(closer, stream, track.ID, true, saveCache, saveYTCache)
 	pre.mu.Lock()
 	if pre.closed || ctx.Err() != nil {
 		pre.err = context.Canceled
@@ -2015,7 +2048,152 @@ func (e *Engine) cacheKeepSetLocked(now time.Time) (map[string]struct{}, time.Ti
 	return keep, nextExpiry
 }
 
-func (e *Engine) isTrackAllowedInLosslessCache(trackID string) bool {
+func cachedYTStreamMetaFrom(stream *extraction.ExtractedStream) cachedYTStreamMeta {
+	if stream == nil {
+		return cachedYTStreamMeta{}
+	}
+	var bitrate, sampleRate int
+	if stream.Bitrate != nil && *stream.Bitrate > 0 {
+		bitrate = *stream.Bitrate
+	}
+	if stream.SampleRate != nil && *stream.SampleRate > 0 {
+		sampleRate = *stream.SampleRate
+	}
+	return cachedYTStreamMeta{
+		ClientName: stream.ClientName,
+		ProfileID:  stream.ProfileID,
+		MimeType:   stream.MimeType,
+		Codecs:     stream.Codecs,
+		Itag:       stream.Itag,
+		Bitrate:    bitrate,
+		SampleRate: sampleRate,
+	}
+}
+
+func (e *Engine) rememberYTCacheMeta(trackID string, meta cachedYTStreamMeta) {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
+		return
+	}
+	e.mu.Lock()
+	if e.ytCacheMeta == nil {
+		e.ytCacheMeta = make(map[string]cachedYTStreamMeta)
+	}
+	e.ytCacheMeta[trackID] = meta
+	e.mu.Unlock()
+}
+
+func (e *Engine) deleteYTCacheMeta(trackID string) {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
+		return
+	}
+	e.mu.Lock()
+	delete(e.ytCacheMeta, trackID)
+	e.mu.Unlock()
+}
+
+func (e *Engine) pruneYTCacheMetaLocked(keep map[string]struct{}) {
+	for id := range e.ytCacheMeta {
+		if _, ok := keep[id]; !ok {
+			delete(e.ytCacheMeta, id)
+		}
+	}
+}
+
+func (e *Engine) buildCachedYTStream(trackID string) *extraction.ExtractedStream {
+	e.mu.Lock()
+	meta := e.ytCacheMeta[strings.TrimSpace(trackID)]
+	e.mu.Unlock()
+	clientName := meta.ClientName
+	if clientName == "" {
+		clientName = "YouTube Music"
+	}
+	mimeType := meta.MimeType
+	if mimeType == "" {
+		mimeType = "audio/mp4"
+	}
+	codecs := meta.Codecs
+	if codecs == "" {
+		codecs = "mp4a.40.2"
+	}
+	s := &extraction.ExtractedStream{
+		VideoID:    trackID,
+		ClientName: clientName,
+		ProfileID:  meta.ProfileID,
+		MimeType:   mimeType,
+		Codecs:     codecs,
+		Itag:       meta.Itag,
+	}
+	if meta.Bitrate > 0 {
+		br := meta.Bitrate
+		s.Bitrate = &br
+	}
+	if meta.SampleRate > 0 {
+		sr := meta.SampleRate
+		s.SampleRate = &sr
+	}
+	return s
+}
+
+func (e *Engine) hasDiskCacheForTrackLocked(track domain.Track) bool {
+	if e.shouldUseLosslessForTrackLocked(track) {
+		return e.canUseLosslessCacheLocked(track) && e.losslessCache.Has(track.ID)
+	}
+	return e.ytCache != nil && e.ytCache.Has(track.ID)
+}
+
+func (e *Engine) canUseYouTubeCacheLocked(track domain.Track, excluded map[string]bool) bool {
+	return e.ytCache != nil && (!e.canResolveLosslessLocked(track) || excluded[lossless.ProfileID])
+}
+
+func (e *Engine) attachAudioCacheSaver(
+	closer io.Closer,
+	stream *extraction.ExtractedStream,
+	trackID string,
+	isLossless bool,
+	losslessCache, ytCache *LosslessAudioCache,
+) {
+	if closer == nil || stream == nil || trackID == "" {
+		return
+	}
+	saver, ok := closer.(streamCacheSaver)
+	if !ok {
+		return
+	}
+	if stream.ProfileID == lossless.ProfileID {
+		if !isLossless || losslessCache == nil {
+			return
+		}
+		lc := losslessCache
+		tid := trackID
+		saver.EnableSaveOnComplete(func(r io.Reader, size int64) {
+			if !e.isTrackAllowedInAudioCache(tid) {
+				return
+			}
+			_ = lc.PutFromReader(tid, r, size)
+			e.pruneAudioCachesNow()
+		})
+		return
+	}
+	if ytCache == nil {
+		return
+	}
+	yc := ytCache
+	tid := trackID
+	meta := cachedYTStreamMetaFrom(stream)
+	saver.EnableSaveOnComplete(func(r io.Reader, size int64) {
+		if !e.isTrackAllowedInAudioCache(tid) {
+			return
+		}
+		if err := yc.PutFromReader(tid, r, size); err == nil {
+			e.rememberYTCacheMeta(tid, meta)
+		}
+		e.pruneAudioCachesNow()
+	})
+}
+
+func (e *Engine) isTrackAllowedInAudioCache(trackID string) bool {
 	trackID = strings.TrimSpace(trackID)
 	if trackID == "" {
 		return false
@@ -2039,18 +2217,23 @@ func (e *Engine) armCacheCleanupTimerLocked(now, nextExpiry time.Time) {
 	if delay < time.Millisecond {
 		delay = time.Millisecond
 	}
-	e.cacheCleanupTimer = time.AfterFunc(delay, e.pruneLosslessCacheNow)
+	e.cacheCleanupTimer = time.AfterFunc(delay, e.pruneAudioCachesNow)
 }
 
-func (e *Engine) pruneLosslessCacheNow() {
+func (e *Engine) pruneAudioCachesNow() {
 	e.mu.Lock()
 	lc := e.losslessCache
+	yc := e.ytCache
 	now := time.Now()
 	keep, nextExpiry := e.cacheKeepSetLocked(now)
+	e.pruneYTCacheMetaLocked(keep)
 	e.armCacheCleanupTimerLocked(now, nextExpiry)
 	e.mu.Unlock()
 	if lc != nil {
 		lc.RetainOnly(keep)
+	}
+	if yc != nil {
+		yc.RetainOnly(keep)
 	}
 }
 
@@ -2070,11 +2253,16 @@ func (e *Engine) scheduleCacheCleanupLocked(prevTrackID string) func() {
 		}
 	}
 	lc := e.losslessCache
+	yc := e.ytCache
 	keep, nextExpiry := e.cacheKeepSetLocked(now)
+	e.pruneYTCacheMetaLocked(keep)
 	e.armCacheCleanupTimerLocked(now, nextExpiry)
 	return func() {
 		if lc != nil {
 			lc.RetainOnly(keep)
+		}
+		if yc != nil {
+			yc.RetainOnly(keep)
 		}
 	}
 }
@@ -2117,6 +2305,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 	ctx, cancel := context.WithCancel(context.Background())
 	var preHit, preStale *preloadedTrack
 	var localCache *LosslessAudioCache
+	var localYTCache *LosslessAudioCache
 	allowPreload := resumePos == 0 && losslessAttempt == 0 && len(excluded) == 0 && specYT == nil
 
 	e.mu.Lock()
@@ -2141,7 +2330,11 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 	if !excluded[lossless.ProfileID] && e.canUseLosslessCacheLocked(track) {
 		localCache = e.losslessCache
 	}
+	if e.canUseYouTubeCacheLocked(track, excluded) {
+		localYTCache = e.ytCache
+	}
 	saveCache := e.losslessCache
+	saveYTCache := e.ytCache
 	maxAge := e.preloadMaxAge
 	if specYT == nil && preHit == nil && losslessAttempt == 0 && !excluded[lossless.ProfileID] &&
 		e.canResolveLosslessLocked(track) && e.canResolveYouTube() && (localCache == nil || !localCache.Has(track.ID)) {
@@ -2196,6 +2389,15 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 					ClientName: lossless.ClientName,
 					ProfileID:  lossless.ProfileID,
 				}
+				reader = f
+				closer = f
+				fromCache = true
+			}
+		}
+
+		if reader == nil && localYTCache != nil {
+			if f, ok := localYTCache.Open(track.ID); ok {
+				stream = e.buildCachedYTStream(track.ID)
 				reader = f
 				closer = f
 				fromCache = true
@@ -2283,7 +2485,21 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 			if !fromCache {
 				e.reportStreamPlayable(stream, false)
 			}
-			if !e.scheduleLoadRetry(gen, track, resumePos, excluded, attempt, stream.ProfileID, stream.ClientName) {
+			retryProfile, retryClient := stream.ProfileID, stream.ClientName
+			if fromCache {
+				if stream.ProfileID == lossless.ProfileID {
+					if localCache != nil {
+						localCache.Delete(track.ID)
+					}
+				} else {
+					if localYTCache != nil {
+						localYTCache.Delete(track.ID)
+					}
+					e.deleteYTCacheMeta(track.ID)
+					retryProfile, retryClient = "", ""
+				}
+			}
+			if !e.scheduleLoadRetry(gen, track, resumePos, excluded, attempt, retryProfile, retryClient) {
 				e.failLoad(gen, "Could not decode audio: "+err.Error())
 			}
 			return
@@ -2342,6 +2558,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		}
 		q := buildAudioQuality(stream, probe, respMeta, totalBytes, dur)
 		e.activeQuality = q
+		e.activeFromCache = fromCache
 		var rep *playbackSession
 		var startTask func()
 		if e.histReporter != nil && e.histReporter.IsAuthenticated() {
@@ -2353,18 +2570,8 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		e.mu.Unlock()
 		discardPreload(stalePre)
 
-		if !fromCache && stream.ProfileID == lossless.ProfileID && q.Lossless && saveCache != nil && track.ID != "" {
-			if saver, ok := closer.(streamCacheSaver); ok {
-				lc := saveCache
-				tid := track.ID
-				saver.EnableSaveOnComplete(func(r io.Reader, size int64) {
-					if !e.isTrackAllowedInLosslessCache(tid) {
-						return
-					}
-					_ = lc.PutFromReader(tid, r, size)
-					e.pruneLosslessCacheNow()
-				})
-			}
+		if !fromCache {
+			e.attachAudioCacheSaver(closer, stream, track.ID, q.Lossless, saveCache, saveYTCache)
 		}
 
 		if stream.ProfileID == lossless.ProfileID {
@@ -2833,6 +3040,7 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 	track := e.activeTrack
 	profile := e.activeProfile
 	client := e.activeClient
+	fromCache := e.activeFromCache
 	excluded := maps.Clone(e.activeExcluded)
 	attempt := e.recoveryAttempt
 	lAttempt := e.losslessAttempt
@@ -2862,6 +3070,24 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 	premature := dur > 15*time.Second && pos > 0 && pos < dur-margin
 
 	if err != nil || premature {
+		retryProfile, retryClient := profile, client
+		if fromCache {
+			e.mu.Lock()
+			lc := e.losslessCache
+			yc := e.ytCache
+			e.mu.Unlock()
+			if profile == lossless.ProfileID {
+				if lc != nil {
+					lc.Delete(track.ID)
+				}
+			} else {
+				if yc != nil {
+					yc.Delete(track.ID)
+				}
+				e.deleteYTCacheMeta(track.ID)
+				retryProfile, retryClient = "", ""
+			}
+		}
 		if profile == lossless.ProfileID {
 			failedSource := mediaErrorSource(err)
 			if failedSource == "" && streamMetaFn != nil {
@@ -2877,7 +3103,7 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 			if e.retryOrFallbackLossless(gen, track, pos, excluded, lAttempt, failedSource, cause) {
 				return
 			}
-		} else if e.scheduleLoadRetry(gen, track, pos, excluded, attempt, profile, client) {
+		} else if e.scheduleLoadRetry(gen, track, pos, excluded, attempt, retryProfile, retryClient) {
 			return
 		}
 		e.mu.Lock()

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/miukyo/innertubex"
 	"github.com/miukyo/innertubex/extraction"
 )
 
@@ -17,10 +18,17 @@ import (
 var ErrUnsupportedStream = errors.New("stream format is not supported by pure-Go audio decoder")
 
 const (
-	signedInStreamProfile = "WEB_REMIX"
-	signedInFailureLimit  = 3
-	signedInPause         = 30 * time.Minute
+	signedInStreamProfile   = "WEB_REMIX"
+	signedInFailureLimit    = 3
+	signedInPause           = 30 * time.Minute
+	freshVisitorDataTimeout = 4 * time.Second
+	fallbackOverrideTimeout = 12 * time.Second
 )
+
+var fallbackOverrides = []struct{ id, clientName string }{
+	{id: "VISIONOS", clientName: "VISIONOS"},
+	{id: "TVHTML5_SAMSUNG", clientName: "TVHTML5"},
+}
 
 // UnsupportedStreamError identifies a stream whose container or codec cannot be decoded locally.
 type UnsupportedStreamError struct {
@@ -54,7 +62,8 @@ func (c *Client) ResolveAudioStream(ctx context.Context, videoID string, exclude
 	if strings.TrimSpace(videoID) == "" {
 		return nil, errors.New("missing video ID")
 	}
-	if c == nil || c.extractor == nil {
+	ext := c.currentExtractor()
+	if c == nil || ext == nil {
 		return nil, errors.New("YouTube Music stream extractor is unavailable")
 	}
 	hints := extraction.DefaultContentHints()
@@ -65,39 +74,55 @@ func (c *Client) ResolveAudioStream(ctx context.Context, videoID string, exclude
 	if !signedOut && c.shouldTrySignedInFirst(excludedClients) {
 		signedHints := hints
 		signedHints.PlaybackClientOverrideID = signedInStreamProfile
-		stream, err := c.extractor.Extract(ctx, videoID, signedHints, excludedClients, extraction.AudioQualityMP4, "")
-		if err == nil {
-			err = validateAudioStream(stream, videoID)
-		}
+		stream, err := extractValidated(ctx, ext, videoID, signedHints, excludedClients)
 		if err == nil {
 			return stream, nil
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		profile := signedInStreamProfile
-		var unsupported *UnsupportedStreamError
-		if errors.As(err, &unsupported) && unsupported.ProfileID != "" {
-			profile = unsupported.ProfileID
+		if !errors.Is(err, innertubex.ErrSessionChanged) {
+			profile := signedInStreamProfile
+			var unsupported *UnsupportedStreamError
+			if errors.As(err, &unsupported) && unsupported.ProfileID != "" {
+				profile = unsupported.ProfileID
+			}
+			c.ReportStreamPlayable(profile, false)
 		}
-		c.ReportStreamPlayable(profile, false)
 	}
 
-	var stream *extraction.ExtractedStream
-	var err error
-	if signedOut && !excludedClients["WEB_REMIX_SABR"] {
-		firstExcluded := maps.Clone(excludedClients)
-		if firstExcluded == nil {
-			firstExcluded = make(map[string]bool, 1)
-		}
-		firstExcluded["WEB_REMIX_SABR"] = true
-		stream, err = c.extractor.Extract(ctx, videoID, hints, firstExcluded, extraction.AudioQualityMP4, "")
-		if err != nil && ctx.Err() == nil {
-			stream, err = c.extractor.Extract(ctx, videoID, hints, excludedClients, extraction.AudioQualityMP4, "")
-		}
-	} else {
-		stream, err = c.extractor.Extract(ctx, videoID, hints, excludedClients, extraction.AudioQualityMP4, "")
+	stream, err := extractAuto(ctx, ext, videoID, hints, excludedClients, signedOut)
+	if errors.Is(err, innertubex.ErrSessionChanged) && ctx.Err() == nil {
+		signedOut = !c.hasSessionCookie()
+		ext = c.currentExtractor()
+		stream, err = extractAuto(ctx, ext, videoID, hints, excludedClients, signedOut)
 	}
+	if err == nil {
+		return stream, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if c.it != nil && shouldRecoverResolveError(err) {
+		recStream, recErr := c.recoverAudioStream(ctx, videoID, hints, excludedClients, err)
+		if recErr == nil && recStream != nil {
+			return recStream, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, err
+}
+
+func extractValidated(
+	ctx context.Context,
+	ext *extraction.InnerTubeExtractor,
+	videoID string,
+	hints extraction.ContentHints,
+	excluded map[string]bool,
+) (*extraction.ExtractedStream, error) {
+	stream, err := ext.Extract(ctx, videoID, hints, excluded, extraction.AudioQualityMP4, "")
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +130,111 @@ func (c *Client) ResolveAudioStream(ctx context.Context, videoID string, exclude
 		return nil, err
 	}
 	return stream, nil
+}
+
+func extractAuto(
+	ctx context.Context,
+	ext *extraction.InnerTubeExtractor,
+	videoID string,
+	hints extraction.ContentHints,
+	excluded map[string]bool,
+	avoidWebRemixSabrFirst bool,
+) (*extraction.ExtractedStream, error) {
+	if avoidWebRemixSabrFirst && !excluded["WEB_REMIX_SABR"] {
+		firstExcluded := maps.Clone(excluded)
+		if firstExcluded == nil {
+			firstExcluded = make(map[string]bool, 1)
+		}
+		firstExcluded["WEB_REMIX_SABR"] = true
+		stream, err := extractValidated(ctx, ext, videoID, hints, firstExcluded)
+		if err == nil {
+			return stream, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return extractValidated(ctx, ext, videoID, hints, excluded)
+}
+
+func shouldRecoverResolveError(err error) bool {
+	var resolveErr *extraction.StreamResolveError
+	if !errors.As(err, &resolveErr) {
+		return false
+	}
+	return resolveErr.Reason == extraction.ReasonUnavailable || resolveErr.Reason == extraction.ReasonNoPlayableStream
+}
+
+func isUnavailableResolveError(err error) bool {
+	var resolveErr *extraction.StreamResolveError
+	return errors.As(err, &resolveErr) && resolveErr.Reason == extraction.ReasonUnavailable
+}
+
+func isOverrideExcluded(excluded map[string]bool, manifestID, clientName string) bool {
+	return excluded[manifestID] || excluded[clientName] || excluded[manifestID+"__nopo"] || excluded[manifestID+"__po"]
+}
+
+func (c *Client) recoverAudioStream(
+	ctx context.Context,
+	videoID string,
+	hints extraction.ContentHints,
+	excludedClients map[string]bool,
+	origErr error,
+) (*extraction.ExtractedStream, error) {
+	iso := c.it.CreateIsolatedSession(false)
+	defer iso.Close()
+	iso.SetVisitorData("")
+	vdCtx, vdCancel := context.WithTimeout(ctx, freshVisitorDataTimeout)
+	_, _ = iso.FetchFreshVisitorData(vdCtx)
+	vdCancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	isoExt := c.newExtractorFor(iso)
+	candidates := []string{videoID}
+	if isUnavailableResolveError(origErr) {
+		repID, repErr := iso.CurrentMusicVideoID(ctx, videoID)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if repErr == nil && repID != "" && repID != videoID {
+			candidates = []string{repID, videoID}
+		}
+	}
+
+	for _, targetID := range candidates {
+		stream, err := extractAuto(ctx, isoExt, targetID, hints, excludedClients, true)
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil && stream != nil {
+			if targetID == videoID {
+				c.resetExtractor()
+			}
+			return stream, nil
+		}
+		for _, ov := range fallbackOverrides {
+			if isOverrideExcluded(excludedClients, ov.id, ov.clientName) {
+				continue
+			}
+			ovHints := hints
+			ovHints.PlaybackClientOverrideID = ov.id
+			ovCtx, ovCancel := context.WithTimeout(ctx, fallbackOverrideTimeout)
+			stream, err = extractValidated(ovCtx, isoExt, targetID, ovHints, excludedClients)
+			ovCancel()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err == nil && stream != nil {
+				if targetID == videoID {
+					c.resetExtractor()
+				}
+				return stream, nil
+			}
+		}
+	}
+	return nil, origErr
 }
 
 func (c *Client) hasSessionCookie() bool {

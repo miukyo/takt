@@ -393,6 +393,9 @@ func (s *Store) PruneCaches() {
 		f.PruneCache()
 	}
 	s.spotifyMatchCache.Prune()
+	if s.Player != nil {
+		s.Player.PruneAudioCaches()
+	}
 }
 
 // RefreshCacheSizes measures the artwork and lyrics disk cache folders in the background.

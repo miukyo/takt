@@ -47,11 +47,12 @@ func newClientWithHTTP(hc *http.Client) *Client {
 		it,
 	)
 	return &Client{
-		apiHC:     hc,
-		streamHC:  hc,
-		it:        it,
-		cipherSvc: cipherSvc,
-		extractor: ext,
+		apiHC:          hc,
+		streamHC:       hc,
+		it:             it,
+		playerCfgStore: store,
+		cipherSvc:      cipherSvc,
+		extractor:      ext,
 	}
 }
 

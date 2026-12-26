@@ -23,11 +23,12 @@ var (
 
 // Client wraps innertubex for browsing, searching, lyrics, and stream extraction.
 type Client struct {
-	apiHC     *http.Client
-	streamHC  *http.Client
-	it        *innertubex.InnerTube
-	cipherSvc *cipher.Service
-	extractor *extraction.InnerTubeExtractor
+	apiHC          *http.Client
+	streamHC       *http.Client
+	it             *innertubex.InnerTube
+	playerCfgStore *cipher.RemotePlayerConfigStore
+	cipherSvc      *cipher.Service
+	extractor      *extraction.InnerTubeExtractor
 
 	streamMu            sync.Mutex
 	signedInFailures    int
@@ -62,20 +63,49 @@ func NewClient() *Client {
 		it,
 	)
 	return &Client{
-		apiHC:     apiHC,
-		streamHC:  streamHC,
-		it:        it,
-		cipherSvc: cipherSvc,
-		extractor: ext,
+		apiHC:          apiHC,
+		streamHC:       streamHC,
+		it:             it,
+		playerCfgStore: store,
+		cipherSvc:      cipherSvc,
+		extractor:      ext,
 	}
+}
+
+func (c *Client) newExtractorFor(it *innertubex.InnerTube) *extraction.InnerTubeExtractor {
+	return extraction.NewInnerTubeExtractor(
+		extraction.NewYtConfigParser(c.apiHC, it, c.playerCfgStore, c.cipherSvc, nil),
+		c.cipherSvc,
+		it,
+	)
+}
+
+func (c *Client) currentExtractor() *extraction.InnerTubeExtractor {
+	if c == nil {
+		return nil
+	}
+	c.streamMu.Lock()
+	ext := c.extractor
+	c.streamMu.Unlock()
+	return ext
+}
+
+func (c *Client) resetExtractor() {
+	if c == nil || c.it == nil {
+		return
+	}
+	c.streamMu.Lock()
+	c.extractor = c.newExtractorFor(c.it)
+	c.streamMu.Unlock()
 }
 
 // Prewarm primes player bootstrap configs and cipher state in the background.
 func (c *Client) Prewarm(ctx context.Context) {
-	if c == nil || c.extractor == nil {
+	ext := c.currentExtractor()
+	if ext == nil {
 		return
 	}
-	_ = c.extractor.Prewarm(ctx)
+	_ = ext.Prewarm(ctx)
 }
 
 // Close releases InnerTube and cipher resources.
