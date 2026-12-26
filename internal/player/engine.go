@@ -2,10 +2,13 @@ package player
 
 import (
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"math/rand/v2"
+	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 	_ "github.com/egoist/mygo/audio/aac"
 	_ "github.com/egoist/mygo/audio/mp4"
 	"github.com/egoist/mygo/plugins/backgroundaudio"
+	"github.com/miukyo/innertubex/extraction"
 	"github.com/miukyo/innertubex/pages"
 	"github.com/miukyo/innertubex/sabr"
 
@@ -23,8 +27,10 @@ import (
 )
 
 const (
-	upNextThreshold     = 3
-	upNextRetryCooldown = 10 * time.Second
+	upNextThreshold         = 3
+	upNextRetryCooldown     = 10 * time.Second
+	maxLoadRecoveryAttempts = 2
+	loadRetryBaseDelay      = 350 * time.Millisecond
 )
 
 type upNextPage struct {
@@ -34,6 +40,8 @@ type upNextPage struct {
 }
 
 type upNextFetcherFunc func(ctx context.Context, seedVideoID, playlistID string, cont *pages.PageContinuation) (upNextPage, error)
+
+type audioStreamResolver func(ctx context.Context, videoID string, excludedClients map[string]bool) (*extraction.ExtractedStream, error)
 
 // Snapshot is an immutable view of the playback engine state emitted to the UI.
 type Snapshot struct {
@@ -81,6 +89,8 @@ type Engine struct {
 	upNextLastFail   time.Time
 	upNextCooldown   time.Duration
 	fetchUpNext      upNextFetcherFunc
+	resolveStream    audioStreamResolver
+	loadRetryDelay   time.Duration
 	closed           bool
 	ducked           bool
 	preDuckVolume    float64
@@ -131,6 +141,7 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		shuffle:        prefs.Shuffle,
 		repeat:         prefs.Repeat,
 		upNextCooldown: upNextRetryCooldown,
+		loadRetryDelay: loadRetryBaseDelay,
 		stopTick:       make(chan struct{}),
 	}
 	if yt != nil {
@@ -269,7 +280,7 @@ func (e *Engine) PlayTrack(track domain.Track, autoRadio bool) {
 	e.restored = false
 	e.resumePos = 0
 	e.lastErr = ""
-	e.buffering = e.yt != nil
+	e.buffering = e.canResolveAudio()
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
 	e.resetUpNextLocked(autoRadio)
@@ -330,7 +341,7 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 	e.resumePos = 0
 	e.shuffle = shuffle
 	e.lastErr = ""
-	e.buffering = e.yt != nil
+	e.buffering = e.canResolveAudio()
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
 	e.resetUpNextLocked(true)
@@ -371,7 +382,7 @@ func (e *Engine) jumpToQueueIndexAt(idx int, pos time.Duration) {
 	e.resumePos = 0
 	track := e.queue[idx]
 	e.lastErr = ""
-	e.buffering = e.yt != nil
+	e.buffering = e.canResolveAudio()
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
 	e.loadingPos = pos
@@ -1028,7 +1039,7 @@ func (e *Engine) startLoad(gen uint64, track domain.Track) {
 }
 
 func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Duration, excluded map[string]bool, attempt int) {
-	if e.yt == nil {
+	if !e.canResolveAudio() {
 		e.mu.Lock()
 		if gen == e.loadGen {
 			e.buffering = false
@@ -1051,12 +1062,16 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 	e.mu.Unlock()
 
 	go func() {
-		stream, err := e.yt.ResolveAudioStream(ctx, track.ID, excluded)
+		stream, err := e.resolveAudio(ctx, track.ID, excluded)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			e.failLoad(gen, "Could not resolve audio: "+err.Error())
+			profile, client := unsupportedStreamIdentity(err)
+			retryable := loadResolveErrorRetryable(err)
+			if !retryable || !e.scheduleLoadRetry(gen, track, resumePos, excluded, attempt, profile, client) {
+				e.failLoad(gen, "Could not resolve audio: "+err.Error())
+			}
 			return
 		}
 
@@ -1064,7 +1079,7 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 		var closer io.Closer
 		var streamErrFn func() error
 		if stream.SabrBootstrap != nil {
-			sabrSrc := sabr.NewAudioStream(e.yt.StreamHTTPClient(), *stream.SabrBootstrap).Reader(ctx)
+			sabrSrc := sabr.NewAudioStream(e.streamHTTPClient(), *stream.SabrBootstrap).Reader(ctx)
 			var expected int64
 			if stream.ContentLengthBytes != nil && *stream.ContentLengthBytes > 0 {
 				expected = *stream.ContentLengthBytes
@@ -1074,12 +1089,15 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 			closer = sb
 			streamErrFn = sb.Err
 		} else {
-			rr, err := NewRangeReader(ctx, e.yt.StreamHTTPClient(), stream)
+			rr, err := NewRangeReader(ctx, e.streamHTTPClient(), stream)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				e.failLoad(gen, "Could not start stream: "+err.Error())
+				e.reportStreamPlayable(stream, false)
+				if !e.scheduleLoadRetry(gen, track, resumePos, excluded, attempt, stream.ProfileID, stream.ClientName) {
+					e.failLoad(gen, "Could not start stream: "+err.Error())
+				}
 				return
 			}
 			reader = rr
@@ -1106,9 +1124,13 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 			if ctx.Err() != nil {
 				return
 			}
-			e.failLoad(gen, "Could not decode audio: "+err.Error())
+			e.reportStreamPlayable(stream, false)
+			if !e.scheduleLoadRetry(gen, track, resumePos, excluded, attempt, stream.ProfileID, stream.ClientName) {
+				e.failLoad(gen, "Could not decode audio: "+err.Error())
+			}
 			return
 		}
+		e.reportStreamPlayable(stream, true)
 
 		if resumePos > 0 {
 			target := resumePos
@@ -1157,6 +1179,116 @@ func (e *Engine) startLoadAt(gen uint64, track domain.Track, resumePos time.Dura
 		mygo.NowPlaying.Sync()
 		e.emit()
 	}()
+}
+
+func (e *Engine) canResolveAudio() bool {
+	return e.yt != nil || e.resolveStream != nil
+}
+
+func (e *Engine) resolveAudio(ctx context.Context, videoID string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+	if e.resolveStream != nil {
+		return e.resolveStream(ctx, videoID, excluded)
+	}
+	if e.yt == nil {
+		return nil, errors.New("player: no YouTube Music client")
+	}
+	return e.yt.ResolveAudioStream(ctx, videoID, excluded)
+}
+
+func (e *Engine) streamHTTPClient() *http.Client {
+	if e.yt != nil {
+		return e.yt.StreamHTTPClient()
+	}
+	return http.DefaultClient
+}
+
+func (e *Engine) reportStreamPlayable(stream *extraction.ExtractedStream, playable bool) {
+	if e.yt == nil || stream == nil {
+		return
+	}
+	e.yt.ReportStreamPlayable(stream.ProfileID, playable)
+}
+
+func unsupportedStreamIdentity(err error) (profile, client string) {
+	var unsupported *ytmusic.UnsupportedStreamError
+	if errors.As(err, &unsupported) {
+		return unsupported.ProfileID, unsupported.ClientName
+	}
+	return "", ""
+}
+
+func loadResolveErrorRetryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, ytmusic.ErrUnsupportedStream) {
+		return true
+	}
+	var resolveErr *extraction.StreamResolveError
+	if errors.As(err, &resolveErr) {
+		switch resolveErr.Reason {
+		case extraction.ReasonAgeRestricted, extraction.ReasonUnavailable,
+			extraction.ReasonNoMusicVideo, extraction.ReasonExplicitUnsupported:
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) scheduleLoadRetry(
+	gen uint64,
+	track domain.Track,
+	resumePos time.Duration,
+	excluded map[string]bool,
+	attempt int,
+	profile string,
+	client string,
+) bool {
+	if attempt >= maxLoadRecoveryAttempts || !e.canResolveAudio() || strings.TrimSpace(track.ID) == "" {
+		return false
+	}
+	nextExcluded := maps.Clone(excluded)
+	if nextExcluded == nil {
+		nextExcluded = make(map[string]bool, 2)
+	}
+	if profile != "" {
+		nextExcluded[profile] = true
+	}
+	if attempt >= 1 && client != "" {
+		nextExcluded[client] = true
+	}
+	nextAttempt := attempt + 1
+	var delay time.Duration
+	if e.loadRetryDelay > 0 {
+		delay = e.loadRetryDelay * time.Duration(nextAttempt)
+	}
+
+	e.mu.Lock()
+	if e.closed || gen != e.loadGen {
+		e.mu.Unlock()
+		return false
+	}
+	newGen := e.nextGenLocked()
+	e.stopActiveLocked()
+	e.buffering = true
+	e.lastErr = ""
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+	if cb != nil {
+		cb(snap)
+	}
+	if delay > 0 {
+		go func() {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			<-timer.C
+			e.startLoadAt(newGen, track, resumePos, nextExcluded, nextAttempt)
+		}()
+	} else {
+		e.startLoadAt(newGen, track, resumePos, nextExcluded, nextAttempt)
+	}
+	return true
 }
 
 func (e *Engine) updateNowPlaying(ctx context.Context, gen uint64, track domain.Track, dur time.Duration) {
@@ -1241,35 +1373,16 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 	}
 	premature := dur > 20*time.Second && pos > 5*time.Second && pos < dur-5*time.Second
 
-	if (err != nil || premature) && attempt < 2 && e.yt != nil && track.ID != "" {
-		nextExcluded := maps.Clone(excluded)
-		if nextExcluded == nil {
-			nextExcluded = make(map[string]bool)
-		}
-		if profile != "" {
-			nextExcluded[profile] = true
-		}
-		if attempt >= 1 && client != "" {
-			nextExcluded[client] = true
-		}
-
-		e.mu.Lock()
-		if e.closed || gen != e.loadGen {
-			e.mu.Unlock()
+	if err != nil || premature {
+		if e.scheduleLoadRetry(gen, track, pos, excluded, attempt, profile, client) {
 			return
 		}
-		newGen := e.nextGenLocked()
-		e.stopActiveLocked()
-		e.buffering = true
-		e.lastErr = ""
-		snap := e.snapshotLocked()
-		cb := e.onChange
+		e.mu.Lock()
+		current := !e.closed && gen == e.loadGen
 		e.mu.Unlock()
-		if cb != nil {
-			cb(snap)
+		if !current {
+			return
 		}
-		e.startLoadAt(newGen, track, pos, nextExcluded, attempt+1)
-		return
 	}
 
 	if err != nil {

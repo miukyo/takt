@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/miukyo/innertubex"
@@ -27,6 +28,10 @@ type Client struct {
 	it        *innertubex.InnerTube
 	cipherSvc *cipher.Service
 	extractor *extraction.InnerTubeExtractor
+
+	streamMu            sync.Mutex
+	signedInFailures    int
+	signedInPausedUntil time.Time
 }
 
 // NewClientWithHTTP creates a YouTube Music client using the supplied HTTP client

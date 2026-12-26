@@ -20,6 +20,7 @@ import (
 	"github.com/miukyo/innertubex/pages"
 
 	"takt/internal/domain"
+	"takt/internal/ytmusic"
 )
 
 func TestRangeReaderChunkedAndSeek(t *testing.T) {
@@ -1136,5 +1137,185 @@ func TestEngineVolumeDebouncesPrefsAndFlushesOnClose(t *testing.T) {
 	defer mu.Unlock()
 	if len(saved) != 2 || saved[1] != 0.41 {
 		t.Fatalf("expected flush on Close [0.72 0.41], got %v", saved)
+	}
+}
+
+func cloneBoolMap(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		if v {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func waitForLoadError(t *testing.T, eng *Engine) Snapshot {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := eng.Snapshot()
+		if !snap.Buffering && snap.Error != "" {
+			return snap
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	snap := eng.Snapshot()
+	t.Fatalf("timed out waiting for load error; snapshot=%+v", snap)
+	return Snapshot{}
+}
+
+func TestLoadResolveErrorClassification(t *testing.T) {
+	unsupportedErr := &ytmusic.UnsupportedStreamError{
+		ProfileID:  "WEB_REMIX_SABR__nopo",
+		ClientName: "Web Remix SABR",
+		Reason:     "codec mp4a.40.5",
+	}
+	profile, client := unsupportedStreamIdentity(unsupportedErr)
+	if profile != "WEB_REMIX_SABR__nopo" || client != "Web Remix SABR" {
+		t.Fatalf("unsupportedStreamIdentity = %q, %q", profile, client)
+	}
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil", err: nil, want: false},
+		{name: "canceled", err: context.Canceled, want: false},
+		{name: "unsupported codec", err: unsupportedErr, want: true},
+		{name: "unsupported wrapped", err: fmt.Errorf("wrap: %w", unsupportedErr), want: true},
+		{name: "network", err: &extraction.StreamResolveError{Reason: extraction.ReasonNetwork, Message: "network"}, want: true},
+		{name: "no playable stream", err: &extraction.StreamResolveError{Reason: extraction.ReasonNoPlayableStream}, want: true},
+		{name: "generic", err: errors.New("boom"), want: true},
+		{name: "age restricted", err: &extraction.StreamResolveError{Reason: extraction.ReasonAgeRestricted}, want: false},
+		{name: "unavailable", err: &extraction.StreamResolveError{Reason: extraction.ReasonUnavailable}, want: false},
+		{name: "no music video", err: &extraction.StreamResolveError{Reason: extraction.ReasonNoMusicVideo}, want: false},
+		{name: "explicit unsupported", err: &extraction.StreamResolveError{Reason: extraction.ReasonExplicitUnsupported}, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := loadResolveErrorRetryable(tt.err); got != tt.want {
+				t.Fatalf("loadResolveErrorRetryable(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEngineRetriesUnsupportedResolveAndExcludesProfiles(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.loadRetryDelay = 0
+
+	var mu sync.Mutex
+	var calls []map[string]bool
+	eng.resolveStream = func(_ context.Context, videoID string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		if videoID != "vid12345678" {
+			t.Errorf("unexpected video ID %q", videoID)
+		}
+		mu.Lock()
+		calls = append(calls, cloneBoolMap(excluded))
+		n := len(calls)
+		mu.Unlock()
+		return nil, &ytmusic.UnsupportedStreamError{
+			ProfileID:  fmt.Sprintf("PROFILE_%d__nopo", n),
+			ClientName: fmt.Sprintf("client-%d", n),
+			Reason:     "codec mp4a.40.5",
+		}
+	}
+
+	eng.PlayTrack(domain.Track{ID: "vid12345678", Title: "Track"}, false)
+	snap := waitForLoadError(t, eng)
+	if !strings.HasPrefix(snap.Error, "Could not resolve audio:") {
+		t.Fatalf("unexpected error: %q", snap.Error)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("resolve calls = %d, want 3 (initial + 2 retries)", len(calls))
+	}
+	if len(calls[0]) != 0 {
+		t.Fatalf("initial exclusions = %v, want empty", calls[0])
+	}
+	if !calls[1]["PROFILE_1__nopo"] || len(calls[1]) != 1 {
+		t.Fatalf("first retry exclusions = %v, want PROFILE_1__nopo", calls[1])
+	}
+	if !calls[2]["PROFILE_1__nopo"] || !calls[2]["PROFILE_2__nopo"] || !calls[2]["client-2"] {
+		t.Fatalf("second retry exclusions = %v, want prior profile plus profile/client of failed attempt", calls[2])
+	}
+}
+
+func TestEngineRetriesTransientResolveErrorAndStopsOnTerminal(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.loadRetryDelay = 0
+
+	var mu sync.Mutex
+	var calls []map[string]bool
+	eng.resolveStream = func(_ context.Context, _ string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		mu.Lock()
+		calls = append(calls, cloneBoolMap(excluded))
+		n := len(calls)
+		mu.Unlock()
+		if n == 1 {
+			return nil, errors.New("temporary network glitch")
+		}
+		return nil, &extraction.StreamResolveError{Reason: extraction.ReasonAgeRestricted, Message: "This track is age-restricted."}
+	}
+
+	eng.PlayTrack(domain.Track{ID: "vid12345678", Title: "Track"}, false)
+	snap := waitForLoadError(t, eng)
+	if !strings.Contains(snap.Error, "This track is age-restricted.") {
+		t.Fatalf("unexpected error: %q", snap.Error)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 2 {
+		t.Fatalf("resolve calls = %d, want 2 (initial + one transient retry)", len(calls))
+	}
+	if len(calls[0]) != 0 || len(calls[1]) != 0 {
+		t.Fatalf("transient resolve retry should not add exclusions, got %v and %v", calls[0], calls[1])
+	}
+}
+
+func TestEngineRetriesStreamStartFailureWithProfileExclusions(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.loadRetryDelay = 0
+
+	var mu sync.Mutex
+	var calls []map[string]bool
+	eng.resolveStream = func(_ context.Context, _ string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		mu.Lock()
+		calls = append(calls, cloneBoolMap(excluded))
+		mu.Unlock()
+		return &extraction.ExtractedStream{
+			AudioURL:   "https://example.invalid/videoplayback",
+			MimeType:   "audio/mp4",
+			Codecs:     "mp4a.40.2",
+			ProfileID:  "PROFILE_BAD__nopo",
+			ClientName: "client-bad",
+		}, nil
+	}
+
+	eng.PlayTrack(domain.Track{ID: "vid12345678", Title: "Track"}, false)
+	snap := waitForLoadError(t, eng)
+	if !strings.HasPrefix(snap.Error, "Could not start stream:") {
+		t.Fatalf("unexpected error: %q", snap.Error)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 3 {
+		t.Fatalf("resolve calls = %d, want 3 (initial + 2 retries)", len(calls))
+	}
+	if len(calls[0]) != 0 {
+		t.Fatalf("initial exclusions = %v, want empty", calls[0])
+	}
+	if !calls[1]["PROFILE_BAD__nopo"] || len(calls[1]) != 1 {
+		t.Fatalf("first retry exclusions = %v, want PROFILE_BAD__nopo", calls[1])
+	}
+	if !calls[2]["PROFILE_BAD__nopo"] || !calls[2]["client-bad"] {
+		t.Fatalf("second retry exclusions = %v, want profile and client", calls[2])
 	}
 }
