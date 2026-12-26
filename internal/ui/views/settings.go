@@ -766,16 +766,6 @@ func renderStorageCacheSettings(st *state.Store) {
 
 			settingsDivider()
 
-			settingsRow("Lossless Audio Cache", "Current and next track cached locally for instant replay.", func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
-					ui.Text(func() string { return formatBytes(st.LosslessCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
-					components.SecondaryButton("Clear", icons.Trash, st.ClearLosslessCache).
-						Style(s.Height(30), s.Padding(0, 12))
-				})
-			})
-
-			settingsDivider()
-
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
 				components.SecondaryButton("Refresh Sizes", icons.Refresh, st.RefreshCacheSizes).
 					Style(s.Height(30), s.Padding(0, 12))

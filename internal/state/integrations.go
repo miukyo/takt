@@ -395,33 +395,14 @@ func (s *Store) PruneCaches() {
 	s.spotifyMatchCache.Prune()
 }
 
-// RefreshCacheSizes measures the artwork, lyrics, and lossless audio disk cache folders in the background.
+// RefreshCacheSizes measures the artwork and lyrics disk cache folders in the background.
 func (s *Store) RefreshCacheSizes() {
 	go func() {
 		artBytes := cache.DirSize(cache.DefaultDir("artwork"))
 		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics"))
-		lossBytes := cache.DirSize(cache.DefaultDir("lossless-audio"))
 		s.Post(func() {
 			s.ArtworkCacheBytes.Set(artBytes)
 			s.LyricsCacheBytes.Set(lyrBytes)
-			s.LosslessCacheBytes.Set(lossBytes)
-		})
-	}()
-}
-
-// ClearLosslessCache deletes cached lossless audio files from disk and refreshes cache sizes.
-func (s *Store) ClearLosslessCache() {
-	pl := s.Player
-	go func() {
-		if pl != nil {
-			pl.ClearLosslessCache()
-		} else {
-			cache.CleanDir(cache.DefaultDir("lossless-audio"))
-		}
-		lossBytes := cache.DirSize(cache.DefaultDir("lossless-audio"))
-		s.Post(func() {
-			s.LosslessCacheBytes.Set(lossBytes)
-			s.Toast("Lossless audio cache cleared")
 		})
 	}()
 }

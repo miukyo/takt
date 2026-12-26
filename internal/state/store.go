@@ -262,7 +262,6 @@ type Store struct {
 	LyricsProviderOrder    *ui.Signal[[]string]
 	ArtworkCacheBytes      *ui.Signal[int64]
 	LyricsCacheBytes       *ui.Signal[int64]
-	LosslessCacheBytes     *ui.Signal[int64]
 
 	// Integrations & Spotify
 	IntegrationsStatus       *ui.Signal[string]
@@ -489,7 +488,6 @@ func NewStore(
 		LyricsProviderOrder:    ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
 		ArtworkCacheBytes:      ui.NewSignal(int64(0)),
 		LyricsCacheBytes:       ui.NewSignal(int64(0)),
-		LosslessCacheBytes:     ui.NewSignal(int64(0)),
 
 		IntegrationsStatus:       ui.NewSignal(""),
 		IntegrationsErr:          ui.NewSignal(""),
