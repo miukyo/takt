@@ -23,6 +23,7 @@ func PlaylistPickerDialog(st *state.Store) {
 			s.Width(456),
 			s.Padding(24),
 			s.Gap(14),
+			s.Cursor(s.CursorDefault),
 			theme.DialogPanelMotion,
 		).Material(squircleglass.Glass{
 			CornerRadius:  theme.RadiusDialog,
@@ -174,6 +175,7 @@ func PlaylistCreateDialog(st *state.Store) {
 			s.Width(440),
 			s.Padding(24),
 			s.Gap(14),
+			s.Cursor(s.CursorDefault),
 			theme.DialogPanelMotion,
 		).Material(squircleglass.Glass{
 			CornerRadius:  theme.RadiusDialog,
@@ -238,6 +240,7 @@ func PlaylistEditDialog(st *state.Store) {
 			s.Width(452),
 			s.Padding(24),
 			s.Gap(14),
+			s.Cursor(s.CursorDefault),
 			theme.DialogPanelMotion,
 		).Material(squircleglass.Glass{
 			CornerRadius:  theme.RadiusDialog,

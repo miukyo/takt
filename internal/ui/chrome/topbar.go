@@ -64,6 +64,7 @@ func TopBar(st *state.Store) ui.Element {
 							s.Gap(2),
 							s.Align(s.Center),
 							s.NoShrink(true),
+							s.Cursor(s.CursorDefault),
 						).
 						Material(islandGlass).
 						Children(func() {
@@ -104,6 +105,7 @@ func TopBar(st *state.Store) ui.Element {
 							s.Gap(2),
 							s.Align(s.Center),
 							s.NoShrink(true),
+							s.Cursor(s.CursorDefault),
 						).
 						Material(islandGlass).
 						Children(func() {

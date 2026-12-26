@@ -31,6 +31,7 @@ func AuthDialog(st *state.Store) {
 			s.Width(476),
 			s.Padding(24),
 			s.Gap(14),
+			s.Cursor(s.CursorDefault),
 			theme.DialogPanelMotion,
 		).Material(squircleglass.Glass{
 			CornerRadius:  theme.RadiusDialog,

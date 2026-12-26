@@ -1,7 +1,6 @@
 package chrome
 
 import (
-	_ "embed"
 	"fmt"
 
 	s "github.com/egoist/mygo/style"
@@ -9,16 +8,11 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
+	"takt/internal/ui/assets"
 	"takt/internal/ui/components"
 	"takt/internal/ui/icons"
 	"takt/internal/ui/theme"
 )
-
-//go:embed logo.png
-var logoPNG []byte
-
-//go:embed logo-black.png
-var logoBlackPNG []byte
 
 // Sidebar renders the two-level macOS navigation sidebar (Discover & Library).
 func Sidebar(st *state.Store) ui.Element {
@@ -29,6 +23,7 @@ func Sidebar(st *state.Store) ui.Element {
 		s.Height(s.Fill),
 		s.Background(s.Palette.Surface),
 		s.NoShrink(true),
+		s.Cursor(s.CursorDefault),
 	).Children(func() {
 		// Inset title-bar drag area clearing macOS traffic lights when present.
 		ui.Row().
@@ -49,9 +44,9 @@ func Sidebar(st *state.Store) ui.Element {
 			DragWindow().
 			Children(func() {
 				ui.Dynamic(func() {
-					logoBytes := logoPNG
+					logoBytes := assets.SidebarLogoPNG
 					if !c.Theme().Dark {
-						logoBytes = logoBlackPNG
+						logoBytes = assets.SidebarLogoBlackPNG
 					}
 					logo, _ := ui.DecodeBitmap(logoBytes)
 					ui.Image(logo).Fit(ui.Contain).Style(s.Width(64), s.Height(64))
@@ -92,7 +87,7 @@ func Sidebar(st *state.Store) ui.Element {
 					})
 				})
 				ui.SidebarItem("recent", icons.Clock, "Recently Played")
-				ui.SidebarItem("spotify", icons.Disc, "Spotify")
+				ui.SidebarItem("spotify", assets.SpotifyIcon, "Spotify")
 			})
 			ui.SidebarSectionWith("Playlists", st.PlaylistsSectionOpen, ui.SidebarSectionOptions{
 				Action: &ui.SidebarAction{

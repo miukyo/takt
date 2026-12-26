@@ -135,6 +135,15 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	}
 )
 
+// AttachMaterial ensures the surface blocks pointer click-through by default
+// without overriding caller Cursor styles or wrapping the comparable value.
+func (s Surface) AttachMaterial(el ui.Element) ui.Material {
+	if el.Valid() {
+		el.OnHover(func(bool) {})
+	}
+	return s
+}
+
 // PaintMaterial paints the squircle surface over box.
 func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 	if box.W <= 0 || box.H <= 0 {
@@ -159,8 +168,8 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 	}
 
 	focused := s.Focused != nil && s.Focused()
-	hovered := p.Hovered()
-	pressed := p.Pressed()
+	hovered := s.HoverFill.A > 0 && p.Hovered()
+	pressed := s.PressedFill.A > 0 && p.Pressed()
 
 	fill := s.Fill
 	if pressed && s.PressedFill.A > 0 {

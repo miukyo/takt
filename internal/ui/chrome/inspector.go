@@ -24,6 +24,7 @@ func Inspector(st *state.Store) ui.Element {
 		s.Height(s.Fill),
 		s.Background(s.Palette.Surface),
 		s.NoShrink(true),
+		s.Cursor(s.CursorDefault),
 	).Children(func() {
 		// Header with custom squircle Tabs (Up Next | Lyrics).
 		ui.DynamicOn(st.InspectorTab.Get, func(tab int) {

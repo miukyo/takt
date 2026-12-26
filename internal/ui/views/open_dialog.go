@@ -19,6 +19,7 @@ func OpenURLDialog(st *state.Store) {
 			s.Width(452),
 			s.Padding(24),
 			s.Gap(14),
+			s.Cursor(s.CursorDefault),
 			theme.DialogPanelMotion,
 		).Material(squircleglass.Glass{
 			CornerRadius:  theme.RadiusDialog,

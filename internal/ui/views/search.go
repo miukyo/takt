@@ -237,7 +237,7 @@ func Search(st *state.Store) {
 							MatchWidth: true,
 							EdgeMargin: 12,
 						}, func(panel ui.Element) {
-							panel.Style(s.Padding(6), theme.DropdownMotion).
+							panel.Style(s.Padding(6), s.Cursor(s.CursorDefault), theme.DropdownMotion).
 								Material(searchSuggestionsGlass).
 								KeepFocus().
 								Role(ui.RoleListBox).

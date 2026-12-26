@@ -4,9 +4,11 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+
+	"takt/internal/ui/assets"
 )
 
-func TestKubaiIconsValidAndSupported(t *testing.T) {
+func TestIconsValidAndSupported(t *testing.T) {
 	all := []struct {
 		name string
 		svg  *ui.SVG
@@ -41,6 +43,7 @@ func TestKubaiIconsValidAndSupported(t *testing.T) {
 		{"Lyrics", Lyrics},
 		{"MusicNote", MusicNote},
 		{"Radio", Radio},
+		{"Spotify", assets.SpotifyIcon},
 	}
 
 	for _, tc := range all {
@@ -55,5 +58,12 @@ func TestKubaiIconsValidAndSupported(t *testing.T) {
 		if unsup := tc.svg.Unsupported(); len(unsup) > 0 {
 			t.Errorf("%s: unsupported SVG features: %v", tc.name, unsup)
 		}
+	}
+
+	if assets.AppleLosslessIcon == nil {
+		t.Fatal("AppleLossless: nil SVG")
+	}
+	if unsup := assets.AppleLosslessIcon.Unsupported(); len(unsup) > 0 {
+		t.Errorf("AppleLossless: unsupported SVG features: %v", unsup)
 	}
 }

@@ -182,6 +182,7 @@ func PlayerBar(st *state.Store) ui.Element {
 							s.Gap(14),
 							s.Align(s.Center),
 							s.Justify(s.Start),
+							s.Cursor(s.CursorDefault),
 						).
 						Material(playerDockGlass).
 						Children(func() {
@@ -384,7 +385,6 @@ func PlayerBar(st *state.Store) ui.Element {
 														Compact: true,
 														OnDark:  false,
 														Label:   "Audio Quality",
-														Visible: func() bool { return centerDetailsWidth.Get() >= 260 },
 													})
 
 													moreBtn := ui.ButtonBase().

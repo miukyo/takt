@@ -9,8 +9,10 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
+	"takt/internal/ui/assets"
 	"takt/internal/ui/icons"
 	"takt/internal/ui/theme"
+	"takt/plugins/squircleglass"
 )
 
 // AudioQualityBadgeOptions configures the compact or expanded playback quality badge and popover.
@@ -40,7 +42,8 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 		label = "Audio Quality"
 	}
 	show := ui.NewMemo(func() bool {
-		if !st.AudioQuality.Get().Valid() {
+		q := st.AudioQuality.Get()
+		if !q.Valid() || (opts.Compact && !q.Lossless) {
 			return false
 		}
 		return opts.Visible == nil || opts.Visible()
@@ -53,47 +56,37 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 			}
 		})
 
-		padX := float32(9)
-		if opts.Compact {
-			padX = 7
+		btnAttrs := []s.Attr{
+			s.NoShrink(true),
 		}
-		btn := ui.ButtonBase().
-			Style(
+		if opts.Compact {
+			btnAttrs = append(btnAttrs,
+				s.Width(28),
+				s.Height(28),
+				s.Cursor(s.CursorDefault),
+				s.Disabled(s.Opacity(0.38)),
+				theme.PlayerIconMotion,
+			)
+		} else {
+			btnAttrs = append(btnAttrs,
 				s.Height(22),
-				s.Padding(0, padX),
+				s.Padding(0, 9),
 				s.Radius(7),
-				s.NoShrink(true),
 				s.Gap(4),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Cursor(s.CursorPointer),
 				theme.IconBtnMotion,
 				s.Dynamic(func() s.Attr {
-					lossless := st.AudioQuality.Get().Lossless
 					if opts.OnDark {
-						if lossless {
-							return s.Of(
-								s.Background(s.RGBA(255, 255, 255, 0.17)),
-								s.Hover(s.Background(s.RGBA(255, 255, 255, 0.25))),
-							)
-						}
-						return s.Of(
-							s.Background(s.RGBA(255, 255, 255, 0.11)),
-							s.Hover(s.Background(s.RGBA(255, 255, 255, 0.19))),
-						)
+						return s.Hover(s.Background(s.RGBA(255, 255, 255, 0.19)))
 					}
-					if lossless {
-						return s.Of(
-							s.Background(theme.RowActive),
-							s.Hover(s.Background(theme.ControlActive)),
-						)
-					}
-					return s.Of(
-						s.Background(qualityBadgeLossyBgLightDark),
-						s.Hover(s.Background(theme.ControlHover)),
-					)
+					return s.Hover(s.Background(theme.ControlHover))
 				}),
-			).
+			)
+		}
+		btn := ui.ButtonBase().
+			Style(btnAttrs...).
 			Label(label).
 			Tooltip(func() string {
 				return st.AudioQuality.Get().Tooltip()
@@ -103,78 +96,49 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 			})
 
 		fgAttr := func() s.Attr {
-			lossless := st.AudioQuality.Get().Lossless
-			if opts.OnDark {
-				if lossless {
-					return s.TextColor(s.RGBA(255, 255, 255, 0.96))
-				}
-				return s.TextColor(s.RGBA(255, 255, 255, 0.84))
-			}
-			if lossless {
-				return s.TextColor(qualityBadgeLosslessLightDark)
+			if opts.Compact {
+				return s.TextColor(s.Palette.Text)
 			}
 			return s.TextColor(s.Palette.TextMuted)
 		}
 
 		btn.Children(func() {
-			ui.Show(func() bool { return st.AudioQuality.Get().Lossless }, func() {
-				ui.Icon(icons.AudioLines).Style(
-					s.Width(11),
-					s.Height(11),
+			ui.Show(func() bool {
+				return opts.Compact || st.AudioQuality.Get().Lossless
+			}, func() {
+				ui.Icon(assets.AppleLosslessIcon).Style(
+					s.Width(17),
+					s.Height(10),
 					s.NoShrink(true),
 					s.Dynamic(fgAttr),
 				)
 			})
-			ui.Text(func() string {
-				q := st.AudioQuality.Get()
-				if opts.Compact {
-					return q.CompactBadge()
-				}
-				return q.FullBadge()
-			}).Style(
-				s.FontSize(10.5),
-				s.FontWeight(s.Semibold),
-				s.NoWrap(true),
-				s.SingleLine(true),
-				s.Dynamic(fgAttr),
-			)
+			ui.Show(func() bool { return !opts.Compact }, func() {
+				ui.Text(func() string {
+					return st.AudioQuality.Get().FullBadge()
+				}).Style(
+					s.FontSize(10.5),
+					s.FontWeight(s.Semibold),
+					s.NoWrap(true),
+					s.SingleLine(true),
+					s.Dynamic(fgAttr),
+				)
+			})
 		})
 
 		ui.PopoverBase(btn, open, func(panel ui.Element) {
 			panel.Label("Audio Quality Details")
-			if opts.OnDark {
-				panel.Style(
-					s.Direction(s.Vertical),
-					s.Width(256),
-					s.Padding(14, 16),
-					s.Gap(10),
-					s.Radius(theme.RadiusControl),
-					s.Background(qualityPopoverDarkBg),
-					s.BorderWidth(1),
-					s.BorderColor(qualityPopoverDarkBorder),
-					s.Shadow(
-						s.BoxShadow{Y: 12, Blur: 28, Color: s.RGBA(0, 0, 0, 0.45)},
-						s.BoxShadow{Y: -1, Blur: 8, Color: s.RGBA(255, 255, 255, 0.08), Inset: true},
-					),
-					theme.MenuMotion,
-				)
-			} else {
-				panel.Style(
-					s.Direction(s.Vertical),
-					s.Width(256),
-					s.Padding(14, 16),
-					s.Gap(10),
-					s.Radius(theme.RadiusControl),
-					s.Background(theme.MenuBg),
-					s.BorderWidth(1),
-					s.BorderColor(theme.MenuBorder),
-					s.Shadow(
-						s.BoxShadow{Y: 12, Blur: 28, Color: theme.MenuShadow},
-						s.BoxShadow{Y: -1, Blur: 8, Color: theme.MenuInnerGlow, Inset: true},
-					),
-					theme.MenuMotion,
-				)
-			}
+			panel.Material(squircleglass.Glass{
+				CornerRadius:  theme.RadiusControl,
+				BorderOpacity: 1.0,
+			}).Style(
+				s.Direction(s.Vertical),
+				s.Width(256),
+				s.Padding(14, 16),
+				s.Gap(10),
+				s.Cursor(s.CursorDefault),
+				theme.MenuMotion,
+			)
 
 			ui.Dynamic(func() {
 				q := st.AudioQuality.Get()
@@ -183,7 +147,7 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 				}
 				renderAudioQualityDetails(q, opts.OnDark)
 			})
-		}, ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: 10})
+		}, ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: 10, SwallowOutside: true})
 	})
 }
 
@@ -193,9 +157,13 @@ func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
 	dividerColor := qualityPopoverLightDivider
 	iconTileBg := qualityBadgeLossyBgLightDark
 	iconColor := s.Palette.TextMuted
+	icon := icons.AudioLines
+	iconWidth, iconHeight := float32(15), float32(15)
 	if q.Lossless {
 		iconTileBg = theme.RowActive
 		iconColor = qualityBadgeLosslessLightDark
+		icon = assets.AppleLosslessIcon
+		iconWidth, iconHeight = 17, 10
 	}
 	if onDark {
 		titleColor = s.RGBA(255, 255, 255, 0.96)
@@ -219,7 +187,7 @@ func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
 			s.Justify(s.Center),
 			s.Background(iconTileBg),
 		).Children(func() {
-			ui.Icon(icons.AudioLines).Style(s.Width(15), s.Height(15), s.TextColor(iconColor))
+			ui.Icon(icon).Style(s.Width(iconWidth), s.Height(iconHeight), s.TextColor(iconColor))
 		})
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 			ui.Text(q.TierLabel()).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(titleColor), s.SingleLine(true))

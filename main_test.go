@@ -1396,3 +1396,233 @@ func TestPlayerAudioQualityBadgeAndPopover(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestSurfacesDoNotClickThrough(t *testing.T) {
+	st := newFixtureStore(t)
+	tiles := make([]domain.ShelfItem, 0, 80)
+	for i := range 80 {
+		tiles = append(tiles, domain.ShelfItem{
+			Kind:         domain.KindBrowseLink,
+			ID:           fmt.Sprintf("mood-%02d", i),
+			BrowseParams: fmt.Sprintf("params-%02d", i),
+			Title:        fmt.Sprintf("Mood Tile %02d", i),
+		})
+	}
+	st.BrowseData.Set(domain.BrowseData{
+		Title: "Home",
+		Sections: []domain.Section{
+			{Title: "Browse Moods", Items: tiles},
+		},
+	})
+	curID := st.CurrentTrack.Peek().ID
+	wasFav := st.IsFavoritePeek(curID)
+
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.Advance(64 * time.Millisecond)
+
+	centerOf := func(r ui.Rect) ui.Point {
+		return ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+	}
+	findInBar := func(name string, minY float32) (ui.Rect, bool) {
+		for _, a := range tt.AccessAll() {
+			if a.Name == name && a.Bounds.Y >= minY {
+				return a.Bounds, true
+			}
+		}
+		return ui.Rect{}, false
+	}
+	findOverlappingTile := func(pt ui.Point) (string, bool) {
+		for _, a := range tt.AccessAll() {
+			if len(a.Name) >= 9 && a.Name[:9] == "Mood Tile" && a.Bounds.Contains(pt) {
+				return a.Name, true
+			}
+		}
+		return "", false
+	}
+
+	// 1. PlayerBar dock blocks clicks on non-button track title space over scrolling tiles.
+	var titlePt ui.Point
+	var foundUnderDock bool
+	for range 6 {
+		if r, ok := findInBar("Midnight Drive", 600); ok {
+			titlePt = centerOf(r)
+			if _, hit := findOverlappingTile(titlePt); hit {
+				foundUnderDock = true
+				break
+			}
+		}
+		tt.Scroll(ui.Point{X: 700, Y: 380}, 0, 120)
+		tt.Advance(32 * time.Millisecond)
+	}
+	if !foundUnderDock {
+		t.Fatalf("expected a mood tile positioned directly behind PlayerBar title at %+v", titlePt)
+	}
+	tt.ClickAt(titlePt)
+	tt.Advance(64 * time.Millisecond)
+	if st.Route.Peek().Kind != domain.RouteHome {
+		t.Fatalf("clicking PlayerBar title clicked through to route %+v", st.Route.Peek())
+	}
+
+	// Verify an unobstructed tile outside floating chrome still navigates normally.
+	var clearTile ui.Rect
+	for _, a := range tt.AccessAll() {
+		if len(a.Name) >= 9 && a.Name[:9] == "Mood Tile" && a.Bounds.Y >= 140 && a.Bounds.Y+a.Bounds.H <= 620 {
+			clearTile = a.Bounds
+			break
+		}
+	}
+	if clearTile.W == 0 {
+		t.Fatal("expected a visible unobstructed mood tile in Home viewport")
+	}
+	tt.ClickAt(centerOf(clearTile))
+	tt.Advance(64 * time.Millisecond)
+	if st.Route.Peek().Kind != domain.RouteBrowse {
+		t.Fatalf("expected visible mood tile click to navigate to RouteBrowse, got %+v", st.Route.Peek())
+	}
+	if err := tt.Click("Back"); err != nil {
+		t.Fatalf("click Back: %v", err)
+	}
+	tt.Advance(64 * time.Millisecond)
+	if st.Route.Peek().Kind != domain.RouteHome {
+		t.Fatalf("expected Back to return to RouteHome, got %+v", st.Route.Peek())
+	}
+
+	// 2. TopBar glass island blocks clicks inside its non-button gaps/padding over scrolled tiles.
+	tt.Scroll(ui.Point{X: 700, Y: 380}, 0, 260)
+	tt.Advance(64 * time.Millisecond)
+	toggleRect, ok := tt.Find("Toggle Sidebar")
+	if !ok {
+		t.Fatal("missing Toggle Sidebar button")
+	}
+	islandGapPt := ui.Point{X: toggleRect.X + toggleRect.W + 1, Y: toggleRect.Y + toggleRect.H/2}
+	islandPadPt := ui.Point{X: toggleRect.X - 2, Y: toggleRect.Y + toggleRect.H/2}
+	sidebarWasCollapsed := st.SidebarCollapsed.Peek()
+	tt.ClickAt(islandPadPt)
+	tt.ClickAt(islandGapPt)
+	tt.Advance(64 * time.Millisecond)
+	if st.SidebarCollapsed.Peek() != sidebarWasCollapsed {
+		t.Fatalf("clicking TopBar island padding/gap toggled SidebarCollapsed to %v", st.SidebarCollapsed.Peek())
+	}
+	if st.Route.Peek().Kind != domain.RouteHome {
+		t.Fatalf("clicking TopBar island padding/gap clicked through to route %+v", st.Route.Peek())
+	}
+
+	// 3. FullView overlay blocks clicks to PlayerBar, Sidebar, TopBar, and Home tiles behind it.
+	lyricsRect, ok := tt.Find("Lyrics")
+	if !ok {
+		t.Fatal("missing Lyrics button in PlayerBar")
+	}
+	favLabel := "Add to Favorites"
+	favRect, ok := tt.Find(favLabel)
+	if !ok {
+		favLabel = "Remove from Favorites"
+		favRect, ok = tt.Find(favLabel)
+		if !ok {
+			t.Fatalf("missing %s button in PlayerBar", favLabel)
+		}
+	}
+	chartsRect, ok := tt.Find("Charts")
+	if !ok {
+		t.Fatal("missing Charts button in Sidebar")
+	}
+	settingsRect, ok := tt.Find("Settings")
+	if !ok {
+		t.Fatal("missing Settings button in TopBar")
+	}
+	var homeTileRect ui.Rect
+	for _, a := range tt.AccessAll() {
+		if len(a.Name) >= 9 && a.Name[:9] == "Mood Tile" && a.Bounds.Y >= 140 && a.Bounds.Y+a.Bounds.H <= 620 {
+			homeTileRect = a.Bounds
+			break
+		}
+	}
+	if homeTileRect.W == 0 {
+		t.Fatal("expected a visible Home mood tile before opening FullView")
+	}
+
+	if err := tt.Click("Full View"); err != nil {
+		t.Fatalf("click Full View: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if !st.FullViewOpen.Peek() {
+		t.Fatal("expected FullViewOpen = true")
+	}
+	for _, target := range []struct {
+		name string
+		pt   ui.Point
+	}{
+		{"PlayerBar Lyrics", centerOf(lyricsRect)},
+		{"PlayerBar Favorite", centerOf(favRect)},
+		{"Sidebar Charts", centerOf(chartsRect)},
+		{"TopBar Settings", centerOf(settingsRect)},
+		{"Home Mood Tile", centerOf(homeTileRect)},
+	} {
+		tt.ClickAt(target.pt)
+		tt.Advance(64 * time.Millisecond)
+		if !st.FullViewOpen.Peek() {
+			t.Fatalf("clicking FullView over %s unexpectedly closed FullView", target.name)
+		}
+		if st.InspectorOpen.Peek() {
+			t.Fatalf("clicking FullView over %s clicked through to open Inspector", target.name)
+		}
+		if st.Route.Peek().Kind != domain.RouteHome {
+			t.Fatalf("clicking FullView over %s clicked through to route %+v", target.name, st.Route.Peek())
+		}
+		if st.IsFavoritePeek(curID) != wasFav {
+			t.Fatalf("clicking FullView over %s clicked through to toggle favorite", target.name)
+		}
+	}
+	if err := tt.Click("Close Full View"); err != nil {
+		t.Fatalf("click Close Full View: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if st.FullViewOpen.Peek() {
+		t.Fatal("expected FullViewOpen = false after Close Full View")
+	}
+
+	// 4. AudioQualityBadge popover keeps open on inside click and swallows outside click.
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:         domain.AudioQualityHigh,
+		Codec:        "AAC-LC",
+		Container:    "MP4",
+		BitrateKbps:  256,
+		SampleRateHz: 44100,
+		Channels:     2,
+		Lossless:     false,
+		Source:       "YouTube Music",
+		Transport:    "Direct",
+		Itag:         141,
+	})
+	tt.Advance(64 * time.Millisecond)
+	if err := tt.Click("Audio Quality"); err != nil {
+		t.Fatalf("click Audio Quality: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if !tt.HasText("AAC-LC (MP4)") {
+		t.Fatalf("expected Audio Quality popover open, texts=%q", tt.Texts())
+	}
+	detailRect, ok := tt.Find("Audio Quality Details")
+	if !ok {
+		t.Fatal("missing Audio Quality Details popover bounds")
+	}
+	tt.ClickAt(centerOf(detailRect))
+	tt.Advance(64 * time.Millisecond)
+	if !tt.HasText("AAC-LC (MP4)") {
+		t.Fatal("expected clicking inside Audio Quality popover to keep it open")
+	}
+	tt.ClickAt(centerOf(settingsRect))
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("AAC-LC (MP4)") {
+		t.Fatal("expected outside click to dismiss Audio Quality popover")
+	}
+	if st.Route.Peek().Kind != domain.RouteHome {
+		t.Fatalf("expected outside click dismissing Audio Quality popover to be swallowed, got route %+v", st.Route.Peek())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

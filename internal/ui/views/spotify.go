@@ -9,6 +9,7 @@ import (
 	"takt/internal/domain"
 	"takt/internal/integrations/spotify"
 	"takt/internal/state"
+	"takt/internal/ui/assets"
 	"takt/internal/ui/components"
 	"takt/internal/ui/icons"
 	"takt/internal/ui/theme"
@@ -78,7 +79,7 @@ func renderSpotifyHub(st *state.Store) {
 				})
 			})
 			ui.Show(func() bool { return !st.SpotifyLoading.Get() && len(st.SpotifyPlaylists.Get()) == 0 }, func() {
-				components.EmptyState(icons.Disc, "No Spotify Playlists", "Sync your Spotify library or paste a public playlist link above.", "Sync Library", st.SyncSpotifyLibrary)
+				components.EmptyState(assets.SpotifyIcon, "No Spotify Playlists", "Sync your Spotify library or paste a public playlist link above.", "Sync Library", st.SyncSpotifyLibrary)
 			})
 			ui.Show(func() bool { return len(st.SpotifyPlaylists.Get()) > 0 }, func() {
 				ui.Text("Your Spotify Library").Style(theme.SectionTitle)
@@ -124,7 +125,7 @@ func renderSpotifyHub(st *state.Store) {
 				Border:       s.Transparent,
 				BottomGlow:   0,
 			}).Children(func() {
-				ui.Icon(icons.Disc).Style(s.Width(28), s.Height(28), s.TextColor(s.Palette.TextMuted))
+				ui.Icon(assets.SpotifyIcon).Style(s.Width(28), s.Height(28), s.TextColor(s.Palette.TextMuted))
 				ui.Text("Connect Spotify for Personal Playlists").Style(theme.SectionTitle)
 				ui.Text("Sign in via WebView or import cookies to browse your Liked Songs and private playlists.").Style(theme.Callout, s.TextAlign(s.Center))
 				components.PrimaryButton("Connect Spotify", icons.Plug, func() {

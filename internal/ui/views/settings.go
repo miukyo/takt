@@ -14,6 +14,7 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
+	"takt/internal/ui/assets"
 	"takt/internal/ui/components"
 	"takt/internal/ui/icons"
 	"takt/internal/ui/theme"
@@ -557,7 +558,7 @@ func renderIntegrationsSettings(st *state.Store) {
 				func() {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
 						ui.Box().Style(s.Width(38), s.Height(38), s.Radius(12), s.Background(theme.ControlActive), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-							ui.Icon(icons.MusicNote).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink))
+							ui.Icon(assets.AppleLosslessIcon).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink))
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 							ui.Text("FLAC via Monochrome").Style(theme.Headline, s.SingleLine(true))
@@ -595,7 +596,7 @@ func renderIntegrationsSettings(st *state.Store) {
 				func() {
 					ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
 						ui.Box().Style(s.Width(38), s.Height(38), s.Radius(12), s.Background(theme.ControlActive), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-							ui.Icon(icons.Disc).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink))
+							ui.Icon(assets.SpotifyIcon).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink))
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 							ui.Text(func() string {

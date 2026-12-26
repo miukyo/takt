@@ -487,3 +487,180 @@ func TestPaintCoverBackgroundNoGhosting(t *testing.T) {
 		prev = cur
 	}
 }
+
+func TestGlassAndSurfaceBlockClickThrough(t *testing.T) {
+	t.Run("glass_blocks_click_and_hover_and_keeps_child_clickable", func(t *testing.T) {
+		underClicks := 0
+		underHovered := false
+		childClicks := 0
+		view := func() {
+			ui.Box().Style(
+				style.Width(200),
+				style.Height(120),
+				style.Position(style.Relative),
+			).Children(func() {
+				ui.ButtonBase().
+					Style(style.Width(200), style.Height(120)).
+					Label("Behind").
+					OnHover(func(in bool) { underHovered = in }).
+					OnClick(func() { underClicks++ })
+				ui.Box().
+					Style(
+						style.Position(style.Absolute),
+						style.Left(20),
+						style.Top(20),
+						style.Width(140),
+						style.Height(80),
+					).
+					Material(Glass{CornerRadius: 20}).
+					Children(func() {
+						ui.ButtonBase().
+							Style(
+								style.Position(style.Absolute),
+								style.Left(20),
+								style.Top(20),
+								style.Width(60),
+								style.Height(40),
+							).
+							Label("Inside").
+							OnClick(func() { childClicks++ })
+					})
+			})
+		}
+
+		tt := ui.NewTester(view, 200, 120)
+		// Before any Image() paint, glass must still block hover and click.
+		tt.MoveTo(ui.Point{X: 130, Y: 60})
+		tt.Frame()
+		if underHovered {
+			t.Fatal("expected underlying button not hovered through glass before paint")
+		}
+		tt.ClickAt(ui.Point{X: 130, Y: 60})
+		tt.Frame()
+		if underClicks != 0 {
+			t.Fatalf("expected glass to block click before paint, got underClicks=%d", underClicks)
+		}
+
+		// After paint, glass must still block clicks.
+		_ = tt.Image()
+		tt.ClickAt(ui.Point{X: 130, Y: 60})
+		tt.Frame()
+		if underClicks != 0 {
+			t.Fatalf("expected glass to block click after paint, got underClicks=%d", underClicks)
+		}
+
+		// Outside glass remains clickable.
+		tt.ClickAt(ui.Point{X: 10, Y: 10})
+		tt.Frame()
+		if underClicks != 1 {
+			t.Fatalf("expected click outside glass to hit underlying button, got underClicks=%d", underClicks)
+		}
+
+		// Child button inside glass remains clickable and does not click through.
+		tt.ClickAt(ui.Point{X: 70, Y: 60})
+		tt.Frame()
+		if childClicks != 1 || underClicks != 1 {
+			t.Fatalf("expected child button click only, got childClicks=%d underClicks=%d", childClicks, underClicks)
+		}
+
+		if u := tt.Untracked(); len(u) > 0 {
+			t.Errorf("untracked reads: %v", u)
+		}
+		if se := tt.StaticEffects(); len(se) > 0 {
+			t.Errorf("static effects: %v", se)
+		}
+	})
+
+	t.Run("glass_passthrough_opt_out", func(t *testing.T) {
+		underClicks := 0
+		view := func() {
+			ui.Box().Style(
+				style.Width(200),
+				style.Height(120),
+				style.Position(style.Relative),
+			).Children(func() {
+				ui.ButtonBase().
+					Style(style.Width(200), style.Height(120)).
+					Label("Behind").
+					OnClick(func() { underClicks++ })
+				ui.Box().
+					Style(
+						style.Position(style.Absolute),
+						style.Left(20),
+						style.Top(20),
+						style.Width(140),
+						style.Height(80),
+					).
+					Material(Glass{CornerRadius: 20}).
+					PassThrough(true)
+			})
+		}
+
+		tt := ui.NewTester(view, 200, 120)
+		tt.ClickAt(ui.Point{X: 90, Y: 60})
+		tt.Frame()
+		if underClicks != 1 {
+			t.Fatalf("expected PassThrough(true) glass to let click through, got underClicks=%d", underClicks)
+		}
+	})
+
+	t.Run("surface_blocks_overlay_respects_passthrough_and_bubbles_to_parent", func(t *testing.T) {
+		overlayUnderClicks := 0
+		passUnderClicks := 0
+		parentClicks := 0
+		view := func() {
+			ui.Row().Style(style.Width(300), style.Height(100)).Children(func() {
+				// 1. Floating Surface over button blocks clicks.
+				ui.Box().Style(style.Width(100), style.Height(100), style.Position(style.Relative)).Children(func() {
+					ui.ButtonBase().
+						Style(style.Width(100), style.Height(100)).
+						OnClick(func() { overlayUnderClicks++ })
+					ui.Box().
+						Style(style.Position(style.Absolute), style.Left(10), style.Top(10), style.Width(80), style.Height(80)).
+						Material(Surface{CornerRadius: 16, Fill: style.RGB(40, 40, 48)})
+				})
+				// 2. PassThrough Surface lets clicks reach underlying button.
+				ui.Box().Style(style.Width(100), style.Height(100), style.Position(style.Relative)).Children(func() {
+					ui.ButtonBase().
+						Style(style.Width(100), style.Height(100)).
+						OnClick(func() { passUnderClicks++ })
+					ui.Box().
+						Style(style.Position(style.Absolute), style.Left(10), style.Top(10), style.Width(80), style.Height(80)).
+						Material(Surface{CornerRadius: 16, Fill: style.RGB(40, 40, 48)}).
+						PassThrough(true)
+				})
+				// 3. Nested Surface inside clickable parent button still activates parent.
+				ui.ButtonBase().
+					Style(style.Width(100), style.Height(100)).
+					OnClick(func() { parentClicks++ }).
+					Children(func() {
+						ui.Box().
+							Style(style.Width(80), style.Height(80)).
+							Material(Surface{CornerRadius: 16, Fill: style.RGB(40, 40, 48)})
+					})
+			})
+		}
+
+		tt := ui.NewTester(view, 300, 100)
+		tt.ClickAt(ui.Point{X: 50, Y: 50})
+		tt.ClickAt(ui.Point{X: 5, Y: 5})
+		tt.ClickAt(ui.Point{X: 150, Y: 50})
+		tt.ClickAt(ui.Point{X: 250, Y: 50})
+		tt.Frame()
+		if overlayUnderClicks != 1 {
+			t.Fatalf("expected Surface overlay to block (50,50) and allow (5,5), got overlayUnderClicks=%d", overlayUnderClicks)
+		}
+		if passUnderClicks != 1 {
+			t.Fatalf("expected PassThrough Surface to let click through, got passUnderClicks=%d", passUnderClicks)
+		}
+		if parentClicks != 1 {
+			t.Fatalf("expected nested Surface inside button to activate parent, got parentClicks=%d", parentClicks)
+		}
+		if u := tt.Untracked(); len(u) > 0 {
+			t.Errorf("untracked reads: %v", u)
+		}
+		if se := tt.StaticEffects(); len(se) > 0 {
+			t.Errorf("static effects: %v", se)
+		}
+	})
+}

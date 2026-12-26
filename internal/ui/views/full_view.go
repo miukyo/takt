@@ -32,6 +32,7 @@ func FullView(st *state.Store) {
 				s.Bottom(0),
 				s.Left(0),
 				s.Overflow(s.Clip),
+				s.Cursor(s.CursorDefault),
 				theme.FullViewMotion,
 			).
 			Children(func() {

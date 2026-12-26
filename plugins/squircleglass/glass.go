@@ -146,8 +146,14 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	}
 )
 
-// AttachMaterial attaches animated hover/press state when Interactive is true.
-func (g Glass) AttachMaterial(_ ui.Element) ui.Material {
+// AttachMaterial ensures the glass surface blocks pointer click-through by default
+// and attaches animated hover/press state when Interactive is true.
+func (g Glass) AttachMaterial(el ui.Element) ui.Material {
+	if el.Valid() {
+		// Setting flagHovers stops hit-testing at this glass surface without
+		// flagClickable side effects or overriding caller Cursor styles.
+		el.OnHover(func(bool) {})
+	}
 	if !g.Interactive {
 		return g
 	}
