@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"takt/internal/domain"
@@ -183,6 +184,24 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 			out.UnshuffledOrder = nil
 		}
 	}
+	if len(out.LyricsSources) > 0 {
+		clean := make(map[string]string, len(out.LyricsSources))
+		for k, v := range out.LyricsSources {
+			tk := strings.TrimSpace(k)
+			tv := strings.TrimSpace(v)
+			if tk == "" || tv == "" {
+				continue
+			}
+			clean[tk] = tv
+		}
+		if len(clean) == 0 {
+			out.LyricsSources = nil
+		} else {
+			out.LyricsSources = clean
+		}
+	} else {
+		out.LyricsSources = nil
+	}
 	if out.Volume < 0 || out.Volume > 1 {
 		out.Volume = 0.85
 	}
@@ -216,6 +235,14 @@ func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	if in.LyricsProviderOrder != nil {
 		out.LyricsProviderOrder = make([]string, len(in.LyricsProviderOrder))
 		copy(out.LyricsProviderOrder, in.LyricsProviderOrder)
+	}
+	if len(in.LyricsSources) > 0 {
+		out.LyricsSources = make(map[string]string, len(in.LyricsSources))
+		for k, v := range in.LyricsSources {
+			out.LyricsSources[k] = v
+		}
+	} else {
+		out.LyricsSources = nil
 	}
 	return out
 }

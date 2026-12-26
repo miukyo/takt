@@ -337,7 +337,7 @@ func (s *Store) SetLyricsProviderOrder(order []string) {
 	cur := s.LyricsState.Peek()
 	if len(cur.Sources) > 1 {
 		cur.Sources = amlyrics.RankSources(cur.Sources, norm)
-		cur.ActiveIndex = 0
+		cur.ActiveIndex = s.preferredLyricsSourceIndex(cur.VideoID, cur.Sources)
 		s.LyricsState.Set(cur)
 		if src := cur.Active(); src != nil {
 			s.Lyrics.Set(domainLyricsFromSource(cur.VideoID, src))

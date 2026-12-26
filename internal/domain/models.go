@@ -262,7 +262,8 @@ type LibrarySnapshot struct {
 	Appearance             string     `json:"appearance,omitempty"` // "", "system", "light", "dark"
 	DisableLyricsBlur      bool       `json:"disableLyricsBlur,omitempty"`
 	HideLyricsTranslations bool       `json:"hideLyricsTranslations,omitempty"`
-	LyricsProviderOrder    []string   `json:"lyricsProviderOrder,omitempty"`
+	LyricsProviderOrder    []string          `json:"lyricsProviderOrder,omitempty"`
+	LyricsSources          map[string]string `json:"lyricsSources,omitempty"`
 }
 
 // AccountInfo holds non-sensitive profile metadata for a signed-in YouTube Music account.

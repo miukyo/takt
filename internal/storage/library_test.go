@@ -183,3 +183,34 @@ func TestStoreUnshuffledOrderRoundTripAndNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestStoreLyricsSourcesRoundTripAndNormalization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	st := NewStore(path)
+
+	in := map[string]string{
+		" VidA ": " LRCLIB ",
+		"vidA":   "lrc.red",
+		"  ":     "Genius",
+		"empty":  "   ",
+	}
+	if err := st.SaveSync(domain.LibrarySnapshot{LyricsSources: in}); err != nil {
+		t.Fatalf("SaveSync valid map: %v", err)
+	}
+	in["vidA"] = "mutated"
+
+	loaded := NewStore(path).Load()
+	if len(loaded.LyricsSources) != 2 {
+		t.Fatalf("expected 2 normalized entries, got %+v", loaded.LyricsSources)
+	}
+	if loaded.LyricsSources["VidA"] != "LRCLIB" || loaded.LyricsSources["vidA"] != "lrc.red" {
+		t.Fatalf("expected case-sensitive trimmed entries isolated from caller mutation, got %+v", loaded.LyricsSources)
+	}
+
+	if err := st.SaveSync(domain.LibrarySnapshot{LyricsSources: map[string]string{" ": " ", "x": ""}}); err != nil {
+		t.Fatalf("SaveSync blank map: %v", err)
+	}
+	if got := NewStore(path).Load().LyricsSources; got != nil {
+		t.Fatalf("expected nil LyricsSources when all entries are blank, got %+v", got)
+	}
+}

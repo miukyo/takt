@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -283,5 +284,150 @@ func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
 	}
 	if loaded.Lossless.Enabled || loaded.Lossless.Session != "" || loaded.Lossless.Expires != 0 {
 		t.Fatalf("lossless config not cleared: %+v", loaded.Lossless)
+	}
+}
+
+func TestPerSongLyricsSourcePersistenceAndAutoSelect(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/match.json"):
+			_, _ = w.Write([]byte(`{"hits":[{"isrc":"US1234567890"}]}`))
+		case strings.HasPrefix(r.URL.Path, "/s/US1234567890.song.json"):
+			_, _ = w.Write([]byte(`{"lyrics":{"sync":"word","lines":[{"text":"Word line","begin":1,"end":3,"words":[[{"text":"Word","begin":1,"end":2}],[{"text":"line","begin":2,"end":3}]]}]}}`))
+		case strings.HasPrefix(r.URL.Path, "/api/search"):
+			_, _ = w.Write([]byte(`[{"syncedLyrics":"[00:01.00]LRCLIB line"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	newFetcher := func(order []string) *amlyrics.Fetcher {
+		return amlyrics.NewFetcher(amlyrics.FetcherConfig{
+			HTTPClient:       srv.Client(),
+			LRCRedBase:       srv.URL,
+			BetterLyricsBase: srv.URL,
+			BiniLyricsBase:   srv.URL,
+			UnisonBase:       srv.URL,
+			SimpMusicBase:    srv.URL,
+			KPoeBases:        []string{srv.URL},
+			LRCLIBBase:       srv.URL,
+			KuGouSearchBase:  srv.URL,
+			KuGouLyricsBase:  srv.URL,
+			MegalobizBase:    srv.URL,
+			GeniusBase:       srv.URL,
+			CacheDir:         cacheDir,
+			CacheTTL:         time.Minute,
+			ProviderOrder:    order,
+		})
+	}
+	attachPoster := func(st *Store) <-chan struct{} {
+		done := make(chan struct{}, 4)
+		st.SetPoster(func(fn func()) {
+			fn()
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		}, nil)
+		return done
+	}
+	loadWait := func(st *Store, done <-chan struct{}, tr domain.Track) {
+		t.Helper()
+		st.LoadLyricsForTrack(tr)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out loading lyrics for %s", tr.ID)
+		}
+	}
+
+	libPath := filepath.Join(t.TempDir(), "library.json")
+	lib1 := storage.NewStore(libPath)
+	st1 := NewStore(nil, nil, nil, lib1, domain.LibrarySnapshot{Volume: 0.7})
+	st1.SetLyricsFetcher(newFetcher(nil))
+	done1 := attachPoster(st1)
+
+	trackA := domain.Track{ID: "vidA", Title: "Song A", Artists: []domain.ArtistRef{{Name: "Artist A"}}, DurationSec: 180}
+	trackB := domain.Track{ID: "Vida", Title: "Song B", Artists: []domain.ArtistRef{{Name: "Artist B"}}, DurationSec: 180}
+
+	// 1. Initial load selects top-ranked lrc.red.
+	loadWait(st1, done1, trackA)
+	if got := st1.LyricsState.Peek(); got.ActiveIndex != 0 || got.Active() == nil || got.Active().Provider != "lrc.red" {
+		t.Fatalf("initial trackA lyrics = idx:%d active:%+v, want lrc.red at 0", got.ActiveIndex, got.Active())
+	}
+
+	// 2. Switching source updates live signals and saves per-song override.
+	st1.SwitchLyricsSource()
+	if got := st1.LyricsState.Peek(); got.ActiveIndex != 1 || got.Active() == nil || got.Active().Provider != "LRCLIB" {
+		t.Fatalf("after SwitchLyricsSource trackA = idx:%d active:%+v, want LRCLIB at 1", got.ActiveIndex, got.Active())
+	}
+	if got := st1.Lyrics.Peek().Source; got != "LRCLIB" {
+		t.Fatalf("Lyrics.Source = %q, want LRCLIB", got)
+	}
+
+	// 3. Reloading the same track from RAM cache keeps the saved source.
+	loadWait(st1, done1, trackA)
+	if got := st1.LyricsState.Peek(); got.ActiveIndex != 1 || got.Active() == nil || got.Active().Provider != "LRCLIB" {
+		t.Fatalf("cached reload trackA = idx:%d active:%+v, want LRCLIB at 1", got.ActiveIndex, got.Active())
+	}
+
+	// 4. Another song (even differing only by ID case) stays on default index 0.
+	loadWait(st1, done1, trackB)
+	if got := st1.LyricsState.Peek(); got.ActiveIndex != 0 || got.Active() == nil || got.Active().Provider != "lrc.red" {
+		t.Fatalf("trackB lyrics = idx:%d active:%+v, want lrc.red at 0", got.ActiveIndex, got.Active())
+	}
+
+	lib1.Close()
+	loaded := storage.NewStore(libPath).Load()
+	if loaded.LyricsSources["vidA"] != "LRCLIB" || len(loaded.LyricsSources) != 1 {
+		t.Fatalf("persisted LyricsSources = %+v, want map[vidA:LRCLIB]", loaded.LyricsSources)
+	}
+
+	// 5. Simulated restart restores override from disk snapshot and disk lyrics cache.
+	lib2 := storage.NewStore(libPath)
+	st2 := NewStore(nil, nil, nil, lib2, loaded)
+	st2.SetLyricsFetcher(newFetcher(loaded.LyricsProviderOrder))
+	done2 := attachPoster(st2)
+
+	loadWait(st2, done2, trackA)
+	if got := st2.LyricsState.Peek(); got.ActiveIndex != 1 || got.Active() == nil || got.Active().Provider != "LRCLIB" {
+		t.Fatalf("restarted trackA = idx:%d active:%+v, want LRCLIB at 1", got.ActiveIndex, got.Active())
+	}
+	if got := st2.Lyrics.Peek().Source; got != "LRCLIB" {
+		t.Fatalf("restarted Lyrics.Source = %q, want LRCLIB", got)
+	}
+
+	// 6. Global provider reorder preserves the per-song override for trackA.
+	st2.SetLyricsProviderOrder([]string{"betterlyrics", "lrc.red", "lrclib"})
+	if got := st2.LyricsState.Peek(); got.ActiveIndex != 1 || got.Active() == nil || got.Active().Provider != "LRCLIB" {
+		t.Fatalf("after reorder trackA = idx:%d active:%+v, want LRCLIB at 1", got.ActiveIndex, got.Active())
+	}
+
+	// 7. Canonical provider match and missing provider fallback behave cleanly.
+	stCanon := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{
+		LyricsSources: map[string]string{
+			"vidCanon":   "Apple Music",
+			"vidMissing": "KuGou",
+		},
+	})
+	sources := []*amlyrics.SourceResult{{Provider: "lrc.red"}, {Provider: "LyricsPlus"}}
+	if idx := stCanon.preferredLyricsSourceIndex("vidCanon", sources); idx != 1 {
+		t.Fatalf("canonical fallback idx = %d, want 1", idx)
+	}
+	if idx := stCanon.preferredLyricsSourceIndex("vidMissing", sources); idx != 0 {
+		t.Fatalf("missing provider fallback idx = %d, want 0", idx)
+	}
+
+	// 8. Cycling back to index 0 clears the saved per-song override on disk.
+	st2.SwitchLyricsSource()
+	if got := st2.LyricsState.Peek(); got.ActiveIndex != 0 || got.Active() == nil || got.Active().Provider != "lrc.red" {
+		t.Fatalf("cycled back trackA = idx:%d active:%+v, want lrc.red at 0", got.ActiveIndex, got.Active())
+	}
+	lib2.Close()
+	if got := storage.NewStore(libPath).Load().LyricsSources; got != nil {
+		t.Fatalf("expected LyricsSources cleared after cycling to index 0, got %+v", got)
 	}
 }

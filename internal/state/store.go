@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -114,6 +115,7 @@ type Store struct {
 
 	lyricsFetcherMu sync.RWMutex
 	amLyricsFetcher *amlyrics.Fetcher
+	lyricsSources   map[string]string
 
 	integMu             sync.Mutex
 	integStore          *integrations.Store
@@ -350,6 +352,7 @@ func NewStore(
 		ownedPlaylistIDs: make(map[string]struct{}),
 		favToggleGen:     make(map[string]uint64),
 		amLyricsFetcher:  amlyrics.NewFetcher(amlyrics.FetcherConfig{CacheDir: cache.DefaultDir("lyrics"), ProviderOrder: initial.LyricsProviderOrder}),
+		lyricsSources:    sanitizeLyricsSources(initial.LyricsSources),
 
 		integCfg:         defaultInteg,
 		spotifyClient:     &spotify.Client{},
@@ -728,16 +731,114 @@ func (s *Store) ResolvedLyricsState() amlyrics.State {
 	return am
 }
 
-// SwitchLyricsSource cycles to the next available lyrics provider result.
+func sanitizeLyricsSources(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		if tk == "" || tv == "" {
+			continue
+		}
+		out[tk] = tv
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Store) setSongLyricsSource(videoID, provider string) bool {
+	videoID = strings.TrimSpace(videoID)
+	provider = strings.TrimSpace(provider)
+	if videoID == "" {
+		return false
+	}
+	s.lyricsFetcherMu.Lock()
+	defer s.lyricsFetcherMu.Unlock()
+	if provider == "" {
+		if _, exists := s.lyricsSources[videoID]; !exists {
+			return false
+		}
+		delete(s.lyricsSources, videoID)
+		if len(s.lyricsSources) == 0 {
+			s.lyricsSources = nil
+		}
+		return true
+	}
+	if s.lyricsSources[videoID] == provider {
+		return false
+	}
+	if s.lyricsSources == nil {
+		s.lyricsSources = make(map[string]string)
+	}
+	s.lyricsSources[videoID] = provider
+	return true
+}
+
+func (s *Store) cloneLyricsSources() map[string]string {
+	s.lyricsFetcherMu.RLock()
+	defer s.lyricsFetcherMu.RUnlock()
+	if len(s.lyricsSources) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(s.lyricsSources))
+	for k, v := range s.lyricsSources {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Store) preferredLyricsSourceIndex(videoID string, sources []*amlyrics.SourceResult) int {
+	videoID = strings.TrimSpace(videoID)
+	if len(sources) <= 1 || videoID == "" {
+		return 0
+	}
+	s.lyricsFetcherMu.RLock()
+	want := s.lyricsSources[videoID]
+	s.lyricsFetcherMu.RUnlock()
+	if want == "" {
+		return 0
+	}
+	for i, src := range sources {
+		if src != nil && strings.EqualFold(strings.TrimSpace(src.Provider), want) {
+			return i
+		}
+	}
+	if wantCanon := amlyrics.CanonicalProviderID(want); wantCanon != "" {
+		for i, src := range sources {
+			if src != nil && amlyrics.CanonicalProviderID(src.Provider) == wantCanon {
+				return i
+			}
+		}
+	}
+	return 0
+}
+
+// SwitchLyricsSource cycles to the next available lyrics provider result and saves the per-song choice.
 func (s *Store) SwitchLyricsSource() {
 	cur := s.LyricsState.Peek()
 	if len(cur.Sources) < 2 {
 		return
 	}
+	if cur.ActiveIndex < 0 || cur.ActiveIndex >= len(cur.Sources) {
+		cur.ActiveIndex = 0
+	}
 	cur.ActiveIndex = (cur.ActiveIndex + 1) % len(cur.Sources)
 	s.LyricsState.Set(cur)
-	if src := cur.Active(); src != nil {
+	src := cur.Active()
+	if src != nil {
 		s.Lyrics.Set(domainLyricsFromSource(cur.VideoID, src))
+	}
+	provider := ""
+	// Clear override when cycling back to index 0 so the track follows the default provider order.
+	if cur.ActiveIndex != 0 && src != nil {
+		provider = src.Provider
+	}
+	if s.setSongLyricsSource(cur.VideoID, provider) {
+		s.persistCurrent()
 	}
 }
 
@@ -927,6 +1028,7 @@ func (s *Store) persistCurrent() {
 		DisableLyricsBlur:      !s.LyricsBlur.Peek(),
 		HideLyricsTranslations: !s.LyricsShowTranslations.Peek(),
 		LyricsProviderOrder:    slices.Clone(s.LyricsProviderOrder.Peek()),
+		LyricsSources:          s.cloneLyricsSources(),
 	}
 	s.playbackSavedPosMs = posMs
 	s.playbackSavedAt = time.Now()
