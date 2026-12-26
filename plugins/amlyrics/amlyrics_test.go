@@ -903,35 +903,52 @@ func TestBitChordProvidersFetchAndRank(t *testing.T) {
 	}
 }
 
-func TestLineTopForScrollIncludesParagraphBreaks(t *testing.T) {
-	lines := []Line{
-		{Text: "first"},
-		{Text: "second", ParagraphBreak: true},
-		{Text: "third", ParagraphBreak: true},
+func TestMountedLyricsScrollActiveLineIntoPosition(t *testing.T) {
+	const viewportH = float32(600)
+	lines := make([]Line, 10)
+	for i := range lines {
+		lines[i] = Line{
+			Text:    fmt.Sprintf("Mounted line %d", i),
+			StartMs: int64(i) * 1000,
+			EndMs:   int64(i+1) * 1000,
+		}
 	}
-	heights := []float32{40, 40, 40}
-	gapHeights := []float32{26}
-	gapIdx := map[int]int{1: 0}
-	top := lineTopForScroll(2, heights, gapHeights, gapIdx, lines, 36, 18)
-	want := float32(36 + (40+18)*2 + (26 + 18) + 18*0.9*2)
-	if diff := top - want; diff < -0.01 || diff > 0.01 {
-		t.Fatalf("lineTopForScroll = %v, want %v", top, want)
+	state := ui.NewSignalFunc(State{
+		VideoID: "mounted-scroll",
+		Sources: []*SourceResult{{
+			Provider:     "test",
+			IsLineSynced: true,
+			Lines:        lines,
+		}},
+		ActiveIndex: 0,
+	}, nil)
+	view := func() {
+		ui.Box().Style(s.Width(360), s.Height(viewportH)).Children(func() {
+			View(ViewOptions{
+				State:       state.Get,
+				PositionSec: func() float64 { return 9.5 },
+				Playing:     func() bool { return false },
+				NoBlur:      true,
+			})
+		})
 	}
-	const viewportH, ratio = 500, 0.34
-	target := scrollTargetForLine(top, heights[2], viewportH, ratio)
-	if got := top + heights[2]*0.5 - target; got < viewportH*ratio-0.01 || got > viewportH*ratio+0.01 {
-		t.Fatalf("active line screen y = %v, want %v", got, viewportH*ratio)
+	tt := ui.NewTesterWith(view, 360, viewportH, ui.TesterOptions{ReduceMotion: true})
+	for range 4 {
+		tt.Advance(time.Millisecond)
+	}
+
+	active, ok := tt.Find("Mounted line 9")
+	if !ok {
+		t.Fatal("active lyric line was not mounted")
+	}
+	wantY := viewportH * 0.34
+	delta := active.Center().Y - wantY
+	if delta < -12 || delta > 12 {
+		t.Fatalf("active line center = %.1f, want near %.1f (delta %.1f)", active.Center().Y, wantY, delta)
 	}
 }
 
 func TestBlurredLyricMaskAndCentering(t *testing.T) {
-	if got := scrollTargetForLine(400, 40, 500, 0.42); got != 210 {
-		t.Fatalf("scrollTargetForLine = %v, want 210", got)
-	}
-	if got := scrollTargetForLine(10, 40, 500, 0.42); got != 0 {
-		t.Fatalf("scrollTargetForLine clamp = %v, want 0", got)
-	}
-
 	lines := make([]Line, 28)
 	for i := range lines {
 		lines[i] = Line{

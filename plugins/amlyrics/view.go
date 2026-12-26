@@ -581,11 +581,7 @@ func View(opts ViewOptions) ui.Element {
 	var scrollMu sync.Mutex
 	var scrollTimer *time.Timer
 	var scrollGen uint64
-	var viewportH float32 = 420
 	var lineHeightsMu sync.Mutex
-	var lineHeights []float32
-	var gapHeights []float32
-	var lineGapIdx map[int]int
 	var lineBtns []ui.Element
 	var lineTiers []*ui.Signal[uint8]
 	var gapEls []ui.Element
@@ -693,9 +689,6 @@ func View(opts ViewOptions) ui.Element {
 		lineBtns = nil
 		lineTiers = nil
 		gapEls = nil
-		lineHeights = nil
-		gapHeights = nil
-		lineGapIdx = nil
 		clockProbeEl = ui.Element{}
 		lineHeightsMu.Unlock()
 		activeLinesMu.Lock()
@@ -847,35 +840,58 @@ func View(opts ViewOptions) ui.Element {
 		applySnap(sn)
 	})
 
-	// Smoothly auto-scroll active line into the upper-third (~22% from top).
-	scrollToLine := func(idx int, lines []Line, reduceMotion bool) {
+	root := ui.ScrollView().
+		Scrollbars(false).
+		TrackScroll(ss).
+		OnScroll(func(_ ui.ScrollEvent) bool {
+			pauseAutoScroll()
+			return false
+		}).
+		Style(
+			s.Grow(1),
+			s.MinHeight(0),
+			s.Width(s.Fill),
+		)
+
+	viewportSize := root.Size()
+	scrollRatio := float32(0.34)
+	if opts.Compact {
+		scrollRatio = 0.38
+	}
+	var paddedViewportHeight float32
+	scrollToLine := func(idx int, reduceMotion bool) bool {
 		if idx < 0 || userScrolling.Peek() {
-			return
+			return false
+		}
+		viewport := root.Bounds()
+		if viewport.H <= 0 || paddedViewportHeight != viewport.H {
+			return false
 		}
 		lineHeightsMu.Lock()
-		if idx >= len(lineHeights) {
+		if idx >= len(lineBtns) || lineBtns[idx] == (ui.Element{}) {
 			lineHeightsMu.Unlock()
-			return
+			return false
 		}
-		y := lineTopForScroll(idx, lineHeights, gapHeights, lineGapIdx, lines, topPad, lineGap)
-		curLineH := lineHeights[idx]
-		vh := viewportH
+		btn := lineBtns[idx]
 		lineHeightsMu.Unlock()
 
-		ratio := float32(0.34)
-		if opts.Compact {
-			ratio = 0.38
+		line := btn.Bounds()
+		if line.H <= 0 {
+			return false
 		}
-		target := scrollTargetForLine(y, curLineH, vh, ratio)
+		delta := line.Center().Y - (viewport.Y + viewport.H*scrollRatio)
+		target := max(ss.Y()+delta, 0)
 		if reduceMotion {
 			ss.ScrollTo(0, target)
-			return
+			return true
 		}
 		ss.ScrollTo(0, target, ui.Animation{
 			Spring: ui.SpringOptions{Duration: 760 * time.Millisecond, Bounce: 0.0},
 		})
+		return true
 	}
 
+	initialScrollPending := ui.NewSignal(true)
 	ui.Effect(func() {
 		idx := activeIdxSig.Get()
 		if idx < 0 || userScrolling.Get() {
@@ -890,31 +906,29 @@ func View(opts ViewOptions) ui.Element {
 			return
 		}
 		rm := c.Preferences().ReduceMotion
-		scrollToLine(idx, src.Lines, rm)
-	})
-
-	root := ui.ScrollView().
-		Scrollbars(false).
-		TrackScroll(ss).
-		OnScroll(func(_ ui.ScrollEvent) bool {
-			pauseAutoScroll()
-			return false
-		}).
-		Style(
-			s.Grow(1),
-			s.MinHeight(0),
-			s.Width(s.Fill),
-		)
-
-	root.Draw(func(_ *ui.Painter, r ui.Rect) {
-		if r.H > 0 {
-			lineHeightsMu.Lock()
-			viewportH = r.H
-			lineHeightsMu.Unlock()
+		if scrollToLine(idx, rm) {
+			initialScrollPending.Set(false)
 		}
 	})
 
 	root.Children(func() {
+		ui.Show(initialScrollPending.Get, func() {
+			ui.AfterFrame(func() {
+				if userScrolling.Peek() {
+					return
+				}
+				idx := activeIdxSig.Peek()
+				st := ui.Untrack(opts.State)
+				if idx < 0 || !st.HasSynced() {
+					return
+				}
+				src := st.Active()
+				if src != nil && scrollToLine(idx, c.Preferences().ReduceMotion) {
+					initialScrollPending.Set(false)
+				}
+			})
+		})
+
 		ui.Dynamic(func() {
 			st := opts.State()
 			pal := resolvePalette(c.Theme(), opts.OnDarkBackdrop)
@@ -1000,9 +1014,6 @@ func View(opts ViewOptions) ui.Element {
 				}
 				initAct := activeStateSig.Peek()
 				lineHeightsMu.Lock()
-				lineHeights = make([]float32, len(lines))
-				gapHeights = make([]float32, len(gaps))
-				lineGapIdx = gapByLine
 				lineBtns = make([]ui.Element, len(lines))
 				lineTiers = make([]*ui.Signal[uint8], len(lines))
 				gapEls = make([]ui.Element, len(gaps))
@@ -1020,7 +1031,18 @@ func View(opts ViewOptions) ui.Element {
 
 				ui.Column().Style(
 					s.Width(s.Fill),
-					s.Margin(topPad, 0, bottomPad, 0),
+					s.Dynamic(func() s.Attr {
+						height := viewportSize.Get().Height
+						if height > 0 {
+							paddedViewportHeight = height
+						}
+						return s.Margin(
+							max(topPad, height*scrollRatio),
+							0,
+							max(bottomPad, height*(1-scrollRatio)),
+							0,
+						)
+					}),
 					s.Padding(0, sidePad),
 					s.Gap(lineGap),
 					s.Position(s.Relative),
@@ -1068,7 +1090,7 @@ func View(opts ViewOptions) ui.Element {
 
 					for i, ln := range lines {
 						if gi, hasGap := gapByLine[i]; hasGap {
-							gapEl := renderInstrumentalGap(gaps[gi], gi, clock, &lineHeightsMu, gapHeights, opts.OnDarkBackdrop, opts.Compact)
+							gapEl := renderInstrumentalGap(gaps[gi], clock, opts.OnDarkBackdrop, opts.Compact)
 							lineHeightsMu.Lock()
 							if gi < len(gapEls) {
 								gapEls[gi] = gapEl
@@ -1147,11 +1169,6 @@ func View(opts ViewOptions) ui.Element {
 							measW = maxW
 							measTr = trShown
 							measH = lc
-							lineHeightsMu.Lock()
-							if idx < len(lineHeights) {
-								lineHeights[idx] = lc
-							}
-							lineHeightsMu.Unlock()
 							return maxW, lc
 						})
 
@@ -1414,31 +1431,6 @@ func lerpColor(a, b s.Color, k float32) s.Color {
 	return a.Mix(b, min(max(k, 0), 1))
 }
 
-func scrollTargetForLine(lineTop, lineH, viewportH, ratio float32) float32 {
-	return max(float32(0), lineTop+lineH*0.5-viewportH*ratio)
-}
-
-func lineTopForScroll(idx int, lineHeights, gapHeights []float32, lineGapIdx map[int]int, lines []Line, topPad, lineGap float32) float32 {
-	y := topPad
-	paragraphGap := lineGap * 0.9
-	for i := 0; i < idx; i++ {
-		if gi, ok := lineGapIdx[i]; ok && gi >= 0 && gi < len(gapHeights) && gapHeights[gi] > 0 {
-			y += gapHeights[gi] + lineGap
-		}
-		y += lineHeights[i] + lineGap
-		if i < len(lines) && lines[i].ParagraphBreak {
-			y += paragraphGap
-		}
-	}
-	if gi, ok := lineGapIdx[idx]; ok && gi >= 0 && gi < len(gapHeights) && gapHeights[gi] > 0 {
-		y += gapHeights[gi] + lineGap
-	}
-	if idx >= 0 && idx < len(lines) && lines[idx].ParagraphBreak {
-		y += paragraphGap
-	}
-	return y
-}
-
 func lyricDistance(idx int, act activeState) int {
 	best := -1
 	for _, ai := range act.indices {
@@ -1592,10 +1584,7 @@ func measureLineStatic(ln Line, maxW, fontSize, padX, padY float32, showTr bool,
 
 func renderInstrumentalGap(
 	gap InstrumentalGap,
-	gapIndex int,
 	clock *lyricClock,
-	mu *sync.Mutex,
-	gapHeights []float32,
 	onDarkBackdrop bool,
 	compact bool,
 ) ui.Element {
@@ -1608,14 +1597,7 @@ func renderInstrumentalGap(
 		dotSpacing = 14
 	}
 	el := ui.Box().Style(s.Width(s.Fill))
-	el.Measure(func(maxW, _ float32) (float32, float32) {
-		mu.Lock()
-		if gapIndex < len(gapHeights) {
-			gapHeights[gapIndex] = baseH
-		}
-		mu.Unlock()
-		return maxW, baseH
-	})
+	el.Measure(func(maxW, _ float32) (float32, float32) { return maxW, baseH })
 	el.Draw(func(p *ui.Painter, r ui.Rect) {
 		rm := p.ReduceMotion()
 		nowMs := clock.nowMs(p.Now(), rm)
