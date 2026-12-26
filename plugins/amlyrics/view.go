@@ -147,7 +147,7 @@ func (ck *lyricClock) nowMs(wall time.Time, reduceMotion bool) float64 {
 				elapsed = 1500
 			}
 			cur := ck.anchorPosMs + elapsed
-			if ck.reportedPosMs >= cur || math.Abs(ck.reportedPosMs-cur) > 250 {
+			if math.Abs(ck.reportedPosMs-cur) > 250 {
 				ck.anchorPosMs = ck.reportedPosMs
 			} else {
 				ck.anchorPosMs = cur + (ck.reportedPosMs-cur)*0.35

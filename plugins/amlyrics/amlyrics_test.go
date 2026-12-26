@@ -395,6 +395,28 @@ func TestBuildWordRowsSpacesAndWipeAdvances(t *testing.T) {
 	}
 }
 
+func TestLyricClockSmoothsSmallForwardCorrections(t *testing.T) {
+	var clock lyricClock
+	start := time.Unix(0, 0)
+
+	clock.sync("smooth", 0, true)
+	if got := clock.nowMs(start, false); got != 0 {
+		t.Fatalf("initial clock = %v ms, want 0", got)
+	}
+
+	reportAt := start.Add(100 * time.Millisecond)
+	clock.sync("smooth", 120, true)
+	got := clock.nowMs(reportAt, false)
+	if got <= 100 || got >= 120 {
+		t.Fatalf("clock after small forward correction = %v ms, want a smoothed value between 100 and 120", got)
+	}
+
+	next := clock.nowMs(reportAt.Add(16*time.Millisecond), false)
+	if next <= got || next-got > 17 {
+		t.Fatalf("clock advanced from %v to %v ms across one frame; want smooth forward progress", got, next)
+	}
+}
+
 func TestWordRowsWrapLongCJKAndMatchMeasurement(t *testing.T) {
 	text := strings.Repeat("这是一段很长的歌词没有空格需要自动换行显示", 3)
 	var syls []Syllable
