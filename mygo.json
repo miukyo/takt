@@ -1,7 +1,7 @@
 {
   "name": "Takt",
   "identifier": "com.takt.app",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "out": "build",
   "updates": {
     "publicKey": "yb5S6OVmoNpCr7pBbszsTxFnqgzYw1JnZQG5Gdy4el0=",
