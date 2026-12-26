@@ -1079,6 +1079,16 @@ func TestFullViewAndAmLyricsIntegration(t *testing.T) {
 	if !tt.HasText("First line under city lights") {
 		t.Fatalf("expected am-lyrics lines in Full View, texts=%q", tt.Texts())
 	}
+	if !tt.DragRegionAt(ui.Point{X: 600, Y: 20}) {
+		t.Fatal("expected an open area in the Full View title bar to drag the window")
+	}
+	closeButton, ok := tt.Find("Close Full View")
+	if !ok {
+		t.Fatal("missing Close Full View button")
+	}
+	if tt.DragRegionAt(closeButton.Center()) {
+		t.Fatal("Close Full View button must not be part of the window drag region")
+	}
 
 	// Switch Full View right column to Up Next and back to Lyrics.
 	if err := tt.Click("Full View Up Next"); err != nil {

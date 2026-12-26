@@ -52,6 +52,23 @@ func FullView(st *state.Store) {
 						fullViewRightColumn(st)
 					})
 
+				// Keep a draggable title-bar strip above the Full View overlay.
+				ui.Box().
+					Style(
+						s.Position(s.Absolute),
+						s.Top(0),
+						s.Left(0),
+						s.Right(0),
+						s.Dynamic(func() s.Attr {
+							tb := c.TitleBar().Get()
+							return s.Of(
+								s.Height(max(tb.Height, theme.TitleBarHeight)),
+								s.Padding(0, tb.Right, 0, tb.Left),
+							)
+						}),
+					).
+					DragWindow()
+
 				// Floating top-right icon-only bar (Lyrics, Up Next, Close/Minimize) respecting window caption buttons.
 				ui.Row().
 					Style(s.Dynamic(func() s.Attr {
