@@ -577,11 +577,35 @@ func renderIntegrationsSettings(st *state.Store) {
 				},
 			)
 			settingsDivider()
-			settingsRow("Prefer lossless audio", "Use FLAC when a valid Monochrome session and matching track exist.", func() {
-				ui.Switch(st.LosslessEnabled, "").Label("Prefer lossless audio")
+			losslessModeIdx := func(mode string) int {
+				switch domain.NormalizeLosslessMode(mode) {
+				case domain.LosslessModeDisable:
+					return 0
+				case domain.LosslessModeEnable:
+					return 2
+				default:
+					return 1
+				}
+			}
+			modeSel := ui.NewSignal(losslessModeIdx(st.LosslessMode.Peek()))
+			ui.Watch(st.LosslessMode.Get, func(mode, _ string) {
+				want := losslessModeIdx(mode)
+				if modeSel.Peek() != want {
+					modeSel.Set(want)
+				}
 			})
-			ui.Watch(st.LosslessEnabled.Get, func(on, _ bool) {
-				st.SetLosslessEnabled(on)
+			ui.Watch(modeSel.Get, func(idx, _ int) {
+				switch idx {
+				case 0:
+					st.SetLosslessMode(domain.LosslessModeDisable)
+				case 2:
+					st.SetLosslessMode(domain.LosslessModeEnable)
+				default:
+					st.SetLosslessMode(domain.LosslessModeManual)
+				}
+			})
+			settingsRow("Lossless playback", "Manual plays YouTube Music by default and lets you upgrade available tracks to FLAC.", func() {
+				components.Tabs(modeSel, components.TabsOptions{Label: "Lossless Playback Mode"}, "Disable", "Manual", "Enable")
 			})
 			ui.Show(func() bool { return st.LosslessStatus.Get() != "" }, func() {
 				settingsDivider()
@@ -742,7 +766,7 @@ func renderStorageCacheSettings(st *state.Store) {
 
 			settingsDivider()
 
-			settingsRow("Lossless Audio Cache", "Completed FLAC tracks cached locally for instant replay.", func() {
+			settingsRow("Lossless Audio Cache", "Current and next track cached locally for instant replay.", func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
 					ui.Text(func() string { return formatBytes(st.LosslessCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
 					components.SecondaryButton("Clear", icons.Trash, st.ClearLosslessCache).

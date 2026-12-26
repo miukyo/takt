@@ -1,5 +1,26 @@
 package domain
 
+import "strings"
+
+// Lossless playback mode options persisted in integrations config.
+const (
+	LosslessModeDisable = "disable"
+	LosslessModeManual  = "manual"
+	LosslessModeEnable  = "enable"
+)
+
+// NormalizeLosslessMode returns a valid lossless mode, defaulting to LosslessModeManual.
+func NormalizeLosslessMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case LosslessModeDisable:
+		return LosslessModeDisable
+	case LosslessModeEnable:
+		return LosslessModeEnable
+	default:
+		return LosslessModeManual
+	}
+}
+
 // ArtistRef links an artist name to its YouTube Music browse ID when present.
 type ArtistRef struct {
 	ID   string `json:"id,omitempty"`
@@ -264,6 +285,7 @@ type LibrarySnapshot struct {
 	HideLyricsTranslations bool       `json:"hideLyricsTranslations,omitempty"`
 	LyricsProviderOrder    []string          `json:"lyricsProviderOrder,omitempty"`
 	LyricsSources          map[string]string `json:"lyricsSources,omitempty"`
+	LosslessTracks         []string          `json:"losslessTracks,omitempty"`
 }
 
 // AccountInfo holds non-sensitive profile metadata for a signed-in YouTube Music account.

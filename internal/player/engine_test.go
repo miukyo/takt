@@ -2506,3 +2506,159 @@ func TestEnginePreloadsNextQueueTrackAndCancelsOnReorder(t *testing.T) {
 		t.Fatalf("expected 0 resolve calls when reusing preloaded p3, got %d", resolveCalls.Load())
 	}
 }
+
+func TestEngineLosslessModesAndPerTrackOptIn(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	fake := &fakeLosslessResolver{available: true, err: errors.New("lossless-attempted")}
+	eng.SetLossless(fake)
+
+	var ytCalls int
+	eng.resolveStream = func(_ context.Context, _ string, _ map[string]bool) (*extraction.ExtractedStream, error) {
+		ytCalls++
+		return nil, errors.New("yt-called")
+	}
+
+	t1 := domain.Track{ID: "m1", Title: "Song One"}
+	t2 := domain.Track{ID: "m2", Title: "Song Two"}
+
+	// Disable skips lossless completely.
+	eng.SetLosslessMode(domain.LosslessModeDisable)
+	_, _ = eng.resolveAudio(context.Background(), t1, map[string]bool{})
+	if fake.calls != 0 || ytCalls != 1 {
+		t.Fatalf("disable mode: lossless=%d yt=%d, want 0, 1", fake.calls, ytCalls)
+	}
+
+	// Manual skips unsaved tracks, tries saved tracks.
+	eng.SetLosslessMode(domain.LosslessModeManual)
+	eng.SetLosslessTracks([]string{t2.ID})
+	_, _ = eng.resolveAudio(context.Background(), t1, map[string]bool{})
+	if fake.calls != 0 || ytCalls != 2 {
+		t.Fatalf("manual unsaved: lossless=%d yt=%d, want 0, 2", fake.calls, ytCalls)
+	}
+	_, _ = eng.resolveAudio(context.Background(), t2, map[string]bool{})
+	if fake.calls != 1 || ytCalls != 3 {
+		t.Fatalf("manual saved: lossless=%d yt=%d, want 1, 3", fake.calls, ytCalls)
+	}
+
+	// Enable tries lossless for all tracks.
+	eng.SetLosslessMode(domain.LosslessModeEnable)
+	_, _ = eng.resolveAudio(context.Background(), t1, map[string]bool{})
+	if fake.calls != 2 {
+		t.Fatalf("enable mode: lossless=%d, want 2", fake.calls)
+	}
+
+	// Upgrading mid-track in Manual mode reloads from cached lossless at preserved position.
+	dir := t.TempDir()
+	eng.SetLosslessCacheDir(dir)
+	wav := makePCMWAV(48000, 2, 16, 4800)
+	if err := eng.losslessCache.PutFromReader(t1.ID, bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("PutFromReader t1: %v", err)
+	}
+	eng.SetLosslessMode(domain.LosslessModeManual)
+	eng.SetLosslessTracks(nil)
+	eng.PlayTrack(t1, false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := eng.Snapshot(); snap.Current != nil && snap.Current.ID == t1.ID && !snap.Buffering {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	eng.SetTrackLossless(t1.ID, true)
+	eng.ReloadCurrentTrack()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap := eng.Snapshot(); !snap.Buffering && snap.Quality.Lossless {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if q := eng.Snapshot().Quality; !q.Lossless || q.Source != "Monochrome" {
+		t.Fatalf("expected ReloadCurrentTrack to upgrade t1 to lossless cache, got %+v", q)
+	}
+}
+
+func TestEngineLosslessDiskCacheTwoTracksWithGraceDelay(t *testing.T) {
+	dir := t.TempDir()
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.SetLosslessCacheDir(dir)
+	eng.cacheRetainDelay = 80 * time.Millisecond
+	eng.SetLosslessMode(domain.LosslessModeEnable)
+
+	fake := &fakeLosslessResolver{available: true, err: lossless.ErrNoMatch}
+	eng.SetLossless(fake)
+	var ytCalls atomic.Int32
+	eng.resolveStream = func(_ context.Context, _ string, _ map[string]bool) (*extraction.ExtractedStream, error) {
+		ytCalls.Add(1)
+		return nil, errors.New("unexpected-yt")
+	}
+
+	wav := makePCMWAV(48000, 2, 16, 4800)
+	tA := domain.Track{ID: "ca", Title: "Track A"}
+	tB := domain.Track{ID: "cb", Title: "Track B"}
+	tC := domain.Track{ID: "cc", Title: "Track C"}
+	for _, id := range []string{tA.ID, tB.ID, tC.ID} {
+		if err := eng.losslessCache.PutFromReader(id, bytes.NewReader(wav), int64(len(wav))); err != nil {
+			t.Fatalf("PutFromReader %s: %v", id, err)
+		}
+	}
+
+	waitLoaded := func(id string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := eng.Snapshot()
+			if snap.Current != nil && snap.Current.ID == id && !snap.Buffering && snap.Quality.Lossless {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s to load from cache", id)
+	}
+
+	eng.PlayTracks([]domain.Track{tA, tB, tC}, 0, false)
+	waitLoaded(tA.ID)
+	// On track A: current (A) + next (B) kept; C removed immediately.
+	if !eng.losslessCache.Has(tA.ID) || !eng.losslessCache.Has(tB.ID) || eng.losslessCache.Has(tC.ID) {
+		t.Fatalf("expected only current+next (A,B) cached, got A=%v B=%v C=%v",
+			eng.losslessCache.Has(tA.ID), eng.losslessCache.Has(tB.ID), eng.losslessCache.Has(tC.ID))
+	}
+
+	// Re-seed C, advance A -> B, verify A stays cached during grace window and Prev() replays A from disk.
+	if err := eng.losslessCache.PutFromReader(tC.ID, bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("re-seed C: %v", err)
+	}
+	eng.Next()
+	waitLoaded(tB.ID)
+	time.Sleep(20 * time.Millisecond)
+	if !eng.losslessCache.Has(tA.ID) {
+		t.Fatal("expected previous track A retained during grace window")
+	}
+	eng.Prev()
+	waitLoaded(tA.ID)
+	if fake.calls != 0 || ytCalls.Load() != 0 {
+		t.Fatalf("expected Prev() replay from cache with 0 network calls, got lossless=%d yt=%d", fake.calls, ytCalls.Load())
+	}
+
+	// Stepping back to A evicted C (only current+next+prev-grace are kept); re-seed C, advance A -> B -> C, and wait past grace delay.
+	if eng.losslessCache.Has(tC.ID) {
+		t.Fatal("expected C evicted once current=A and next=B")
+	}
+	if err := eng.losslessCache.PutFromReader(tC.ID, bytes.NewReader(wav), int64(len(wav))); err != nil {
+		t.Fatalf("re-seed C before advancing to C: %v", err)
+	}
+	eng.Next()
+	waitLoaded(tB.ID)
+	eng.Next()
+	waitLoaded(tC.ID)
+	time.Sleep(180 * time.Millisecond)
+	if eng.losslessCache.Has(tA.ID) {
+		t.Fatal("expected previous track A deleted after grace window elapsed")
+	}
+	if !eng.losslessCache.Has(tC.ID) {
+		t.Fatal("expected current track C kept in cache")
+	}
+}

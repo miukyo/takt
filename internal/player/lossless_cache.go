@@ -179,6 +179,52 @@ func (c *LosslessAudioCache) PutFromReader(trackID string, r io.Reader, expected
 	return nil
 }
 
+// Delete removes the cached lossless file for trackID if present.
+func (c *LosslessAudioCache) Delete(trackID string) {
+	if c == nil || strings.TrimSpace(trackID) == "" {
+		return
+	}
+	_ = os.Remove(c.keyPath(trackID))
+}
+
+// RetainOnly removes every cached audio file whose track ID is not in keepTrackIDs.
+func (c *LosslessAudioCache) RetainOnly(keepTrackIDs map[string]struct{}) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	keepNames := make(map[string]struct{}, len(keepTrackIDs))
+	for id := range keepTrackIDs {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		keepNames[filepath.Base(c.keyPath(id))] = struct{}{}
+	}
+	entries, err := os.ReadDir(c.dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if strings.HasPrefix(name, ".tmp-") {
+			if info, err := de.Info(); err == nil && now.Sub(info.ModTime()) > 10*time.Minute {
+				_ = os.Remove(filepath.Join(c.dir, name))
+			}
+			continue
+		}
+		if _, keep := keepNames[name]; keep {
+			continue
+		}
+		_ = os.Remove(filepath.Join(c.dir, name))
+	}
+}
+
 // Clear removes all cached lossless files from disk.
 func (c *LosslessAudioCache) Clear() {
 	if c == nil {

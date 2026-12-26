@@ -41,9 +41,19 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 	if label == "" {
 		label = "Audio Quality"
 	}
+	canUpgrade := func() bool {
+		q := st.AudioQuality.Get()
+		return q.Valid() && !q.Lossless &&
+			st.LosslessMode.Get() == domain.LosslessModeManual &&
+			st.LosslessConnected.Get() &&
+			st.CurrentTrackLosslessAvailable.Get()
+	}
 	show := ui.NewMemo(func() bool {
 		q := st.AudioQuality.Get()
-		if !q.Valid() || (opts.Compact && !q.Lossless) {
+		if !q.Valid() {
+			return false
+		}
+		if opts.Compact && !q.Lossless && !canUpgrade() {
 			return false
 		}
 		return opts.Visible == nil || opts.Visible()
@@ -63,9 +73,29 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 			btnAttrs = append(btnAttrs,
 				s.Width(28),
 				s.Height(28),
-				s.Cursor(s.CursorDefault),
 				s.Disabled(s.Opacity(0.38)),
 				theme.PlayerIconMotion,
+				s.Dynamic(func() s.Attr {
+					q := st.AudioQuality.Get()
+					if !q.Lossless && canUpgrade() {
+						return s.Cursor(s.CursorPointer)
+					}
+					return s.Cursor(s.CursorDefault)
+				}),
+				s.Dynamic(func() s.Attr {
+					q := st.AudioQuality.Get()
+					if !q.Lossless && canUpgrade() {
+						return s.Opacity(0.55)
+					}
+					return s.Opacity(1)
+				}),
+				s.Dynamic(func() s.Attr {
+					q := st.AudioQuality.Get()
+					if !q.Lossless && canUpgrade() {
+						return s.Hover(s.Opacity(0.95))
+					}
+					return s.Hover(s.Opacity(1))
+				}),
 			)
 		} else {
 			btnAttrs = append(btnAttrs,
@@ -89,28 +119,43 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 			Style(btnAttrs...).
 			Label(label).
 			Tooltip(func() string {
-				return st.AudioQuality.Get().Tooltip()
+				q := st.AudioQuality.Get()
+				if !q.Lossless && canUpgrade() {
+					return "Lossless available — click to upgrade"
+				}
+				return q.Tooltip()
 			}).
 			OnClick(func() {
 				open.Set(!open.Peek())
 			})
 
 		fgAttr := func() s.Attr {
+			q := st.AudioQuality.Get()
+			if !q.Lossless && canUpgrade() {
+				return s.TextColor(s.Palette.TextMuted)
+			}
 			if opts.Compact {
 				return s.TextColor(s.Palette.Text)
 			}
 			return s.TextColor(s.Palette.TextMuted)
 		}
+		iconOpacityAttr := func() s.Attr {
+			if !opts.Compact && canUpgrade() {
+				return s.Opacity(0.55)
+			}
+			return s.Opacity(1)
+		}
 
 		btn.Children(func() {
 			ui.Show(func() bool {
-				return opts.Compact || st.AudioQuality.Get().Lossless
+				return opts.Compact || st.AudioQuality.Get().Lossless || canUpgrade()
 			}, func() {
 				ui.Icon(assets.AppleLosslessIcon).Style(
 					s.Width(17),
 					s.Height(10),
 					s.NoShrink(true),
 					s.Dynamic(fgAttr),
+					s.Dynamic(iconOpacityAttr),
 				)
 			})
 			ui.Show(func() bool { return !opts.Compact }, func() {
@@ -146,6 +191,23 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 					return
 				}
 				renderAudioQualityDetails(q, opts.OnDark)
+				dividerColor := qualityPopoverLightDivider
+				if opts.OnDark {
+					dividerColor = qualityPopoverDarkDivider
+				}
+				if canUpgrade() {
+					ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(dividerColor))
+					PrimaryButton("Upgrade to Lossless", icons.ArrowUp, func() {
+						open.Set(false)
+						st.UpgradeCurrentTrackToLossless()
+					}).Style(s.Width(s.Fill), s.Height(30))
+				} else if q.Lossless && st.LosslessMode.Get() == domain.LosslessModeManual {
+					ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(dividerColor))
+					SecondaryButton("Use YouTube Music", icons.AudioLines, func() {
+						open.Set(false)
+						st.DowngradeCurrentTrackFromLossless()
+					}).Style(s.Width(s.Fill), s.Height(30))
+				}
 			})
 		}, ui.Placement{Side: ui.SideTop, Align: s.Center, Offset: 10, SwallowOutside: true})
 	})

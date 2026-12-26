@@ -202,6 +202,28 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	} else {
 		out.LyricsSources = nil
 	}
+	if len(out.LosslessTracks) > 0 {
+		seen := make(map[string]struct{}, len(out.LosslessTracks))
+		clean := make([]string, 0, len(out.LosslessTracks))
+		for _, id := range out.LosslessTracks {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			clean = append(clean, id)
+		}
+		if len(clean) == 0 {
+			out.LosslessTracks = nil
+		} else {
+			out.LosslessTracks = clean
+		}
+	} else {
+		out.LosslessTracks = nil
+	}
 	if out.Volume < 0 || out.Volume > 1 {
 		out.Volume = 0.85
 	}
@@ -243,6 +265,12 @@ func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 		}
 	} else {
 		out.LyricsSources = nil
+	}
+	if len(in.LosslessTracks) > 0 {
+		out.LosslessTracks = make([]string, len(in.LosslessTracks))
+		copy(out.LosslessTracks, in.LosslessTracks)
+	} else {
+		out.LosslessTracks = nil
 	}
 	return out
 }

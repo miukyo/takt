@@ -11,9 +11,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"takt/internal/auth"
+	"takt/internal/domain"
 )
 
 const (
@@ -70,7 +72,8 @@ type ListenBrainzConfig struct {
 }
 
 type LosslessConfig struct {
-	Enabled bool   `json:"enabled"`
+	Mode    string `json:"mode,omitempty"`
+	Enabled bool   `json:"enabled,omitempty"` // legacy migration field
 	Session string `json:"session,omitempty"`
 	Expires int64  `json:"expires,omitempty"`
 }
@@ -99,6 +102,9 @@ func DefaultConfig() Config {
 		ListenBrainz: ListenBrainzConfig{
 			BaseURL: DefaultListenBrainz,
 		},
+		Lossless: LosslessConfig{
+			Mode: domain.LosslessModeManual,
+		},
 	}
 }
 
@@ -114,6 +120,16 @@ func (c Config) normalized() Config {
 	if c.ListenBrainz.BaseURL == "" {
 		c.ListenBrainz.BaseURL = DefaultListenBrainz
 	}
+	if strings.TrimSpace(c.Lossless.Mode) == "" {
+		if c.Lossless.Enabled {
+			c.Lossless.Mode = domain.LosslessModeEnable
+		} else {
+			c.Lossless.Mode = domain.LosslessModeManual
+		}
+	} else {
+		c.Lossless.Mode = domain.NormalizeLosslessMode(c.Lossless.Mode)
+	}
+	c.Lossless.Enabled = c.Lossless.Mode == domain.LosslessModeEnable
 	return c
 }
 

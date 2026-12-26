@@ -45,12 +45,14 @@ type Store struct {
 	cancelMu      sync.Mutex
 	navCancel     context.CancelFunc
 	searchCancel  context.CancelFunc
-	suggestCancel context.CancelFunc
-	lyricsCancel  context.CancelFunc
-	navGen        atomic.Uint64
-	searchGen     atomic.Uint64
-	suggestGen    atomic.Uint64
-	lyricsGen     atomic.Uint64
+	suggestCancel       context.CancelFunc
+	lyricsCancel        context.CancelFunc
+	losslessCheckCancel context.CancelFunc
+	navGen              atomic.Uint64
+	searchGen           atomic.Uint64
+	suggestGen          atomic.Uint64
+	lyricsGen           atomic.Uint64
+	losslessCheckGen    atomic.Uint64
 	browseCont    *pages.PageContinuation
 	searchCont    *pages.PageContinuation
 	loadedInit    atomic.Bool
@@ -133,6 +135,7 @@ type Store struct {
 	spotifyCookieFn     func(context.Context, string) (string, string, string, error)
 	spotifySearchFn     func(context.Context, string) ([]domain.Track, error)
 	losslessClient      *lossless.Client
+	losslessTracks      map[string]struct{}
 	losslessLoginFn     func(*mygo.Window, func(string), func(string, bool, error)) func()
 	losslessLoginCancel func()
 	losslessAutoLoginFn func(*mygo.Window, func(string), func(string, bool, error)) func()
@@ -266,9 +269,10 @@ type Store struct {
 	IntegrationsErr          *ui.Signal[string]
 	IntegrationsBusy         *ui.Signal[bool]
 	SpotifyConnected         *ui.Signal[bool]
-	LosslessConnected        *ui.Signal[bool]
-	LosslessEnabled          *ui.Signal[bool]
-	LosslessStatus           *ui.Signal[string]
+	LosslessConnected             *ui.Signal[bool]
+	LosslessMode                  *ui.Signal[string]
+	CurrentTrackLosslessAvailable *ui.Signal[bool]
+	LosslessStatus                *ui.Signal[string]
 	SpotifyDisplayName       *ui.Signal[string]
 	SpotifySpDcInput         *ui.Signal[string]
 	SpotifyURLInput          *ui.Signal[string]
@@ -364,6 +368,7 @@ func NewStore(
 		spotifyLoginFn:      spotify.OpenSpotifyLogin,
 		spotifyCookieFn:     auth.ReadBrowserSpotifyCookie,
 		losslessClient:      lossless.NewClient(nil),
+		losslessTracks:      makeLosslessTrackSet(initial.LosslessTracks),
 		losslessLoginFn:     lossless.OpenChallenge,
 		losslessAutoLoginFn: lossless.OpenChallengeHidden,
 		openExternalFn:      mygo.Shell.OpenExternal,
@@ -490,9 +495,10 @@ func NewStore(
 		IntegrationsErr:          ui.NewSignal(""),
 		IntegrationsBusy:         ui.NewSignal(false),
 		SpotifyConnected:         ui.NewSignal(false),
-		LosslessConnected:        ui.NewSignal(false),
-		LosslessEnabled:          ui.NewSignal(false),
-		LosslessStatus:           ui.NewSignal(""),
+		LosslessConnected:             ui.NewSignal(false),
+		LosslessMode:                  ui.NewSignal(domain.LosslessModeManual),
+		CurrentTrackLosslessAvailable: ui.NewSignal(false),
+		LosslessStatus:                ui.NewSignal(""),
 		SpotifyDisplayName:       ui.NewSignal(""),
 		SpotifySpDcInput:         ui.NewSignal(""),
 		SpotifyURLInput:          ui.NewSignal(""),
@@ -530,6 +536,8 @@ func NewStore(
 	}
 	if eng != nil {
 		eng.SetLossless(st.losslessClient)
+		eng.SetLosslessMode(domain.LosslessModeManual)
+		eng.SetLosslessTracks(initial.LosslessTracks)
 		eng.SetCallbacks(
 			func(snap player.Snapshot) {
 				st.Post(func() { st.applySnapshot(snap) })
@@ -538,6 +546,7 @@ func NewStore(
 				st.Post(func() {
 					st.RecordRecent(track)
 					st.LoadLyricsForTrack(track)
+					st.checkCurrentTrackLosslessAvailability(track)
 				})
 			},
 			func(vol float64, shuffle bool, repeat domain.RepeatMode) {
@@ -1033,6 +1042,7 @@ func (s *Store) persistCurrent() {
 		HideLyricsTranslations: !s.LyricsShowTranslations.Peek(),
 		LyricsProviderOrder:    slices.Clone(s.LyricsProviderOrder.Peek()),
 		LyricsSources:          s.cloneLyricsSources(),
+		LosslessTracks:         s.cloneLosslessTracksSlice(),
 	}
 	s.playbackSavedPosMs = posMs
 	s.playbackSavedAt = time.Now()

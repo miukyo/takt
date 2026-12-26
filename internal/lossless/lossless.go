@@ -254,6 +254,61 @@ func (c *Client) ResolveStreamAttempt(ctx context.Context, track domain.Track, a
 	return c.ResolveStreamWithFailed(ctx, track, attempt, "")
 }
 
+// CheckAvailable reports whether track matches a playable Monochrome catalog entry without fetching audio.
+func (c *Client) CheckAvailable(ctx context.Context, track domain.Track) (bool, error) {
+	if _, ok := c.sessionSnapshot(); !ok {
+		return false, ErrNoSession
+	}
+	if track.IsEpisode || strings.TrimSpace(track.ID) == "" || strings.TrimSpace(track.Title) == "" {
+		return false, nil
+	}
+	id, err := c.matchTrackID(ctx, track, 0, false)
+	if errors.Is(err, ErrNoMatch) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return id != "", nil
+}
+
+func (c *Client) matchTrackID(ctx context.Context, track domain.Track, attempt int, reportStatus bool) (string, error) {
+	c.mu.RLock()
+	matchID := c.matchCache[track.ID]
+	noMatchAt, hasNoMatch := c.noMatchCache[track.ID]
+	c.mu.RUnlock()
+	if matchID == "" && attempt == 0 && hasNoMatch && c.now().Sub(noMatchAt) < noMatchTTL {
+		return "", ErrNoMatch
+	}
+	if matchID != "" {
+		return matchID, nil
+	}
+	query := searchQueryForTrack(track)
+	candidates, err := c.searchTracks(ctx, query, searchLimit)
+	if err != nil {
+		if reportStatus && ctx.Err() == nil && !errors.Is(err, ErrSessionRejected) {
+			c.SetLastStatus(fmt.Sprintf("Monochrome search failed (%v) — using YouTube Music", err))
+		}
+		return "", err
+	}
+	match := findTrackMatch(candidates, track)
+	if match == nil {
+		c.MarkUnavailable(track.ID)
+		if reportStatus {
+			c.SetLastStatus(fmt.Sprintf("No Monochrome match for %q — using YouTube Music", track.Title))
+		}
+		return "", ErrNoMatch
+	}
+	matchID = match.ID
+	c.mu.Lock()
+	if c.matchCache == nil || len(c.matchCache) >= maxMatchCache {
+		c.matchCache = make(map[string]string, maxMatchCache)
+	}
+	c.matchCache[track.ID] = matchID
+	c.mu.Unlock()
+	return matchID, nil
+}
+
 func (c *Client) ResolveStreamWithFailed(ctx context.Context, track domain.Track, attempt int, failedSource string) (*extraction.ExtractedStream, error) {
 	session, ok := c.sessionSnapshot()
 	if !ok {
@@ -265,35 +320,9 @@ func (c *Client) ResolveStreamWithFailed(ctx context.Context, track domain.Track
 	if track.IsEpisode {
 		return nil, ErrNoMatch
 	}
-	c.mu.RLock()
-	matchID := c.matchCache[track.ID]
-	noMatchAt, hasNoMatch := c.noMatchCache[track.ID]
-	c.mu.RUnlock()
-	if matchID == "" && attempt == 0 && hasNoMatch && c.now().Sub(noMatchAt) < noMatchTTL {
-		return nil, ErrNoMatch
-	}
-	if matchID == "" {
-		query := searchQueryForTrack(track)
-		candidates, err := c.searchTracks(ctx, query, searchLimit)
-		if err != nil {
-			if ctx.Err() == nil && !errors.Is(err, ErrSessionRejected) {
-				c.SetLastStatus(fmt.Sprintf("Monochrome search failed (%v) — using YouTube Music", err))
-			}
-			return nil, err
-		}
-		match := findTrackMatch(candidates, track)
-		if match == nil {
-			c.MarkUnavailable(track.ID)
-			c.SetLastStatus(fmt.Sprintf("No Monochrome match for %q — using YouTube Music", track.Title))
-			return nil, ErrNoMatch
-		}
-		matchID = match.ID
-		c.mu.Lock()
-		if c.matchCache == nil || len(c.matchCache) >= maxMatchCache {
-			c.matchCache = make(map[string]string, maxMatchCache)
-		}
-		c.matchCache[track.ID] = matchID
-		c.mu.Unlock()
+	matchID, err := c.matchTrackID(ctx, track, attempt, true)
+	if err != nil {
+		return nil, err
 	}
 	streamURL, err := c.streamURL(matchID, session, attempt, failedSource)
 	if err != nil {

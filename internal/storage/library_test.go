@@ -214,3 +214,27 @@ func TestStoreLyricsSourcesRoundTripAndNormalization(t *testing.T) {
 		t.Fatalf("expected nil LyricsSources when all entries are blank, got %+v", got)
 	}
 }
+
+func TestStoreLosslessTracksRoundTripAndNormalization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	st := NewStore(path)
+
+	in := []string{" TrackA ", "trackA", "TrackA", "  ", "", "TrackB"}
+	if err := st.SaveSync(domain.LibrarySnapshot{LosslessTracks: in}); err != nil {
+		t.Fatalf("SaveSync valid lossless tracks: %v", err)
+	}
+	in[0] = "mutated"
+
+	loaded := NewStore(path).Load()
+	want := []string{"TrackA", "trackA", "TrackB"}
+	if !slices.Equal(loaded.LosslessTracks, want) {
+		t.Fatalf("LosslessTracks = %v, want %v", loaded.LosslessTracks, want)
+	}
+
+	if err := st.SaveSync(domain.LibrarySnapshot{LosslessTracks: []string{" ", ""}}); err != nil {
+		t.Fatalf("SaveSync blank lossless tracks: %v", err)
+	}
+	if got := NewStore(path).Load().LosslessTracks; got != nil {
+		t.Fatalf("expected nil LosslessTracks when all entries blank, got %v", got)
+	}
+}

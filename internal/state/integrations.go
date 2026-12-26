@@ -120,6 +120,7 @@ func (s *Store) RestoreIntegrations() {
 // CloseIntegrations stops background polling, clears Discord presence, and closes workers.
 func (s *Store) CloseIntegrations() {
 	s.CancelLastFMAuth()
+	s.cancelLosslessCheck()
 	s.integMu.Lock()
 	if s.spotifyLoginCancel != nil {
 		s.spotifyLoginCancel()
@@ -145,7 +146,7 @@ func (s *Store) CloseIntegrations() {
 
 func (s *Store) syncIntegrationSignals(cfg integrations.Config) {
 	s.SpotifyConnected.Set(cfg.Spotify.Enabled && strings.TrimSpace(cfg.Spotify.SpDcCookie) != "")
-	s.LosslessEnabled.Set(cfg.Lossless.Enabled)
+	s.LosslessMode.Set(domain.NormalizeLosslessMode(cfg.Lossless.Mode))
 	s.LosslessConnected.Set(s.losslessClient != nil && s.losslessClient.HasSession())
 	s.SpotifyDisplayName.Set(cfg.Spotify.DisplayName)
 	s.DiscordEnabled.Set(cfg.Discord.Enabled)
@@ -186,12 +187,16 @@ func (s *Store) applyLiveIntegrationClients(cfg integrations.Config) {
 			ShowListenButton:  cfg.Discord.ShowListenButton,
 		})
 	}
+	mode := domain.NormalizeLosslessMode(cfg.Lossless.Mode)
 	if s.losslessClient != nil {
 		var expiresAt time.Time
 		if cfg.Lossless.Expires > 0 {
 			expiresAt = time.Unix(cfg.Lossless.Expires, 0)
 		}
-		s.losslessClient.Configure(cfg.Lossless.Enabled, cfg.Lossless.Session, expiresAt)
+		s.losslessClient.Configure(mode != domain.LosslessModeDisable, cfg.Lossless.Session, expiresAt)
+	}
+	if s.Player != nil {
+		s.Player.SetLosslessMode(mode)
 	}
 	if sc != nil {
 		var lfm *scrobble.LastFMClient
@@ -740,7 +745,8 @@ func (s *Store) ConnectLossless() {
 func (s *Store) TryAutoConnectLossless() {
 	s.integMu.Lock()
 	client := s.losslessClient
-	if client == nil || client.HasSession() || s.losslessAutoTried {
+	mode := domain.NormalizeLosslessMode(s.integCfg.Lossless.Mode)
+	if mode == domain.LosslessModeDisable || client == nil || client.HasSession() || s.losslessAutoTried {
 		s.integMu.Unlock()
 		return
 	}
@@ -829,8 +835,13 @@ func (s *Store) saveLosslessSessionWithToast(session lossless.Session, showToast
 	s.integMu.Lock()
 	cfg := s.integCfg
 	s.integMu.Unlock()
+	mode := domain.NormalizeLosslessMode(cfg.Lossless.Mode)
+	if showToast && mode == domain.LosslessModeDisable {
+		mode = domain.LosslessModeManual
+	}
 	cfg.Lossless = integrations.LosslessConfig{
-		Enabled: true,
+		Mode:    mode,
+		Enabled: mode == domain.LosslessModeEnable,
 		Session: session.Token,
 		Expires: session.ExpiresAt.Unix(),
 	}
@@ -847,40 +858,203 @@ func (s *Store) saveLosslessSessionWithToast(session lossless.Session, showToast
 			s.IntegrationsErr.Set(err.Error())
 			return
 		}
-		s.IntegrationsStatus.Set("Lossless playback connected. FLAC is tried before YouTube Music.")
+		if mode == domain.LosslessModeEnable {
+			s.IntegrationsStatus.Set("Lossless playback connected. FLAC is tried before YouTube Music.")
+		} else {
+			s.IntegrationsStatus.Set("Lossless playback connected. Available tracks can be upgraded manually.")
+		}
 		if showToast {
-			s.Toast("Lossless playback enabled")
+			s.Toast("Lossless playback connected")
+		}
+		if cur := s.CurrentTrack.Peek(); cur != nil {
+			s.checkCurrentTrackLosslessAvailability(*cur)
 		}
 	})
 	return err
 }
 
 func (s *Store) DisconnectLossless() {
+	s.cancelLosslessCheck()
 	s.integMu.Lock()
 	cfg := s.integCfg
 	s.integMu.Unlock()
-	cfg.Lossless = integrations.LosslessConfig{}
+	mode := domain.NormalizeLosslessMode(cfg.Lossless.Mode)
+	cfg.Lossless = integrations.LosslessConfig{
+		Mode:    mode,
+		Enabled: mode == domain.LosslessModeEnable,
+	}
 	_ = s.saveIntegrationsData(cfg)
 	s.syncIntegrationSignals(cfg)
+	s.CurrentTrackLosslessAvailable.Set(false)
 	s.LosslessStatus.Set("")
 	s.IntegrationsStatus.Set("Disconnected lossless playback.")
 }
 
-func (s *Store) SetLosslessEnabled(enabled bool) {
+func (s *Store) SetLosslessMode(mode string) {
+	norm := domain.NormalizeLosslessMode(mode)
 	s.integMu.Lock()
 	cfg := s.integCfg
 	s.integMu.Unlock()
-	if cfg.Lossless.Enabled == enabled {
-		s.syncIntegrationSignals(cfg)
+	if domain.NormalizeLosslessMode(cfg.Lossless.Mode) != norm || cfg.Lossless.Enabled != (norm == domain.LosslessModeEnable) {
+		cfg.Lossless.Mode = norm
+		cfg.Lossless.Enabled = norm == domain.LosslessModeEnable
+		_ = s.saveIntegrationsData(cfg)
+	}
+	s.syncIntegrationSignals(cfg)
+	if norm == domain.LosslessModeManual {
+		if cur := s.CurrentTrack.Peek(); cur != nil {
+			s.checkCurrentTrackLosslessAvailability(*cur)
+			return
+		}
+	}
+	s.cancelLosslessCheck()
+	s.CurrentTrackLosslessAvailable.Set(false)
+}
+
+func makeLosslessTrackSet(ids []string) map[string]struct{} {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			out[id] = struct{}{}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Store) cancelLosslessCheck() {
+	s.cancelMu.Lock()
+	if s.losslessCheckCancel != nil {
+		s.losslessCheckCancel()
+		s.losslessCheckCancel = nil
+	}
+	s.losslessCheckGen.Add(1)
+	s.cancelMu.Unlock()
+}
+
+// IsTrackLosslessSaved reports whether trackID is saved for automatic lossless playback in manual mode.
+func (s *Store) IsTrackLosslessSaved(trackID string) bool {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
+		return false
+	}
+	s.integMu.Lock()
+	_, ok := s.losslessTracks[trackID]
+	s.integMu.Unlock()
+	return ok
+}
+
+func (s *Store) cloneLosslessTracksSlice() []string {
+	s.integMu.Lock()
+	defer s.integMu.Unlock()
+	if len(s.losslessTracks) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.losslessTracks))
+	for id := range s.losslessTracks {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s *Store) checkCurrentTrackLosslessAvailability(track domain.Track) {
+	s.cancelLosslessCheck()
+	s.CurrentTrackLosslessAvailable.Set(false)
+	if track.ID == "" || track.Title == "" || track.IsEpisode {
 		return
 	}
-	cfg.Lossless.Enabled = enabled
-	_ = s.saveIntegrationsData(cfg)
-	s.syncIntegrationSignals(cfg)
+	if s.LosslessMode.Peek() != domain.LosslessModeManual {
+		return
+	}
+	if s.losslessClient == nil || !s.losslessClient.Available() {
+		return
+	}
+	if s.IsTrackLosslessSaved(track.ID) {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	s.cancelMu.Lock()
+	s.losslessCheckCancel = cancel
+	gen := s.losslessCheckGen.Load()
+	s.cancelMu.Unlock()
+
+	client := s.losslessClient
+	go func() {
+		defer cancel()
+		ok, err := client.CheckAvailable(ctx, track)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		s.Post(func() {
+			if gen != s.losslessCheckGen.Load() {
+				return
+			}
+			if s.LosslessMode.Peek() != domain.LosslessModeManual || s.IsTrackLosslessSaved(track.ID) {
+				s.CurrentTrackLosslessAvailable.Set(false)
+				return
+			}
+			if cur := s.CurrentTrack.Peek(); cur == nil || cur.ID != track.ID {
+				return
+			}
+			s.CurrentTrackLosslessAvailable.Set(ok)
+		})
+	}()
+}
+
+// UpgradeCurrentTrackToLossless saves the active track for lossless playback and reloads it in place.
+func (s *Store) UpgradeCurrentTrackToLossless() {
+	tr := s.CurrentTrack.Peek()
+	if tr == nil || strings.TrimSpace(tr.ID) == "" {
+		return
+	}
+	id := strings.TrimSpace(tr.ID)
+	s.integMu.Lock()
+	if s.losslessTracks == nil {
+		s.losslessTracks = make(map[string]struct{})
+	}
+	s.losslessTracks[id] = struct{}{}
+	s.integMu.Unlock()
+	s.cancelLosslessCheck()
+	s.CurrentTrackLosslessAvailable.Set(false)
+	s.persistCurrent()
+	if s.Player != nil {
+		s.Player.SetTrackLossless(id, true)
+		s.Player.ReloadCurrentTrack()
+	}
+}
+
+// DowngradeCurrentTrackFromLossless removes the active track from saved lossless tracks and reloads it from YouTube Music.
+func (s *Store) DowngradeCurrentTrackFromLossless() {
+	tr := s.CurrentTrack.Peek()
+	if tr == nil || strings.TrimSpace(tr.ID) == "" {
+		return
+	}
+	id := strings.TrimSpace(tr.ID)
+	s.integMu.Lock()
+	delete(s.losslessTracks, id)
+	if len(s.losslessTracks) == 0 {
+		s.losslessTracks = nil
+	}
+	s.integMu.Unlock()
+	s.persistCurrent()
+	if s.Player != nil {
+		s.Player.SetTrackLossless(id, false)
+		s.Player.ReloadCurrentTrack()
+	}
+	s.checkCurrentTrackLosslessAvailability(*tr)
 }
 
 func (s *Store) onLosslessSessionRejected() {
 	s.Post(func() {
+		s.cancelLosslessCheck()
+		s.CurrentTrackLosslessAvailable.Set(false)
 		s.integMu.Lock()
 		cfg := s.integCfg
 		s.integMu.Unlock()

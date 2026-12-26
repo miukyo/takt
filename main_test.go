@@ -1904,3 +1904,124 @@ func TestQueueShuffleLongListViewportAndRestartRestore(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestLosslessManualUpgradeButtonAndSettingsMode(t *testing.T) {
+	st := newFixtureStore(t)
+	integStore := integrations.NewStore(filepath.Join(t.TempDir(), "integrations.enc"), &testAuthSecrets{})
+	st.SetIntegrationsStore(integStore)
+	st.RestoreIntegrations()
+	defer st.CloseIntegrations()
+
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.Advance(32 * time.Millisecond)
+
+	// Open Settings -> Integrations and verify Disable / Manual / Enable tabs defaulting to Manual.
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatalf("click Settings: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if err := tt.Click("Integrations"); err != nil {
+		t.Fatalf("click Integrations: %v", err)
+	}
+	tt.Advance(150 * time.Millisecond)
+	if st.LosslessMode.Peek() != domain.LosslessModeManual {
+		t.Fatalf("default LosslessMode = %q, want manual", st.LosslessMode.Peek())
+	}
+	for _, label := range []string{"Disable", "Manual", "Enable"} {
+		if !tt.HasText(label) {
+			t.Fatalf("missing lossless mode tab %q, texts=%q", label, tt.Texts())
+		}
+	}
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 260)
+	tt.Advance(80 * time.Millisecond)
+	if err := tt.Click("Disable"); err != nil {
+		t.Fatalf("click Disable: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if st.LosslessMode.Peek() != domain.LosslessModeDisable {
+		t.Fatalf("expected LosslessMode=disable, got %q", st.LosslessMode.Peek())
+	}
+	if err := tt.Click("Enable"); err != nil {
+		t.Fatalf("click Enable: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if st.LosslessMode.Peek() != domain.LosslessModeEnable {
+		t.Fatalf("expected LosslessMode=enable, got %q", st.LosslessMode.Peek())
+	}
+	if err := tt.Click("Manual"); err != nil {
+		t.Fatalf("click Manual: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if st.LosslessMode.Peek() != domain.LosslessModeManual {
+		t.Fatalf("expected LosslessMode=manual, got %q", st.LosslessMode.Peek())
+	}
+
+	// Simulate YouTube Music playback with Monochrome connected and track available for upgrade.
+	tr := domain.Track{ID: "up1", Title: "Upgrade Song", Artists: []domain.ArtistRef{{Name: "Artist"}}, DurationSec: 180}
+	st.CurrentTrack.Set(&tr)
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:         domain.AudioQualityHigh,
+		Codec:        "AAC-LC",
+		Container:    "MP4",
+		BitrateKbps:  256,
+		SampleRateHz: 44100,
+		Channels:     2,
+		Lossless:     false,
+		Source:       "YouTube Music",
+	})
+	st.LosslessConnected.Set(true)
+	st.CurrentTrackLosslessAvailable.Set(true)
+	tt.Advance(100 * time.Millisecond)
+
+	if err := tt.Click("Audio Quality"); err != nil {
+		t.Fatalf("click Audio Quality upgrade icon: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if !tt.HasText("Upgrade to Lossless") {
+		t.Fatalf("expected Upgrade to Lossless button in popover, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Upgrade to Lossless"); err != nil {
+		t.Fatalf("click Upgrade to Lossless: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if !st.IsTrackLosslessSaved(tr.ID) {
+		t.Fatal("expected up1 saved in losslessTracks after clicking Upgrade to Lossless")
+	}
+	if tt.HasText("Upgrade to Lossless") {
+		t.Fatal("expected popover closed after clicking Upgrade to Lossless")
+	}
+
+	// When playing lossless in Manual mode, popover shows Use YouTube Music downgrade button.
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:         domain.AudioQualityLossless,
+		Codec:        "FLAC",
+		Container:    "FLAC",
+		SampleRateHz: 44100,
+		BitDepth:     16,
+		Channels:     2,
+		Lossless:     true,
+		Source:       "Monochrome",
+	})
+	tt.Advance(100 * time.Millisecond)
+	if err := tt.Click("Audio Quality"); err != nil {
+		t.Fatalf("click Audio Quality lossless icon: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if !tt.HasText("Use YouTube Music") {
+		t.Fatalf("expected Use YouTube Music button in popover, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Use YouTube Music"); err != nil {
+		t.Fatalf("click Use YouTube Music: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if st.IsTrackLosslessSaved(tr.ID) {
+		t.Fatal("expected up1 removed from losslessTracks after clicking Use YouTube Music")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

@@ -42,8 +42,9 @@ const (
 	losslessStartupHeaderTO    = 3500 * time.Millisecond
 	losslessStartupStallTO     = 4500 * time.Millisecond
 	ytFallbackHeadStart        = 250 * time.Millisecond
-	defaultPreloadDelay        = 2 * time.Second
-	defaultPreloadMaxAge       = 15 * time.Minute
+	defaultPreloadDelay             = 2 * time.Second
+	defaultPreloadMaxAge            = 15 * time.Minute
+	defaultLosslessCacheRetainGrace = 5 * time.Second
 )
 
 type upNextPage struct {
@@ -151,6 +152,11 @@ type Engine struct {
 	resolveStream     audioStreamResolver
 	lossless          losslessResolver
 	losslessCache     *LosslessAudioCache
+	losslessMode      string
+	losslessTracks    map[string]struct{}
+	cacheRetainDelay  time.Duration
+	cacheGraceUntil   map[string]time.Time
+	cacheCleanupTimer *time.Timer
 	losslessResolveTO time.Duration
 	ytFallbackDelay   time.Duration
 	preloadDelay      time.Duration
@@ -214,6 +220,7 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		ytFallbackDelay:   ytFallbackHeadStart,
 		preloadDelay:      defaultPreloadDelay,
 		preloadMaxAge:     defaultPreloadMaxAge,
+		cacheRetainDelay:  defaultLosslessCacheRetainGrace,
 		stopTick:          make(chan struct{}),
 	}
 	if yt != nil {
@@ -300,6 +307,90 @@ func (e *Engine) ClearLosslessCache() {
 	}
 }
 
+// SetLosslessMode sets the lossless playback mode (disable, manual, or enable).
+func (e *Engine) SetLosslessMode(mode string) {
+	norm := domain.NormalizeLosslessMode(mode)
+	e.mu.Lock()
+	e.losslessMode = norm
+	stalePre := e.syncPreloadLocked()
+	e.mu.Unlock()
+	discardPreload(stalePre)
+}
+
+// SetLosslessTracks replaces the set of track IDs opted into lossless playback in manual mode.
+func (e *Engine) SetLosslessTracks(trackIDs []string) {
+	set := make(map[string]struct{}, len(trackIDs))
+	for _, id := range trackIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		set = nil
+	}
+	e.mu.Lock()
+	e.losslessTracks = set
+	stalePre := e.syncPreloadLocked()
+	e.mu.Unlock()
+	discardPreload(stalePre)
+}
+
+// SetTrackLossless adds or removes a single track ID from the manual lossless opt-in set.
+func (e *Engine) SetTrackLossless(trackID string, enabled bool) {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
+		return
+	}
+	e.mu.Lock()
+	if enabled {
+		if e.losslessTracks == nil {
+			e.losslessTracks = make(map[string]struct{})
+		}
+		e.losslessTracks[trackID] = struct{}{}
+	} else {
+		delete(e.losslessTracks, trackID)
+		if len(e.losslessTracks) == 0 {
+			e.losslessTracks = nil
+		}
+	}
+	stalePre := e.syncPreloadLocked()
+	e.mu.Unlock()
+	discardPreload(stalePre)
+}
+
+// ReloadCurrentTrack restarts the active track at its current playhead position.
+func (e *Engine) ReloadCurrentTrack() {
+	e.mu.Lock()
+	if e.closed || e.index < 0 || e.index >= len(e.queue) {
+		e.mu.Unlock()
+		return
+	}
+	track := e.queue[e.index]
+	pos := e.loadingPos
+	if e.activePlayer != nil {
+		pos = e.activePlayer.Position()
+	} else if e.restored {
+		pos = e.resumePos
+	}
+	e.restored = false
+	e.resumePos = 0
+	e.lastErr = ""
+	e.buffering = e.canResolveAudio()
+	gen := e.nextGenLocked()
+	e.stopActiveLocked()
+	e.loadingPos = pos
+	stalePreload := e.syncPreloadLocked()
+	snap := e.snapshotLocked()
+	cb := e.onChange
+	e.mu.Unlock()
+
+	discardPreload(stalePreload)
+	if cb != nil {
+		cb(snap)
+	}
+	e.startLoadAt(gen, track, pos, nil, 0)
+}
+
 // InitSystemControls connects OS media keys, NowPlaying metadata, and audio interruptions.
 func (e *Engine) InitSystemControls() {
 	e.mu.Lock()
@@ -376,6 +467,10 @@ func (e *Engine) PlayTrack(track domain.Track, autoRadio bool) {
 		return
 	}
 	e.mu.Lock()
+	prevID := e.activeTrack.ID
+	if prevID == "" && e.index >= 0 && e.index < len(e.queue) {
+		prevID = e.queue[e.index].ID
+	}
 	uid := e.allocQueueUIDLocked()
 	e.queue = []domain.Track{track}
 	e.queueUIDs = []uint64{uid}
@@ -387,12 +482,14 @@ func (e *Engine) PlayTrack(track domain.Track, autoRadio bool) {
 	e.buffering = e.canResolveAudio()
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked(prevID)
 	e.resetUpNextLocked(autoRadio)
 	e.maybeFillUpNextLocked()
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	onTrack := e.onTrackNew
 	e.mu.Unlock()
+	runCacheCleanup()
 
 	if cb != nil {
 		cb(snap)
@@ -437,6 +534,10 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 	}
 
 	track := q[idx]
+	prevID := e.activeTrack.ID
+	if prevID == "" && e.index >= 0 && e.index < len(e.queue) {
+		prevID = e.queue[e.index].ID
+	}
 	e.queue = q
 	e.queueUIDs = uids
 	e.unshuffledUIDs = unshuffled
@@ -448,6 +549,7 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 	e.buffering = e.canResolveAudio()
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked(prevID)
 	e.resetUpNextLocked(true)
 	e.maybeFillUpNextLocked()
 	snap := e.snapshotLocked()
@@ -457,6 +559,7 @@ func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 	vol, shuf, rep := e.volume, e.shuffle, e.repeat
 	e.clearPendingVolumeSaveLocked()
 	e.mu.Unlock()
+	runCacheCleanup()
 
 	if cb != nil {
 		cb(snap)
@@ -505,6 +608,10 @@ func (e *Engine) jumpToQueueIndexAt(idx int, pos time.Duration) {
 		e.mu.Unlock()
 		return
 	}
+	prevID := e.activeTrack.ID
+	if prevID == "" && e.index >= 0 && e.index < len(e.queue) {
+		prevID = e.queue[e.index].ID
+	}
 	e.index = idx
 	e.restored = false
 	e.resumePos = 0
@@ -513,12 +620,14 @@ func (e *Engine) jumpToQueueIndexAt(idx int, pos time.Duration) {
 	e.buffering = e.canResolveAudio()
 	gen := e.nextGenLocked()
 	e.stopActiveLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked(prevID)
 	e.loadingPos = pos
 	e.maybeFillUpNextLocked()
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	onTrack := e.onTrackNew
 	e.mu.Unlock()
+	runCacheCleanup()
 
 	if cb != nil {
 		cb(snap)
@@ -565,10 +674,12 @@ func (e *Engine) EnqueueNext(track domain.Track) {
 	}
 	e.unshuffledUIDs = unshuf
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 	if cb != nil {
 		cb(snap)
 	}
@@ -591,10 +702,12 @@ func (e *Engine) EnqueueEnd(track domain.Track) {
 	e.queueUIDs = append(slices.Clone(e.queueUIDs), uid)
 	e.unshuffledUIDs = append(slices.Clone(e.unshuffledUIDs), uid)
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 	if cb != nil {
 		cb(snap)
 	}
@@ -621,10 +734,12 @@ func (e *Engine) RemoveFromQueue(idx int) {
 	e.queueUIDs = nextUIDs
 	e.maybeFillUpNextLocked()
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 	if cb != nil {
 		cb(snap)
 	}
@@ -704,10 +819,12 @@ func (e *Engine) MoveUpcoming(rows []int, to int) {
 		e.unshuffledUIDs = slices.Clone(uids)
 	}
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 	if cb != nil {
 		cb(snap)
 	}
@@ -730,10 +847,12 @@ func (e *Engine) ClearUpcoming() {
 	e.queueUIDs = slices.Clone(e.queueUIDs[:e.index+1])
 	e.resetUpNextLocked(false)
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 	if cb != nil {
 		cb(snap)
 	}
@@ -1036,6 +1155,7 @@ func (e *Engine) ToggleShuffle() {
 		e.maybeFillUpNextLocked()
 	}
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	onPrefs := e.onPrefs
@@ -1043,6 +1163,7 @@ func (e *Engine) ToggleShuffle() {
 	e.clearPendingVolumeSaveLocked()
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 
 	if cb != nil {
 		cb(snap)
@@ -1069,6 +1190,7 @@ func (e *Engine) CycleRepeat() {
 		e.maybeFillUpNextLocked()
 	}
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	onPrefs := e.onPrefs
@@ -1076,6 +1198,7 @@ func (e *Engine) CycleRepeat() {
 	e.clearPendingVolumeSaveLocked()
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 
 	if cb != nil {
 		cb(snap)
@@ -1096,6 +1219,11 @@ func (e *Engine) Close() {
 	e.loadGen++
 	e.stopActiveLocked()
 	stalePreload := e.clearPreloadLocked()
+	if e.cacheCleanupTimer != nil {
+		e.cacheCleanupTimer.Stop()
+		e.cacheCleanupTimer = nil
+	}
+	e.cacheGraceUntil = nil
 	e.resetUpNextLocked(false)
 	offCmd, offBg := e.offCmd, e.offBg
 	e.offCmd, e.offBg = nil, nil
@@ -1546,6 +1674,7 @@ func (e *Engine) beginPreload(gen uint64, track domain.Track) {
 		return
 	}
 	stale := e.preload
+	saveCache := e.losslessCache
 	ctx, cancel := context.WithCancel(context.Background())
 	pre := &preloadedTrack{
 		trackID: track.ID,
@@ -1570,6 +1699,19 @@ func (e *Engine) beginPreload(gen uint64, track domain.Track) {
 		pre.err = err
 		pre.mu.Unlock()
 		return
+	}
+	if stream.ProfileID == lossless.ProfileID && saveCache != nil && track.ID != "" {
+		if saver, ok := closer.(streamCacheSaver); ok {
+			lc := saveCache
+			tid := track.ID
+			saver.EnableSaveOnComplete(func(r io.Reader, size int64) {
+				if !e.isTrackAllowedInLosslessCache(tid) {
+					return
+				}
+				_ = lc.PutFromReader(tid, r, size)
+				e.pruneLosslessCacheNow()
+			})
+		}
 	}
 	pre.mu.Lock()
 	if pre.closed || ctx.Err() != nil {
@@ -1621,11 +1763,98 @@ func (e *Engine) openStreamReader(
 	return rr, rr, rr.Err, rr.ResponseMeta, nil
 }
 
-func (e *Engine) canUseLosslessCacheLocked(track domain.Track) bool {
-	if e.losslessCache == nil || track.IsEpisode || strings.TrimSpace(track.ID) == "" {
+func (e *Engine) cacheKeepSetLocked(now time.Time) (map[string]struct{}, time.Time) {
+	keep := make(map[string]struct{}, 4)
+	if e.index >= 0 && e.index < len(e.queue) {
+		if id := strings.TrimSpace(e.queue[e.index].ID); id != "" {
+			keep[id] = struct{}{}
+		}
+	}
+	if nextTrack, ok := e.peekNextTrackLocked(); ok {
+		if id := strings.TrimSpace(nextTrack.ID); id != "" {
+			keep[id] = struct{}{}
+		}
+	}
+	var nextExpiry time.Time
+	for id, deadline := range e.cacheGraceUntil {
+		if !deadline.After(now) {
+			delete(e.cacheGraceUntil, id)
+			continue
+		}
+		keep[id] = struct{}{}
+		if nextExpiry.IsZero() || deadline.Before(nextExpiry) {
+			nextExpiry = deadline
+		}
+	}
+	return keep, nextExpiry
+}
+
+func (e *Engine) isTrackAllowedInLosslessCache(trackID string) bool {
+	trackID = strings.TrimSpace(trackID)
+	if trackID == "" {
 		return false
 	}
-	if e.lossless == nil {
+	e.mu.Lock()
+	keep, _ := e.cacheKeepSetLocked(time.Now())
+	e.mu.Unlock()
+	_, ok := keep[trackID]
+	return ok
+}
+
+func (e *Engine) armCacheCleanupTimerLocked(now, nextExpiry time.Time) {
+	if e.cacheCleanupTimer != nil {
+		e.cacheCleanupTimer.Stop()
+		e.cacheCleanupTimer = nil
+	}
+	if nextExpiry.IsZero() || e.closed {
+		return
+	}
+	delay := nextExpiry.Sub(now)
+	if delay < time.Millisecond {
+		delay = time.Millisecond
+	}
+	e.cacheCleanupTimer = time.AfterFunc(delay, e.pruneLosslessCacheNow)
+}
+
+func (e *Engine) pruneLosslessCacheNow() {
+	e.mu.Lock()
+	lc := e.losslessCache
+	now := time.Now()
+	keep, nextExpiry := e.cacheKeepSetLocked(now)
+	e.armCacheCleanupTimerLocked(now, nextExpiry)
+	e.mu.Unlock()
+	if lc != nil {
+		lc.RetainOnly(keep)
+	}
+}
+
+func (e *Engine) scheduleCacheCleanupLocked(prevTrackID string) func() {
+	now := time.Now()
+	prevTrackID = strings.TrimSpace(prevTrackID)
+	if prevTrackID != "" && e.cacheRetainDelay > 0 {
+		curID := ""
+		if e.index >= 0 && e.index < len(e.queue) {
+			curID = strings.TrimSpace(e.queue[e.index].ID)
+		}
+		if prevTrackID != curID {
+			if e.cacheGraceUntil == nil {
+				e.cacheGraceUntil = make(map[string]time.Time)
+			}
+			e.cacheGraceUntil[prevTrackID] = now.Add(e.cacheRetainDelay)
+		}
+	}
+	lc := e.losslessCache
+	keep, nextExpiry := e.cacheKeepSetLocked(now)
+	e.armCacheCleanupTimerLocked(now, nextExpiry)
+	return func() {
+		if lc != nil {
+			lc.RetainOnly(keep)
+		}
+	}
+}
+
+func (e *Engine) canUseLosslessCacheLocked(track domain.Track) bool {
+	if e.losslessCache == nil || !e.shouldUseLosslessForTrackLocked(track) {
 		return false
 	}
 	if ec, ok := e.lossless.(losslessEnabledChecker); ok {
@@ -1689,7 +1918,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 	saveCache := e.losslessCache
 	maxAge := e.preloadMaxAge
 	if specYT == nil && preHit == nil && losslessAttempt == 0 && !excluded[lossless.ProfileID] &&
-		e.canResolveLossless(track) && e.canResolveYouTube() && (localCache == nil || !localCache.Has(track.ID)) {
+		e.canResolveLosslessLocked(track) && e.canResolveYouTube() && (localCache == nil || !localCache.Has(track.ID)) {
 		specYT = e.startSpeculativeYTLocked(track.ID, excluded)
 	}
 	e.activeSpecYT = specYT
@@ -1733,7 +1962,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 			}
 		}
 
-		if reader == nil && resumePos == 0 && losslessAttempt == 0 && !excluded[lossless.ProfileID] && localCache != nil {
+		if reader == nil && losslessAttempt == 0 && !excluded[lossless.ProfileID] && localCache != nil {
 			if f, ok := localCache.Open(track.ID); ok {
 				stream = &extraction.ExtractedStream{
 					VideoID:    track.ID,
@@ -1900,7 +2129,11 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 				lc := saveCache
 				tid := track.ID
 				saver.EnableSaveOnComplete(func(r io.Reader, size int64) {
+					if !e.isTrackAllowedInLosslessCache(tid) {
+						return
+					}
 					_ = lc.PutFromReader(tid, r, size)
+					e.pruneLosslessCacheNow()
 				})
 			}
 		}
@@ -2156,12 +2389,30 @@ func (e *Engine) scheduleLosslessReload(
 	return true
 }
 
+func (e *Engine) shouldUseLosslessForTrackLocked(track domain.Track) bool {
+	if e.lossless == nil || track.IsEpisode || strings.TrimSpace(track.ID) == "" || strings.TrimSpace(track.Title) == "" {
+		return false
+	}
+	switch e.losslessMode {
+	case domain.LosslessModeDisable:
+		return false
+	case domain.LosslessModeManual:
+		_, ok := e.losslessTracks[track.ID]
+		return ok
+	default:
+		// Unset "" defaults to auto so standalone Engine callers/tests work; Store always sets an explicit mode.
+		return true
+	}
+}
+
+func (e *Engine) canResolveLosslessLocked(track domain.Track) bool {
+	return e.shouldUseLosslessForTrackLocked(track) && e.lossless.Available()
+}
+
 func (e *Engine) canResolveLossless(track domain.Track) bool {
-	return e.lossless != nil &&
-		e.lossless.Available() &&
-		!track.IsEpisode &&
-		strings.TrimSpace(track.Title) != "" &&
-		strings.TrimSpace(track.ID) != ""
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.canResolveLosslessLocked(track)
 }
 
 func (e *Engine) invalidateLossless() {
@@ -2606,10 +2857,12 @@ func (e *Engine) runUpNextFill(
 		e.upNextLastFail = time.Now()
 	}
 	stalePreload := e.syncPreloadLocked()
+	runCacheCleanup := e.scheduleCacheCleanupLocked("")
 	snap := e.snapshotLocked()
 	cb := e.onChange
 	e.mu.Unlock()
 	discardPreload(stalePreload)
+	runCacheCleanup()
 	if cb != nil {
 		cb(snap)
 	}

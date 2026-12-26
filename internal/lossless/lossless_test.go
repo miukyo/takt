@@ -420,3 +420,60 @@ func TestClientEnabledNoMatchCacheAndMarkUnavailable(t *testing.T) {
 		t.Fatal("expected Enabled() = false after Configure(false, ...)")
 	}
 }
+
+func TestCheckAvailableCachesMatchAndRespectsSession(t *testing.T) {
+	var searchCalls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		searchCalls++
+		if strings.Contains(r.URL.Query().Get("q"), "Missing") {
+			_ = json.NewEncoder(w).Encode(map[string]any{"tracks": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tracks": []map[string]any{{
+				"trackId":  "mono:42",
+				"title":    "Midnight Song",
+				"artists":  []map[string]any{{"name": "Ada"}},
+				"duration": 200,
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.Client())
+	client.catalogURL = srv.URL + "/catalog"
+	client.apiRoot = srv.URL
+
+	track := domain.Track{ID: "yt-42", Title: "Midnight Song", Artists: []domain.ArtistRef{{Name: "Ada"}}, DurationSec: 200}
+	if ok, err := client.CheckAvailable(context.Background(), track); ok || !errors.Is(err, ErrNoSession) {
+		t.Fatalf("without session CheckAvailable = (%v, %v), want (false, ErrNoSession)", ok, err)
+	}
+
+	client.Configure(true, "sess-ok", time.Now().Add(time.Hour))
+	ok, err := client.CheckAvailable(context.Background(), track)
+	if err != nil || !ok {
+		t.Fatalf("CheckAvailable hit = (%v, %v), want (true, nil)", ok, err)
+	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls after CheckAvailable = %d, want 1", searchCalls)
+	}
+	// Follow-up ResolveStream must reuse cached match with zero extra catalog search.
+	if _, err := client.ResolveStream(context.Background(), track); err != nil {
+		t.Fatalf("ResolveStream after CheckAvailable: %v", err)
+	}
+	if searchCalls != 1 {
+		t.Fatalf("searchCalls after ResolveStream = %d, want 1", searchCalls)
+	}
+
+	miss := domain.Track{ID: "yt-miss", Title: "Missing Song", Artists: []domain.ArtistRef{{Name: "Ada"}}}
+	ok, err = client.CheckAvailable(context.Background(), miss)
+	if err != nil || ok {
+		t.Fatalf("CheckAvailable miss = (%v, %v), want (false, nil)", ok, err)
+	}
+	if client.LastStatus() != "" {
+		t.Fatalf("CheckAvailable miss must not set LastStatus, got %q", client.LastStatus())
+	}
+	if ok, err := client.CheckAvailable(context.Background(), miss); err != nil || ok || searchCalls != 2 {
+		t.Fatalf("cached miss CheckAvailable = (%v, %v) searchCalls=%d, want (false, nil) calls=2", ok, err, searchCalls)
+	}
+}

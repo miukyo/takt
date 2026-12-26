@@ -229,8 +229,14 @@ func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
 	defer st.CloseIntegrations()
 	st.SetPoster(func(fn func()) { fn() }, func(string) {})
 
+	// Default mode is Manual.
+	if st.LosslessMode.Peek() != domain.LosslessModeManual {
+		t.Fatalf("default LosslessMode = %q, want manual", st.LosslessMode.Peek())
+	}
+
 	integStore := integrations.NewStore(filepath.Join(t.TempDir(), "integrations.enc"), &memIntegSecrets{})
 	cfg := integrations.DefaultConfig()
+	// Legacy Enabled: true with empty Mode migrates to Enable.
 	cfg.Lossless = integrations.LosslessConfig{
 		Enabled: true,
 		Session: "saved-session",
@@ -242,21 +248,22 @@ func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
 	st.SetIntegrationsStore(integStore)
 	st.RestoreIntegrations()
 
-	if !st.LosslessEnabled.Peek() || !st.LosslessConnected.Peek() {
-		t.Fatalf("lossless not restored: enabled=%v connected=%v", st.LosslessEnabled.Peek(), st.LosslessConnected.Peek())
+	if st.LosslessMode.Peek() != domain.LosslessModeEnable || !st.LosslessConnected.Peek() {
+		t.Fatalf("lossless not restored: mode=%q connected=%v", st.LosslessMode.Peek(), st.LosslessConnected.Peek())
 	}
 	if !st.losslessClient.Available() {
 		t.Fatal("lossless client not configured from restored config")
 	}
 
-	st.SetLosslessEnabled(false)
-	if st.LosslessEnabled.Peek() || st.losslessClient.Available() || !st.LosslessConnected.Peek() {
-		t.Fatalf("disabling lossless should keep connected=true while disabling availability: enabled=%v avail=%v connected=%v",
-			st.LosslessEnabled.Peek(), st.losslessClient.Available(), st.LosslessConnected.Peek())
+	st.SetLosslessMode(domain.LosslessModeDisable)
+	if st.LosslessMode.Peek() != domain.LosslessModeDisable || st.losslessClient.Available() || !st.LosslessConnected.Peek() {
+		t.Fatalf("disabling lossless should keep connected=true while disabling availability: mode=%q avail=%v connected=%v",
+			st.LosslessMode.Peek(), st.losslessClient.Available(), st.LosslessConnected.Peek())
 	}
-	st.SetLosslessEnabled(true)
-	if !st.LosslessEnabled.Peek() || !st.losslessClient.Available() || !st.LosslessConnected.Peek() {
-		t.Fatal("re-enabling lossless did not restore state/client")
+	st.SetLosslessMode(domain.LosslessModeManual)
+	if st.LosslessMode.Peek() != domain.LosslessModeManual || !st.losslessClient.Available() || !st.LosslessConnected.Peek() {
+		t.Fatalf("manual mode did not restore state/client: mode=%q avail=%v connected=%v",
+			st.LosslessMode.Peek(), st.losslessClient.Available(), st.LosslessConnected.Peek())
 	}
 
 	st.saveLosslessSession(lossless.Session{
@@ -270,12 +277,12 @@ func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Load after session save = (%v, %v)", ok, err)
 	}
-	if loaded.Lossless.Session != "fresh-session" || !loaded.Lossless.Enabled {
+	if loaded.Lossless.Session != "fresh-session" || loaded.Lossless.Mode != domain.LosslessModeManual || loaded.Lossless.Enabled {
 		t.Fatalf("persisted lossless config = %+v", loaded.Lossless)
 	}
 
 	st.onLosslessSessionRejected()
-	if st.LosslessConnected.Peek() || st.losslessClient.Available() {
+	if st.LosslessConnected.Peek() || st.losslessClient.Available() || st.CurrentTrackLosslessAvailable.Peek() {
 		t.Fatal("rejected lossless session was not cleared")
 	}
 
@@ -284,8 +291,104 @@ func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("Load after disconnect = (%v, %v)", ok, err)
 	}
-	if loaded.Lossless.Enabled || loaded.Lossless.Session != "" || loaded.Lossless.Expires != 0 {
-		t.Fatalf("lossless config not cleared: %+v", loaded.Lossless)
+	if loaded.Lossless.Mode != domain.LosslessModeManual || loaded.Lossless.Enabled || loaded.Lossless.Session != "" || loaded.Lossless.Expires != 0 {
+		t.Fatalf("lossless config not cleared while preserving mode: %+v", loaded.Lossless)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestManualLosslessUpgradeAndAvailabilityFlow(t *testing.T) {
+	libPath := filepath.Join(t.TempDir(), "library.json")
+	lib := storage.NewStore(libPath)
+	eng := player.NewEngine(nil, nil, domain.LibrarySnapshot{})
+	defer eng.Close()
+	st := NewStore(nil, eng, nil, lib, domain.LibrarySnapshot{})
+	defer st.CloseIntegrations()
+
+	availCh := make(chan bool, 4)
+	st.SetPoster(func(fn func()) {
+		fn()
+		select {
+		case availCh <- st.CurrentTrackLosslessAvailable.Peek():
+		default:
+		}
+	}, func(string) {})
+
+	// Auto-connect is skipped in Disable mode.
+	autoCalled := false
+	st.losslessAutoLoginFn = func(_ *mygo.Window, _ func(string), _ func(string, bool, error)) func() {
+		autoCalled = true
+		return nil
+	}
+	st.SetLosslessMode(domain.LosslessModeDisable)
+	st.TryAutoConnectLossless()
+	if autoCalled {
+		t.Fatal("TryAutoConnectLossless must skip when mode is disable")
+	}
+
+	// Switch back to Manual and stub Monochrome catalog search returning a playable match.
+	st.losslessClient = lossless.NewClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			rec := httptest.NewRecorder()
+			rec.Header().Set("Content-Type", "application/json")
+			_, _ = rec.WriteString(`{"tracks":[{"trackId":"mono:99","title":"Neon Sky","artists":[{"name":"Ada"}],"duration":180}]}`)
+			return rec.Result(), nil
+		}),
+	})
+	st.SetLosslessMode(domain.LosslessModeManual)
+	st.saveLosslessSession(lossless.Session{Token: "sess-1", ExpiresAt: time.Now().Add(time.Hour)})
+
+	tr := domain.Track{ID: "vid-up", Title: "Neon Sky", Artists: []domain.ArtistRef{{Name: "Ada"}}, DurationSec: 180}
+	st.CurrentTrack.Set(&tr)
+	st.checkCurrentTrackLosslessAvailability(tr)
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case got := <-availCh:
+			if got {
+				goto available
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for CurrentTrackLosslessAvailable = true")
+		}
+	}
+available:
+
+	st.UpgradeCurrentTrackToLossless()
+	if !st.IsTrackLosslessSaved(tr.ID) || st.CurrentTrackLosslessAvailable.Peek() {
+		t.Fatalf("expected upgraded track saved and availability cleared: saved=%v avail=%v",
+			st.IsTrackLosslessSaved(tr.ID), st.CurrentTrackLosslessAvailable.Peek())
+	}
+
+	st.DowngradeCurrentTrackFromLossless()
+	if st.IsTrackLosslessSaved(tr.ID) {
+		t.Fatal("expected downgraded track removed from saved lossless tracks")
+	}
+	deadline = time.After(3 * time.Second)
+	for {
+		select {
+		case got := <-availCh:
+			if got {
+				goto reavailable
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for CurrentTrackLosslessAvailable restored after downgrade")
+		}
+	}
+reavailable:
+
+	// Re-upgrade, flush to disk, and confirm persistence in library.json.
+	st.UpgradeCurrentTrackToLossless()
+	lib.Close()
+	loaded := storage.NewStore(libPath).Load()
+	if len(loaded.LosslessTracks) != 1 || loaded.LosslessTracks[0] != tr.ID {
+		t.Fatalf("persisted LosslessTracks = %v, want [%s]", loaded.LosslessTracks, tr.ID)
 	}
 }
 
