@@ -1295,11 +1295,55 @@ func TestPlayerAudioQualityBadgeAndPopover(t *testing.T) {
 	})
 	tt.Advance(64 * time.Millisecond)
 
-	if !tt.HasText("AAC 256") {
-		t.Fatalf("expected compact PlayerBar badge 'AAC 256', texts=%q", tt.Texts())
+	// Compact PlayerBar hides non-lossless badges when no upgrade is available.
+	if _, ok := tt.Find("Audio Quality"); ok {
+		t.Fatalf("expected compact PlayerBar Audio Quality hidden for non-lossless track, texts=%q", tt.Texts())
 	}
 
-	// Verify PlayerBar layout invariants.
+	// Open Full View to verify the expanded non-lossless badge and popover details.
+	if err := tt.Click("Full View"); err != nil {
+		t.Fatalf("click Full View: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if !tt.HasText("AAC · 256 kbps") {
+		t.Fatalf("expected expanded Full View badge 'AAC · 256 kbps', texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Full View Audio Quality"); err != nil {
+		t.Fatalf("click Full View Audio Quality badge: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	for _, want := range []string{"High Quality", "AAC-LC (MP4)", "256 kbps", "44.1 kHz", "YouTube Music", "itag 141"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in Audio Quality popover, texts=%q", want, tt.Texts())
+		}
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("AAC-LC (MP4)") {
+		t.Fatal("expected Audio Quality popover dismissed on Escape")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(250 * time.Millisecond)
+	if st.FullViewOpen.Peek() {
+		t.Fatal("expected Full View closed after second Escape")
+	}
+
+	// Switch to Monochrome Hi-Res FLAC (24-bit/96 kHz, 2,840 kbps).
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:         domain.AudioQualityHiRes,
+		Codec:        "FLAC",
+		Container:    "FLAC",
+		BitrateKbps:  2840,
+		SampleRateHz: 96000,
+		BitDepth:     24,
+		Channels:     2,
+		Lossless:     true,
+		Source:       "Monochrome",
+		Transport:    "Direct",
+	})
+	tt.Advance(64 * time.Millisecond)
+
+	// Verify PlayerBar layout invariants for the compact lossless icon badge.
 	var titleRect ui.Rect
 	foundTitle := false
 	for _, a := range tt.AccessAll() {
@@ -1331,38 +1375,20 @@ func TestPlayerAudioQualityBadgeAndPopover(t *testing.T) {
 		t.Fatalf("expected More Options above Playback Position; got more=%+v prog=%+v", moreRect, progRect)
 	}
 
-	// Open PlayerBar popover and verify details.
+	// Open compact PlayerBar popover and verify Hi-Res details.
 	if err := tt.Click("Audio Quality"); err != nil {
 		t.Fatalf("click Audio Quality badge: %v", err)
 	}
 	tt.Advance(220 * time.Millisecond)
-	for _, want := range []string{"High Quality", "AAC-LC (MP4)", "256 kbps", "44.1 kHz", "YouTube Music", "itag 141"} {
+	for _, want := range []string{"Hi-Res Lossless", "24-bit", "96 kHz", "2,840 kbps", "Monochrome"} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected %q in Audio Quality popover, texts=%q", want, tt.Texts())
+			t.Fatalf("expected %q in PlayerBar Audio Quality popover, texts=%q", want, tt.Texts())
 		}
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(220 * time.Millisecond)
-	if tt.HasText("AAC-LC (MP4)") {
-		t.Fatal("expected Audio Quality popover dismissed on Escape")
-	}
-
-	// Switch to Monochrome Hi-Res FLAC (24-bit/96 kHz, 2,840 kbps).
-	st.AudioQuality.Set(domain.AudioQuality{
-		Tier:         domain.AudioQualityHiRes,
-		Codec:        "FLAC",
-		Container:    "FLAC",
-		BitrateKbps:  2840,
-		SampleRateHz: 96000,
-		BitDepth:     24,
-		Channels:     2,
-		Lossless:     true,
-		Source:       "Monochrome",
-		Transport:    "Direct",
-	})
-	tt.Advance(64 * time.Millisecond)
-	if !tt.HasText("Hi-Res") {
-		t.Fatalf("expected compact PlayerBar badge 'Hi-Res', texts=%q", tt.Texts())
+	if tt.HasText("Hi-Res Lossless") {
+		t.Fatal("expected PlayerBar Audio Quality popover dismissed on Escape")
 	}
 
 	// Open Full View and inspect expanded badge and popover.
@@ -1593,23 +1619,22 @@ func TestSurfacesDoNotClickThrough(t *testing.T) {
 
 	// 4. AudioQualityBadge popover keeps open on inside click and swallows outside click.
 	st.AudioQuality.Set(domain.AudioQuality{
-		Tier:         domain.AudioQualityHigh,
-		Codec:        "AAC-LC",
-		Container:    "MP4",
-		BitrateKbps:  256,
+		Tier:         domain.AudioQualityLossless,
+		Codec:        "FLAC",
+		Container:    "FLAC",
 		SampleRateHz: 44100,
+		BitDepth:     16,
 		Channels:     2,
-		Lossless:     false,
-		Source:       "YouTube Music",
+		Lossless:     true,
+		Source:       "Monochrome",
 		Transport:    "Direct",
-		Itag:         141,
 	})
 	tt.Advance(64 * time.Millisecond)
 	if err := tt.Click("Audio Quality"); err != nil {
 		t.Fatalf("click Audio Quality: %v", err)
 	}
 	tt.Advance(220 * time.Millisecond)
-	if !tt.HasText("AAC-LC (MP4)") {
+	if !tt.HasText("FLAC") {
 		t.Fatalf("expected Audio Quality popover open, texts=%q", tt.Texts())
 	}
 	detailRect, ok := tt.Find("Audio Quality Details")
@@ -1618,12 +1643,12 @@ func TestSurfacesDoNotClickThrough(t *testing.T) {
 	}
 	tt.ClickAt(centerOf(detailRect))
 	tt.Advance(64 * time.Millisecond)
-	if !tt.HasText("AAC-LC (MP4)") {
+	if !tt.HasText("FLAC") {
 		t.Fatal("expected clicking inside Audio Quality popover to keep it open")
 	}
 	tt.ClickAt(centerOf(settingsRect))
 	tt.Advance(220 * time.Millisecond)
-	if tt.HasText("AAC-LC (MP4)") {
+	if tt.HasText("FLAC") {
 		t.Fatal("expected outside click to dismiss Audio Quality popover")
 	}
 	if st.Route.Peek().Kind != domain.RouteHome {
@@ -1674,23 +1699,14 @@ func TestQueueDragReorderAndShuffleUI(t *testing.T) {
 		return out
 	}
 
-	// Clicking the drag handle alone must not jump to that track.
-	if err := tt.Click("Reorder Queue Song Three"); err != nil {
-		t.Fatalf("click drag handle: %v", err)
-	}
-	tt.Advance(64 * time.Millisecond)
-	if cur := st.CurrentTrack.Peek(); cur == nil || cur.ID != "q1" {
-		t.Fatalf("clicking drag handle unexpectedly changed active track to %+v", cur)
-	}
-
-	// Drag Queue Song Four's grip handle above Queue Song Two.
-	h4, ok := tt.Find("Reorder Queue Song Four")
+	// Drag Queue Song Four above Queue Song Two (whole row is draggable in QueueList).
+	h4, ok := tt.Find("Queue Song Four")
 	if !ok {
-		t.Fatalf("missing drag handle for Queue Song Four; texts=%q", tt.Texts())
+		t.Fatalf("missing row for Queue Song Four; texts=%q", tt.Texts())
 	}
-	h2, ok := tt.Find("Reorder Queue Song Two")
+	h2, ok := tt.Find("Queue Song Two")
 	if !ok {
-		t.Fatalf("missing drag handle for Queue Song Two; texts=%q", tt.Texts())
+		t.Fatalf("missing row for Queue Song Two; texts=%q", tt.Texts())
 	}
 	from := h4.Center()
 	to := ui.Point{X: h2.Center().X, Y: h2.Y + 2}
@@ -1755,13 +1771,25 @@ func TestQueueDragReorderAndShuffleUI(t *testing.T) {
 	beforeFV := st.Queue.Peek()
 	firstUpTitle := beforeFV[2].Title
 	lastUpTitle := beforeFV[len(beforeFV)-1].Title
-	fvLast, ok := tt.Find("Full View Reorder " + lastUpTitle)
-	if !ok {
-		t.Fatalf("missing Full View drag handle for %q; texts=%q", lastUpTitle, tt.Texts())
+	findFullViewRow := func(label string) (ui.Rect, bool) {
+		var best ui.Rect
+		found := false
+		for _, a := range tt.AccessAll() {
+			if a.Name == label && a.Role == ui.RoleButton && a.Bounds.X >= 0 && a.Bounds.X < 1220 && a.Bounds.W > 0 {
+				best = a.Bounds
+				found = true
+				break
+			}
+		}
+		return best, found
 	}
-	fvFirst, ok := tt.Find("Full View Reorder " + firstUpTitle)
+	fvLast, ok := findFullViewRow(lastUpTitle)
 	if !ok {
-		t.Fatalf("missing Full View drag handle for %q; texts=%q", firstUpTitle, tt.Texts())
+		t.Fatalf("missing Full View row for %q; texts=%q", lastUpTitle, tt.Texts())
+	}
+	fvFirst, ok := findFullViewRow(firstUpTitle)
+	if !ok {
+		t.Fatalf("missing Full View row for %q; texts=%q", firstUpTitle, tt.Texts())
 	}
 	fvFrom := fvLast.Center()
 	fvTo := ui.Point{X: fvFirst.Center().X, Y: fvFirst.Y + 2}
@@ -1816,6 +1844,15 @@ func TestQueueShuffleLongListViewportAndRestartRestore(t *testing.T) {
 		return out
 	}
 
+	findFullViewRow := func(label string) (ui.Rect, bool) {
+		for _, a := range tt.AccessAll() {
+			if a.Name == label && a.Role == ui.RoleButton && a.Bounds.X >= 0 && a.Bounds.X < 1220 && a.Bounds.W > 0 {
+				return a.Bounds, true
+			}
+		}
+		return ui.Rect{}, false
+	}
+
 	// Cycle Full View Shuffle ON/OFF 5 times on a scrollable 20-track queue:
 	// the true first upcoming row (Queue[1]) must stay visible near the top every time.
 	for i := range 5 {
@@ -1828,8 +1865,8 @@ func TestQueueShuffleLongListViewportAndRestartRestore(t *testing.T) {
 			t.Fatalf("toggle %d: Shuffle = %v, want %v", i, got, wantShuf)
 		}
 		q := st.Queue.Peek()
-		firstUpLabel := "Full View Reorder " + q[1].Title
-		rect, ok := tt.Find(firstUpLabel)
+		firstUpLabel := q[1].Title
+		rect, ok := findFullViewRow(firstUpLabel)
 		if !ok {
 			t.Fatalf("toggle %d (shuffle=%v): first upcoming row %q missing/scrolled out of view", i, wantShuf, firstUpLabel)
 		}
@@ -1842,11 +1879,11 @@ func TestQueueShuffleLongListViewportAndRestartRestore(t *testing.T) {
 	shufBefore := slices.Clone(st.Queue.Peek())
 	clicked := shufBefore[5]
 	skippedIDs := queueIDs(shufBefore[1:5])
-	hRect, ok := tt.Find("Full View Reorder " + clicked.Title)
+	hRect, ok := findFullViewRow(clicked.Title)
 	if !ok {
-		t.Fatalf("missing row handle for clicked upcoming track %q", clicked.Title)
+		t.Fatalf("missing row for clicked upcoming track %q", clicked.Title)
 	}
-	tt.ClickAt(ui.Point{X: hRect.X + hRect.W + 100, Y: hRect.Center().Y})
+	tt.ClickAt(hRect.Center())
 	tt.Advance(320 * time.Millisecond)
 	if gotIdx := st.QueueIndex.Peek(); gotIdx != 1 {
 		t.Fatalf("after clicking shuffled upcoming track, QueueIndex = %d, want 1", gotIdx)
@@ -1880,7 +1917,7 @@ func TestQueueShuffleLongListViewportAndRestartRestore(t *testing.T) {
 	if !slices.Equal(queueIDs(afterUnshuf[2:]), wantRem) {
 		t.Fatalf("unshuffled remaining = %v, want %v", queueIDs(afterUnshuf[2:]), wantRem)
 	}
-	firstRemRect, ok := tt.Find("Full View Reorder " + afterUnshuf[2].Title)
+	firstRemRect, ok := findFullViewRow(afterUnshuf[2].Title)
 	if !ok || firstRemRect.Y >= 320 {
 		t.Fatalf("expected first unplayed track %q visible near top after Shuffle OFF, ok=%v rect=%+v", afterUnshuf[2].Title, ok, firstRemRect)
 	}

@@ -60,8 +60,10 @@ func TestEqualizerAndLoudnessStatePersistenceAndPerSong(t *testing.T) {
 
 	// Wait for async writes by closing store, then reload in a fresh Store.
 	lib.Close()
-	reloaded := storage.NewStore(libPath).Load()
-	st2 := NewStore(nil, nil, nil, storage.NewStore(libPath), reloaded)
+	lib2 := storage.NewStore(libPath)
+	defer lib2.Close()
+	reloaded := lib2.Load()
+	st2 := NewStore(nil, nil, nil, lib2, reloaded)
 	defer st2.CloseIntegrations()
 
 	if !st2.GlobalEqualizer.Peek().Enabled || st2.GlobalEqualizer.Peek().ToneX != 2 {
