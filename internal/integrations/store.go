@@ -17,13 +17,13 @@ import (
 )
 
 const (
-	masterKeyName        = "integrations-master-key-v1"
-	masterKeyLen         = 32
-	fileMagic            = "TAKTINT1"
-	nonceLen             = 12
-	configVersion        = 1
-	DefaultDiscordAppID  = "1585599375986401323"
-	DefaultListenBrainz  = "https://api.listenbrainz.org"
+	masterKeyName       = "integrations-master-key-v1"
+	masterKeyLen        = 32
+	fileMagic           = "TAKTINT1"
+	nonceLen            = 12
+	configVersion       = 1
+	DefaultDiscordAppID = "1585599375986401323"
+	DefaultListenBrainz = "https://api.listenbrainz.org"
 )
 
 var (
@@ -69,6 +69,12 @@ type ListenBrainzConfig struct {
 	BaseURL  string `json:"baseUrl,omitempty"`
 }
 
+type LosslessConfig struct {
+	Enabled bool   `json:"enabled"`
+	Session string `json:"session,omitempty"`
+	Expires int64  `json:"expires,omitempty"`
+}
+
 // Config holds all integration settings persisted inside integrations.enc.
 type Config struct {
 	Version      int                `json:"version"`
@@ -76,6 +82,7 @@ type Config struct {
 	Discord      DiscordConfig      `json:"discord"`
 	LastFM       LastFMConfig       `json:"lastfm"`
 	ListenBrainz ListenBrainzConfig `json:"listenbrainz"`
+	Lossless     LosslessConfig     `json:"lossless"`
 }
 
 // DefaultConfig returns sensible defaults with all integrations disabled.

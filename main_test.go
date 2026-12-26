@@ -1258,3 +1258,141 @@ func TestSettingsPageCategoriesAndSpotifyView(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestPlayerAudioQualityBadgeAndPopover(t *testing.T) {
+	st := newFixtureStore(t)
+	tt := ui.NewTester(appui.AppView(st), 1220, 780)
+	tt.Advance(32 * time.Millisecond)
+
+	// Badge is hidden when AudioQuality is zero.
+	if _, ok := tt.Find("Audio Quality"); ok {
+		t.Fatal("expected Audio Quality badge hidden when quality is unknown")
+	}
+
+	// Set YouTube Music AAC-LC 256 kbps quality (itag 141).
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:         domain.AudioQualityHigh,
+		Codec:        "AAC-LC",
+		Container:    "MP4",
+		BitrateKbps:  256,
+		SampleRateHz: 44100,
+		Channels:     2,
+		Lossless:     false,
+		Source:       "YouTube Music",
+		Transport:    "Direct",
+		Itag:         141,
+	})
+	tt.Advance(64 * time.Millisecond)
+
+	if !tt.HasText("AAC 256") {
+		t.Fatalf("expected compact PlayerBar badge 'AAC 256', texts=%q", tt.Texts())
+	}
+
+	// Verify PlayerBar layout invariants.
+	var titleRect ui.Rect
+	foundTitle := false
+	for _, a := range tt.AccessAll() {
+		if a.Name == "Midnight Drive" && a.Bounds.Y >= 600 {
+			titleRect = a.Bounds
+			foundTitle = true
+			break
+		}
+	}
+	if !foundTitle {
+		t.Fatal("missing Midnight Drive title in PlayerBar")
+	}
+	badgeRect, ok := tt.Find("Audio Quality")
+	if !ok {
+		t.Fatal("missing Audio Quality badge in PlayerBar")
+	}
+	moreRect, ok := tt.Find("More Options")
+	if !ok {
+		t.Fatal("missing More Options button in PlayerBar")
+	}
+	progRect, ok := tt.Find("Playback Position")
+	if !ok {
+		t.Fatal("missing Playback Position meter in PlayerBar")
+	}
+	if !(titleRect.X < badgeRect.X && badgeRect.X < moreRect.X) {
+		t.Fatalf("expected title.X < badge.X < more.X; got title=%+v badge=%+v more=%+v", titleRect, badgeRect, moreRect)
+	}
+	if !(moreRect.Y+moreRect.H <= progRect.Y+1) {
+		t.Fatalf("expected More Options above Playback Position; got more=%+v prog=%+v", moreRect, progRect)
+	}
+
+	// Open PlayerBar popover and verify details.
+	if err := tt.Click("Audio Quality"); err != nil {
+		t.Fatalf("click Audio Quality badge: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	for _, want := range []string{"High Quality", "AAC-LC (MP4)", "256 kbps", "44.1 kHz", "YouTube Music", "itag 141"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in Audio Quality popover, texts=%q", want, tt.Texts())
+		}
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("AAC-LC (MP4)") {
+		t.Fatal("expected Audio Quality popover dismissed on Escape")
+	}
+
+	// Switch to Monochrome Hi-Res FLAC (24-bit/96 kHz, 2,840 kbps).
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:         domain.AudioQualityHiRes,
+		Codec:        "FLAC",
+		Container:    "FLAC",
+		BitrateKbps:  2840,
+		SampleRateHz: 96000,
+		BitDepth:     24,
+		Channels:     2,
+		Lossless:     true,
+		Source:       "Monochrome",
+		Transport:    "Direct",
+	})
+	tt.Advance(64 * time.Millisecond)
+	if !tt.HasText("Hi-Res") {
+		t.Fatalf("expected compact PlayerBar badge 'Hi-Res', texts=%q", tt.Texts())
+	}
+
+	// Open Full View and inspect expanded badge and popover.
+	if err := tt.Click("Full View"); err != nil {
+		t.Fatalf("click Full View: %v", err)
+	}
+	tt.Advance(320 * time.Millisecond)
+	if !tt.HasText("Hi-Res · 24-bit/96 kHz") {
+		t.Fatalf("expected expanded Full View badge 'Hi-Res · 24-bit/96 kHz', texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Full View Audio Quality"); err != nil {
+		t.Fatalf("click Full View Audio Quality badge: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	for _, want := range []string{"Hi-Res Lossless", "24-bit", "96 kHz", "2,840 kbps", "Monochrome"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q in Full View Audio Quality popover, texts=%q", want, tt.Texts())
+		}
+	}
+
+	// First Escape must close popover while keeping Full View open.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("Hi-Res Lossless") {
+		t.Fatal("expected Full View Audio Quality popover closed after first Escape")
+	}
+	if !st.FullViewOpen.Peek() {
+		t.Fatal("expected Full View to remain open after first Escape dismissed popover")
+	}
+
+	// Second Escape closes Full View.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(250 * time.Millisecond)
+	if st.FullViewOpen.Peek() {
+		t.Fatal("expected Full View closed after second Escape")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"takt/internal/integrations"
 	"takt/internal/integrations/discord"
 	"takt/internal/integrations/spotify"
+	"takt/internal/lossless"
 	"takt/internal/player"
 	"takt/internal/storage"
 	"takt/plugins/amlyrics"
@@ -193,5 +194,74 @@ func TestPlaySpotifyTrackMatchesAndPlaysSelectedTrack(t *testing.T) {
 	}
 	if st.SpotifyImportBusy.Peek() || st.SpotifyImportProgress.Peek() != "" {
 		t.Fatalf("Spotify matching state not cleared: busy=%v progress=%q", st.SpotifyImportBusy.Peek(), st.SpotifyImportProgress.Peek())
+	}
+}
+
+func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
+	lib := storage.NewStore(filepath.Join(t.TempDir(), "library.json"))
+	defer lib.Close()
+	eng := player.NewEngine(nil, nil, domain.LibrarySnapshot{})
+	defer eng.Close()
+	st := NewStore(nil, eng, nil, lib, domain.LibrarySnapshot{})
+	defer st.CloseIntegrations()
+	st.SetPoster(func(fn func()) { fn() }, func(string) {})
+
+	integStore := integrations.NewStore(filepath.Join(t.TempDir(), "integrations.enc"), &memIntegSecrets{})
+	cfg := integrations.DefaultConfig()
+	cfg.Lossless = integrations.LosslessConfig{
+		Enabled: true,
+		Session: "saved-session",
+		Expires: time.Now().Add(3 * time.Hour).Unix(),
+	}
+	if err := integStore.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	st.SetIntegrationsStore(integStore)
+	st.RestoreIntegrations()
+
+	if !st.LosslessEnabled.Peek() || !st.LosslessConnected.Peek() {
+		t.Fatalf("lossless not restored: enabled=%v connected=%v", st.LosslessEnabled.Peek(), st.LosslessConnected.Peek())
+	}
+	if !st.losslessClient.Available() {
+		t.Fatal("lossless client not configured from restored config")
+	}
+
+	st.SetLosslessEnabled(false)
+	if st.LosslessEnabled.Peek() || st.losslessClient.Available() || !st.LosslessConnected.Peek() {
+		t.Fatalf("disabling lossless should keep connected=true while disabling availability: enabled=%v avail=%v connected=%v",
+			st.LosslessEnabled.Peek(), st.losslessClient.Available(), st.LosslessConnected.Peek())
+	}
+	st.SetLosslessEnabled(true)
+	if !st.LosslessEnabled.Peek() || !st.losslessClient.Available() || !st.LosslessConnected.Peek() {
+		t.Fatal("re-enabling lossless did not restore state/client")
+	}
+
+	st.saveLosslessSession(lossless.Session{
+		Token:     "fresh-session",
+		ExpiresAt: time.Now().Add(4 * time.Hour),
+	})
+	if !st.LosslessConnected.Peek() || st.losslessClient == nil {
+		t.Fatal("saving session did not connect lossless")
+	}
+	loaded, ok, err := integStore.Load()
+	if err != nil || !ok {
+		t.Fatalf("Load after session save = (%v, %v)", ok, err)
+	}
+	if loaded.Lossless.Session != "fresh-session" || !loaded.Lossless.Enabled {
+		t.Fatalf("persisted lossless config = %+v", loaded.Lossless)
+	}
+
+	st.onLosslessSessionRejected()
+	if st.LosslessConnected.Peek() || st.losslessClient.Available() {
+		t.Fatal("rejected lossless session was not cleared")
+	}
+
+	st.DisconnectLossless()
+	loaded, ok, err = integStore.Load()
+	if err != nil || !ok {
+		t.Fatalf("Load after disconnect = (%v, %v)", ok, err)
+	}
+	if loaded.Lossless.Enabled || loaded.Lossless.Session != "" || loaded.Lossless.Expires != 0 {
+		t.Fatalf("lossless config not cleared: %+v", loaded.Lossless)
 	}
 }

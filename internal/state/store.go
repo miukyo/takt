@@ -20,6 +20,7 @@ import (
 	"takt/internal/integrations/discord"
 	"takt/internal/integrations/scrobble"
 	"takt/internal/integrations/spotify"
+	"takt/internal/lossless"
 	"takt/internal/player"
 	"takt/internal/storage"
 	"takt/internal/ytmusic"
@@ -114,21 +115,24 @@ type Store struct {
 	lyricsFetcherMu sync.RWMutex
 	amLyricsFetcher *amlyrics.Fetcher
 
-	integMu            sync.Mutex
-	integStore         *integrations.Store
-	integCfg           integrations.Config
-	discordRPC         *discord.Client
-	scrobbler          *scrobble.Manager
-	spotifyClient      *spotify.Client
-	spotifyToken       spotify.TokenInfo
-	spotifyClientToken string
-	spotifyLoginCancel func()
-	lastfmPollCancel   context.CancelFunc
-	spotifyHarvestFn   func(context.Context, string, string) (spotify.TokenInfo, error)
-	spotifyLoginFn     func(*mygo.Window, func(string), func(string, string, bool, error)) func()
-	spotifyCookieFn    func(context.Context, string) (string, string, string, error)
-	spotifySearchFn    func(context.Context, string) ([]domain.Track, error)
-	openExternalFn     func(string) error
+	integMu             sync.Mutex
+	integStore          *integrations.Store
+	integCfg            integrations.Config
+	discordRPC          *discord.Client
+	scrobbler           *scrobble.Manager
+	spotifyClient       *spotify.Client
+	spotifyToken        spotify.TokenInfo
+	spotifyClientToken  string
+	spotifyLoginCancel  func()
+	lastfmPollCancel    context.CancelFunc
+	spotifyHarvestFn    func(context.Context, string, string) (spotify.TokenInfo, error)
+	spotifyLoginFn      func(*mygo.Window, func(string), func(string, string, bool, error)) func()
+	spotifyCookieFn     func(context.Context, string) (string, string, string, error)
+	spotifySearchFn     func(context.Context, string) ([]domain.Track, error)
+	losslessClient      *lossless.Client
+	losslessLoginFn     func(*mygo.Window, func(string), func(string, bool, error)) func()
+	losslessLoginCancel func()
+	openExternalFn      func(string) error
 
 	// Authentication / Account
 	AuthDialog           *ui.Signal[bool]
@@ -202,6 +206,7 @@ type Store struct {
 	Queue        *ui.Signal[[]domain.Track]
 	QueueIndex   *ui.Signal[int]
 	QueueLoading *ui.Signal[bool]
+	AudioQuality *ui.Signal[domain.AudioQuality]
 	Lyrics       *ui.Signal[domain.LyricsData]
 	LyricsState  *ui.Signal[amlyrics.State]
 
@@ -253,6 +258,9 @@ type Store struct {
 	IntegrationsErr          *ui.Signal[string]
 	IntegrationsBusy         *ui.Signal[bool]
 	SpotifyConnected         *ui.Signal[bool]
+	LosslessConnected        *ui.Signal[bool]
+	LosslessEnabled          *ui.Signal[bool]
+	LosslessStatus           *ui.Signal[string]
 	SpotifyDisplayName       *ui.Signal[string]
 	SpotifySpDcInput         *ui.Signal[string]
 	SpotifyURLInput          *ui.Signal[string]
@@ -341,6 +349,8 @@ func NewStore(
 		spotifyHarvestFn: spotify.HarvestSpotifyToken,
 		spotifyLoginFn:   spotify.OpenSpotifyLogin,
 		spotifyCookieFn:  auth.ReadBrowserSpotifyCookie,
+		losslessClient:   lossless.NewClient(nil),
+		losslessLoginFn:  lossless.OpenChallenge,
 		openExternalFn:   mygo.Shell.OpenExternal,
 
 		webViewLoginFn:    auth.OpenWebViewLogin,
@@ -415,6 +425,7 @@ func NewStore(
 		Queue:        ui.NewSignalFunc(queue, nil),
 		QueueIndex:   ui.NewSignal(queueIndex),
 		QueueLoading: ui.NewSignal(false),
+		AudioQuality: ui.NewSignal(domain.AudioQuality{}),
 		Lyrics:       ui.NewSignalFunc(domain.LyricsData{}, nil),
 		LyricsState:  ui.NewSignalFunc(amlyrics.State{}, nil),
 
@@ -462,6 +473,9 @@ func NewStore(
 		IntegrationsErr:          ui.NewSignal(""),
 		IntegrationsBusy:         ui.NewSignal(false),
 		SpotifyConnected:         ui.NewSignal(false),
+		LosslessConnected:        ui.NewSignal(false),
+		LosslessEnabled:          ui.NewSignal(false),
+		LosslessStatus:           ui.NewSignal(""),
 		SpotifyDisplayName:       ui.NewSignal(""),
 		SpotifySpDcInput:         ui.NewSignal(""),
 		SpotifyURLInput:          ui.NewSignal(""),
@@ -491,7 +505,14 @@ func NewStore(
 		ScrobblePendingCount:     ui.NewSignal(0),
 	}
 
+	if st.losslessClient != nil {
+		st.losslessClient.SetOnSessionRejected(st.onLosslessSessionRejected)
+		st.losslessClient.SetOnStatus(func(msg string) {
+			st.Post(func() { st.LosslessStatus.Set(msg) })
+		})
+	}
 	if eng != nil {
+		eng.SetLossless(st.losslessClient)
 		eng.SetCallbacks(
 			func(snap player.Snapshot) {
 				st.Post(func() { st.applySnapshot(snap) })
@@ -816,6 +837,7 @@ func (s *Store) applySnapshot(snap player.Snapshot) {
 	s.Queue.Set(slices.Clone(snap.Queue))
 	s.QueueIndex.Set(snap.QueueIndex)
 	s.QueueLoading.Set(snap.QueueLoading)
+	s.AudioQuality.Set(snap.Quality)
 	s.forwardPlaybackToIntegrations(snap)
 	if queueChanged {
 		s.persistCurrent()

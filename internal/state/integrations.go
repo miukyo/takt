@@ -13,6 +13,7 @@ import (
 	"takt/internal/integrations/discord"
 	"takt/internal/integrations/scrobble"
 	"takt/internal/integrations/spotify"
+	"takt/internal/lossless"
 	"takt/internal/player"
 	"takt/internal/ytmusic"
 	"takt/plugins/amlyrics"
@@ -97,8 +98,8 @@ func (s *Store) RestoreIntegrations() {
 	s.integMu.Lock()
 	s.integCfg = cfg
 	s.integMu.Unlock()
-	s.syncIntegrationSignals(cfg)
 	s.applyLiveIntegrationClients(cfg)
+	s.syncIntegrationSignals(cfg)
 }
 
 // CloseIntegrations stops background polling, clears Discord presence, and closes workers.
@@ -108,6 +109,10 @@ func (s *Store) CloseIntegrations() {
 	if s.spotifyLoginCancel != nil {
 		s.spotifyLoginCancel()
 		s.spotifyLoginCancel = nil
+	}
+	if s.losslessLoginCancel != nil {
+		s.losslessLoginCancel()
+		s.losslessLoginCancel = nil
 	}
 	rpc := s.discordRPC
 	s.discordRPC = nil
@@ -119,6 +124,8 @@ func (s *Store) CloseIntegrations() {
 
 func (s *Store) syncIntegrationSignals(cfg integrations.Config) {
 	s.SpotifyConnected.Set(cfg.Spotify.Enabled && strings.TrimSpace(cfg.Spotify.SpDcCookie) != "")
+	s.LosslessEnabled.Set(cfg.Lossless.Enabled)
+	s.LosslessConnected.Set(s.losslessClient != nil && s.losslessClient.HasSession())
 	s.SpotifyDisplayName.Set(cfg.Spotify.DisplayName)
 	s.DiscordEnabled.Set(cfg.Discord.Enabled)
 	s.DiscordAppID.Set(cfg.Discord.AppID)
@@ -157,6 +164,13 @@ func (s *Store) applyLiveIntegrationClients(cfg integrations.Config) {
 			ShowWhenPaused:    cfg.Discord.ShowWhenPaused,
 			ShowListenButton:  cfg.Discord.ShowListenButton,
 		})
+	}
+	if s.losslessClient != nil {
+		var expiresAt time.Time
+		if cfg.Lossless.Expires > 0 {
+			expiresAt = time.Unix(cfg.Lossless.Expires, 0)
+		}
+		s.losslessClient.Configure(cfg.Lossless.Enabled, cfg.Lossless.Session, expiresAt)
 	}
 	if sc != nil {
 		var lfm *scrobble.LastFMClient
@@ -597,6 +611,137 @@ func (s *Store) DisconnectListenBrainz() {
 	_ = s.saveIntegrationsData(cfg)
 	s.syncIntegrationSignals(cfg)
 	s.IntegrationsStatus.Set("Disconnected from ListenBrainz.")
+}
+
+func (s *Store) ConnectLossless() {
+	s.integMu.Lock()
+	if s.losslessLoginCancel != nil {
+		s.losslessLoginCancel()
+	}
+	loginFn := s.losslessLoginFn
+	s.integMu.Unlock()
+	if loginFn == nil {
+		return
+	}
+	s.IntegrationsErr.Set("")
+	s.IntegrationsBusy.Set(true)
+	s.IntegrationsStatus.Set("Opening browser check for lossless playback.")
+
+	cancel := loginFn(s.Window(), func(msg string) {
+		s.Post(func() { s.IntegrationsStatus.Set(msg) })
+	}, func(token string, canceled bool, err error) {
+		s.integMu.Lock()
+		s.losslessLoginCancel = nil
+		s.integMu.Unlock()
+		if canceled {
+			s.Post(func() {
+				s.IntegrationsBusy.Set(false)
+				s.IntegrationsStatus.Set("")
+			})
+			return
+		}
+		if err != nil {
+			s.Post(func() {
+				s.IntegrationsBusy.Set(false)
+				s.IntegrationsStatus.Set("")
+				s.IntegrationsErr.Set(err.Error())
+			})
+			return
+		}
+		s.Post(func() { s.IntegrationsStatus.Set("Verifying lossless playback access.") })
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			client := s.losslessClient
+			if client == nil {
+				s.Post(func() {
+					s.IntegrationsBusy.Set(false)
+					s.IntegrationsStatus.Set("")
+					s.IntegrationsErr.Set("Lossless playback client is unavailable.")
+				})
+				return
+			}
+			session, err := client.CreateSession(ctx, token)
+			if err != nil {
+				s.Post(func() {
+					s.IntegrationsBusy.Set(false)
+					s.IntegrationsStatus.Set("")
+					s.IntegrationsErr.Set(err.Error())
+				})
+				return
+			}
+			s.saveLosslessSession(session)
+		}()
+	})
+
+	s.integMu.Lock()
+	s.losslessLoginCancel = cancel
+	s.integMu.Unlock()
+}
+
+func (s *Store) saveLosslessSession(session lossless.Session) {
+	s.integMu.Lock()
+	cfg := s.integCfg
+	s.integMu.Unlock()
+	cfg.Lossless = integrations.LosslessConfig{
+		Enabled: true,
+		Session: session.Token,
+		Expires: session.ExpiresAt.Unix(),
+	}
+	err := s.saveIntegrationsData(cfg)
+	s.Post(func() {
+		s.syncIntegrationSignals(cfg)
+		s.IntegrationsBusy.Set(false)
+		if err != nil {
+			s.IntegrationsStatus.Set("")
+			s.IntegrationsErr.Set(err.Error())
+			return
+		}
+		s.IntegrationsStatus.Set("Lossless playback connected. FLAC is tried before YouTube Music.")
+		s.Toast("Lossless playback enabled")
+	})
+}
+
+func (s *Store) DisconnectLossless() {
+	s.integMu.Lock()
+	cfg := s.integCfg
+	s.integMu.Unlock()
+	cfg.Lossless = integrations.LosslessConfig{}
+	_ = s.saveIntegrationsData(cfg)
+	s.syncIntegrationSignals(cfg)
+	s.LosslessStatus.Set("")
+	s.IntegrationsStatus.Set("Disconnected lossless playback.")
+}
+
+func (s *Store) SetLosslessEnabled(enabled bool) {
+	s.integMu.Lock()
+	cfg := s.integCfg
+	s.integMu.Unlock()
+	if cfg.Lossless.Enabled == enabled {
+		s.syncIntegrationSignals(cfg)
+		return
+	}
+	cfg.Lossless.Enabled = enabled
+	_ = s.saveIntegrationsData(cfg)
+	s.syncIntegrationSignals(cfg)
+}
+
+func (s *Store) onLosslessSessionRejected() {
+	s.Post(func() {
+		s.integMu.Lock()
+		cfg := s.integCfg
+		s.integMu.Unlock()
+		if cfg.Lossless.Session == "" && cfg.Lossless.Expires == 0 {
+			s.syncIntegrationSignals(cfg)
+			return
+		}
+		cfg.Lossless.Session = ""
+		cfg.Lossless.Expires = 0
+		_ = s.saveIntegrationsData(cfg)
+		s.syncIntegrationSignals(cfg)
+		s.LosslessStatus.Set("Session expired — reconnect to resume lossless playback.")
+		s.IntegrationsStatus.Set("Lossless session expired. Reconnect to resume FLAC playback.")
+	})
 }
 
 // ConnectSpotifyWebView launches an ephemeral MyGo WebView for Spotify sign-in.

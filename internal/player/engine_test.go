@@ -20,6 +20,7 @@ import (
 	"github.com/miukyo/innertubex/pages"
 
 	"takt/internal/domain"
+	"takt/internal/lossless"
 	"takt/internal/ytmusic"
 )
 
@@ -1317,5 +1318,201 @@ func TestEngineRetriesStreamStartFailureWithProfileExclusions(t *testing.T) {
 	}
 	if !calls[2]["PROFILE_BAD__nopo"] || !calls[2]["client-bad"] {
 		t.Fatalf("second retry exclusions = %v, want profile and client", calls[2])
+	}
+}
+
+type fakeLosslessResolver struct {
+	available bool
+	calls     int
+	stream    *extraction.ExtractedStream
+	err       error
+}
+
+func (f *fakeLosslessResolver) Available() bool { return f.available }
+
+func (f *fakeLosslessResolver) ResolveStream(_ context.Context, _ domain.Track) (*extraction.ExtractedStream, error) {
+	f.calls++
+	return f.stream, f.err
+}
+
+func (f *fakeLosslessResolver) InvalidateSession() {}
+
+func TestEngineFallsBackFromLosslessToYouTube(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	fake := &fakeLosslessResolver{available: true, err: errors.New("no lossless match")}
+	eng.SetLossless(fake)
+
+	var ytCalls int
+	var ytExcluded map[string]bool
+	eng.resolveStream = func(_ context.Context, videoID string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		ytCalls++
+		ytExcluded = cloneBoolMap(excluded)
+		return nil, errors.New("youtube failure")
+	}
+
+	excluded := map[string]bool{}
+	_, err := eng.resolveAudio(context.Background(), domain.Track{ID: "yt-1", Title: "Song"}, excluded)
+	if err == nil || err.Error() != "youtube failure" {
+		t.Fatalf("resolveAudio error = %v, want youtube failure", err)
+	}
+	if fake.calls != 1 || ytCalls != 1 {
+		t.Fatalf("calls lossless=%d youtube=%d, want 1 each", fake.calls, ytCalls)
+	}
+	if !excluded[lossless.ProfileID] || !ytExcluded[lossless.ProfileID] {
+		t.Fatalf("lossless exclusion not retained: caller=%v youtube=%v", excluded, ytExcluded)
+	}
+
+	if _, err := eng.resolveAudio(context.Background(), domain.Track{ID: "yt-1", Title: "Song"}, excluded); err == nil {
+		t.Fatal("expected youtube failure on retry")
+	}
+	if fake.calls != 1 {
+		t.Fatalf("lossless calls after exclusion = %d, want 1", fake.calls)
+	}
+	if ytCalls != 2 {
+		t.Fatalf("youtube calls = %d, want 2", ytCalls)
+	}
+}
+
+func TestEngineUsesLosslessStreamWhenAvailable(t *testing.T) {
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+
+	want := &extraction.ExtractedStream{
+		AudioURL:   "https://apiv2.monochrome.st/default/track/x:1?s=abc",
+		MimeType:   "audio/flac",
+		Codecs:     "flac",
+		ProfileID:  lossless.ProfileID,
+		ClientName: lossless.ClientName,
+	}
+	fake := &fakeLosslessResolver{available: true, stream: want}
+	eng.SetLossless(fake)
+	eng.resolveStream = func(context.Context, string, map[string]bool) (*extraction.ExtractedStream, error) {
+		t.Fatal("youtube resolver should not be called when lossless succeeds")
+		return nil, nil
+	}
+
+	got, err := eng.resolveAudio(context.Background(), domain.Track{ID: "yt-1", Title: "Song"}, map[string]bool{})
+	if err != nil {
+		t.Fatalf("resolveAudio: %v", err)
+	}
+	if got != want || fake.calls != 1 {
+		t.Fatalf("stream = %+v, calls = %d", got, fake.calls)
+	}
+}
+
+type fakeLosslessAttemptResolver struct {
+	available   bool
+	invalidated bool
+	mu          sync.Mutex
+	attempts    []int
+	status      []string
+}
+
+func (f *fakeLosslessAttemptResolver) Available() bool { return f.available }
+
+func (f *fakeLosslessAttemptResolver) ResolveStream(ctx context.Context, track domain.Track) (*extraction.ExtractedStream, error) {
+	return f.ResolveStreamAttempt(ctx, track, 0)
+}
+
+func (f *fakeLosslessAttemptResolver) ResolveStreamAttempt(_ context.Context, _ domain.Track, attempt int) (*extraction.ExtractedStream, error) {
+	f.mu.Lock()
+	f.attempts = append(f.attempts, attempt)
+	f.mu.Unlock()
+	return &extraction.ExtractedStream{
+		AudioURL:   fmt.Sprintf("https://example.invalid/listen/x%%3A1?q=lossless&n=%d", attempt),
+		ProfileID:  lossless.ProfileID,
+		ClientName: lossless.ClientName,
+	}, nil
+}
+
+func (f *fakeLosslessAttemptResolver) InvalidateSession() { f.invalidated = true }
+
+func (f *fakeLosslessAttemptResolver) SetLastStatus(msg string) {
+	f.mu.Lock()
+	f.status = append(f.status, msg)
+	f.mu.Unlock()
+}
+
+func TestEngineLosslessFailoverAndFallbackToYouTube(t *testing.T) {
+	// 502 on attempt 0 -> retry Monochrome with n=1 -> 502 on attempt 1 -> fallback to YouTube Music with fresh retry budget.
+	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.7})
+	defer eng.Close()
+	eng.loadRetryDelay = 0
+
+	fake := &fakeLosslessAttemptResolver{available: true}
+	eng.SetLossless(fake)
+
+	var ytCalls atomic.Int32
+	eng.resolveStream = func(_ context.Context, _ string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+		ytCalls.Add(1)
+		if !excluded[lossless.ProfileID] {
+			t.Errorf("expected lossless excluded on YouTube fallback, got %v", excluded)
+		}
+		return nil, &extraction.StreamResolveError{Reason: extraction.ReasonUnavailable, Message: "yt stop"}
+	}
+
+	track := domain.Track{ID: "yt-f1", Title: "Song"}
+	excluded := map[string]bool{}
+	eng.mu.Lock()
+	gen := eng.nextGenLocked()
+	eng.mu.Unlock()
+
+	if !eng.retryOrFallbackLossless(gen, track, 0, excluded, 0, &HTTPStatusError{StatusCode: http.StatusBadGateway}) {
+		t.Fatal("expected failover reload scheduled on 502")
+	}
+	snap := waitForLoadError(t, eng)
+	if !strings.Contains(snap.Error, "yt stop") {
+		t.Fatalf("unexpected final error: %q", snap.Error)
+	}
+	fake.mu.Lock()
+	gotAttempts := slices.Clone(fake.attempts)
+	fake.mu.Unlock()
+	if !slices.Equal(gotAttempts, []int{1}) {
+		t.Fatalf("observed follow-up attempts = %v, want [1]", gotAttempts)
+	}
+	if ytCalls.Load() != 1 {
+		t.Fatalf("ytCalls = %d, want 1", ytCalls.Load())
+	}
+
+	// Verify 401 invalidates session and skips n=1 retry, falling straight to YouTube.
+	fake401 := &fakeLosslessAttemptResolver{available: true}
+	eng.SetLossless(fake401)
+	eng.mu.Lock()
+	gen = eng.nextGenLocked()
+	eng.mu.Unlock()
+	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, &HTTPStatusError{StatusCode: http.StatusUnauthorized}) {
+		t.Fatal("expected reload scheduled on 401")
+	}
+	waitForLoadError(t, eng)
+	if !fake401.invalidated {
+		t.Fatal("expected 401 to invalidate Monochrome session")
+	}
+	fake401.mu.Lock()
+	n401 := len(fake401.attempts)
+	fake401.mu.Unlock()
+	if n401 != 0 {
+		t.Fatalf("expected no Monochrome retry after 401, got attempts=%v", fake401.attempts)
+	}
+
+	// Verify 404 skips n=1 retry and falls straight to YouTube without invalidating session.
+	fake404 := &fakeLosslessAttemptResolver{available: true}
+	eng.SetLossless(fake404)
+	eng.mu.Lock()
+	gen = eng.nextGenLocked()
+	eng.mu.Unlock()
+	if !eng.retryOrFallbackLossless(gen, track, 0, map[string]bool{}, 0, &HTTPStatusError{StatusCode: http.StatusNotFound}) {
+		t.Fatal("expected reload scheduled on 404")
+	}
+	waitForLoadError(t, eng)
+	if fake404.invalidated {
+		t.Fatal("404 must not invalidate Monochrome session")
+	}
+	fake404.mu.Lock()
+	n404 := len(fake404.attempts)
+	fake404.mu.Unlock()
+	if n404 != 0 {
+		t.Fatalf("expected no Monochrome retry after 404, got attempts=%v", fake404.attempts)
 	}
 }

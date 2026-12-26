@@ -240,6 +240,22 @@ func (sb *StreamBuffer) Err() error {
 	return sb.err
 }
 
+// Size returns the known total byte length of the stream without seeking, or 0 if unknown.
+func (sb *StreamBuffer) Size() int64 {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	if sb.done {
+		return sb.written
+	}
+	if sb.expectedSize > 0 {
+		if sb.written > sb.expectedSize {
+			return sb.written
+		}
+		return sb.expectedSize
+	}
+	return 0
+}
+
 // Close cancels reading, unblocks waiters, closes and removes the backing temp file.
 func (sb *StreamBuffer) Close() error {
 	sb.mu.Lock()

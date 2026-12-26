@@ -312,10 +312,17 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 				},
 			}).Style(s.Width(s.Fill))
 
-			ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.MinHeight(22), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
 				ui.Text(func() string {
 					return domain.FormatDuration(int(st.PositionSec.Get()))
-				}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)))
+				}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Width(48), s.TextAlign(s.Start), s.NoShrink(true))
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Justify(s.Center), s.Align(s.Center)).Children(func() {
+					components.AudioQualityBadge(st, components.AudioQualityBadgeOptions{
+						Compact: false,
+						OnDark:  true,
+						Label:   "Full View Audio Quality",
+					})
+				})
 				ui.Text(func() string {
 					dur := int(st.DurationSec.Get())
 					pos := int(st.PositionSec.Get())
@@ -324,7 +331,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context) {
 					}
 					rem := max(dur-pos, 0)
 					return "-" + domain.FormatDuration(rem)
-				}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)))
+				}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Width(48), s.TextAlign(s.End), s.NoShrink(true))
 			})
 		})
 

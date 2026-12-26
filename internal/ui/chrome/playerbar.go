@@ -379,26 +379,35 @@ func PlayerBar(st *state.Store) ui.Element {
 													}))
 												})
 
-												moreBtn := ui.ButtonBase().
-													Style(
-														s.Width(28),
-														s.Height(28),
-														s.NoShrink(true),
-														s.Cursor(s.CursorDefault),
-														s.Disabled(s.Opacity(0.38)),
-														theme.PlayerIconMotion,
-													).
-													Label("More Options").
-													Tooltip("More Options").
-													Disabled(func() bool { return st.CurrentTrack.Get() == nil }).
-													Children(func() {
-														ui.Icon(icons.MoreHoriz).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Text))
+												ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+													components.AudioQualityBadge(st, components.AudioQualityBadgeOptions{
+														Compact: true,
+														OnDark:  false,
+														Label:   "Audio Quality",
+														Visible: func() bool { return centerDetailsWidth.Get() >= 260 },
 													})
-												components.AttachMenuButton(st, moreBtn, mygo.PlacementTopEnd, 8, func() []components.MenuEntry {
-													if tr := st.CurrentTrack.Peek(); tr != nil {
-														return components.NowPlayingMenuEntries(st, *tr, c)
-													}
-													return nil
+
+													moreBtn := ui.ButtonBase().
+														Style(
+															s.Width(28),
+															s.Height(28),
+															s.NoShrink(true),
+															s.Cursor(s.CursorDefault),
+															s.Disabled(s.Opacity(0.38)),
+															theme.PlayerIconMotion,
+														).
+														Label("More Options").
+														Tooltip("More Options").
+														Disabled(func() bool { return st.CurrentTrack.Get() == nil }).
+														Children(func() {
+															ui.Icon(icons.MoreHoriz).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.Text))
+														})
+													components.AttachMenuButton(st, moreBtn, mygo.PlacementTopEnd, 8, func() []components.MenuEntry {
+														if tr := st.CurrentTrack.Peek(); tr != nil {
+															return components.NowPlayingMenuEntries(st, *tr, c)
+														}
+														return nil
+													})
 												})
 											})
 

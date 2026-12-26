@@ -56,23 +56,32 @@ func isTerminalHTTPStatus(err error) bool {
 		se.StatusCode == http.StatusGone
 }
 
+// streamResponseMeta captures format and routing headers from the initial media response.
+type streamResponseMeta struct {
+	ContentType string
+	Source      string
+	BitrateKbps int
+}
+
 // RangeReader provides random-access chunked HTTP reading over a YouTube direct stream URL.
 // If the server ignores Range on chunk 0 and replies 200 OK, it falls back seamlessly to StreamBuffer.
 type RangeReader struct {
-	ctx          context.Context
-	cancel       context.CancelFunc
-	noRedirHC    *http.Client
-	baseURL      string
-	headers      map[string]string
-	chunkSize    int64
-	totalSize    int64
-	allowURL     func(string) bool
-	wakePrefetch chan struct{}
+	ctx           context.Context
+	cancel        context.CancelFunc
+	noRedirHC     *http.Client
+	baseURL       string
+	headers       map[string]string
+	chunkSize     int64
+	totalSize     int64
+	allowURL      func(string) bool
+	allowRedirect func(string) bool
+	wakePrefetch  chan struct{}
 
 	fallback *StreamBuffer
 
 	mu        sync.Mutex
 	cond      *sync.Cond
+	respMeta  streamResponseMeta
 	cdnURL    string
 	file      *os.File
 	filePath  string
@@ -99,6 +108,19 @@ func newRangeReaderWithPolicy(
 	stream *extraction.ExtractedStream,
 	allowURL func(string) bool,
 ) (*RangeReader, error) {
+	return newRangeReaderWithPolicies(parentCtx, hc, stream, allowURL, allowURL)
+}
+
+func newRangeReaderWithPolicies(
+	parentCtx context.Context,
+	hc *http.Client,
+	stream *extraction.ExtractedStream,
+	allowURL func(string) bool,
+	allowRedirect func(string) bool,
+) (*RangeReader, error) {
+	if allowRedirect == nil {
+		allowRedirect = allowURL
+	}
 	if stream == nil || strings.TrimSpace(stream.AudioURL) == "" {
 		return nil, errors.New("player: empty stream URL")
 	}
@@ -129,20 +151,21 @@ func newRangeReaderWithPolicy(
 
 	ctx, cancel := context.WithCancel(parentCtx)
 	rr := &RangeReader{
-		ctx:          ctx,
-		cancel:       cancel,
-		noRedirHC:    noRedir,
-		baseURL:      stream.AudioURL,
-		headers:      cloneHeaders(stream.Headers),
-		chunkSize:    chunkSize,
-		totalSize:    expected,
-		allowURL:     allowURL,
-		wakePrefetch: make(chan struct{}, 1),
-		haveChunk:    make(map[int64]int),
-		hotChunks:    make(map[int64]*list.Element),
-		hotOrder:     list.New(),
-		inFlight:     make(map[int64]chan struct{}),
-		prefetch:     1,
+		ctx:           ctx,
+		cancel:        cancel,
+		noRedirHC:     noRedir,
+		baseURL:       stream.AudioURL,
+		headers:       cloneHeaders(stream.Headers),
+		chunkSize:     chunkSize,
+		totalSize:     expected,
+		allowURL:      allowURL,
+		allowRedirect: allowRedirect,
+		wakePrefetch:  make(chan struct{}, 1),
+		haveChunk:     make(map[int64]int),
+		hotChunks:     make(map[int64]*list.Element),
+		hotOrder:      list.New(),
+		inFlight:      make(map[int64]chan struct{}),
+		prefetch:      1,
 	}
 	rr.cond = sync.NewCond(&rr.mu)
 	if dir := cache.DefaultDir("streams"); dir != "" {
@@ -173,6 +196,7 @@ func newRangeReaderWithPolicy(
 	if resp.StatusCode == http.StatusOK {
 		// Server ignored Range header; stream sequentially through StreamBuffer without the chunk timeout.
 		timer.Stop()
+		rr.setResponseMeta(resp.Header)
 		rr.cleanupTempFile()
 		size := resp.ContentLength
 		if size <= 0 {
@@ -193,6 +217,7 @@ func newRangeReaderWithPolicy(
 		cancel()
 		return nil, err
 	}
+	rr.setResponseMeta(resp.Header)
 	if resolvedURL != "" && resolvedURL != rr.baseURL {
 		rr.cdnURL = resolvedURL
 	}
@@ -244,6 +269,38 @@ func (rr *RangeReader) Err() error {
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
 	return rr.lastErr
+}
+
+// Size returns the known total byte length of the stream without seeking, or 0 if unknown.
+func (rr *RangeReader) Size() int64 {
+	if rr.fallback != nil {
+		return rr.fallback.Size()
+	}
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	return rr.totalSize
+}
+
+// ResponseMeta returns captured response headers from the initial media fetch.
+func (rr *RangeReader) ResponseMeta() streamResponseMeta {
+	rr.mu.Lock()
+	defer rr.mu.Unlock()
+	return rr.respMeta
+}
+
+func (rr *RangeReader) setResponseMeta(h http.Header) {
+	meta := streamResponseMeta{
+		ContentType: strings.TrimSpace(h.Get("Content-Type")),
+		Source:      strings.TrimSpace(h.Get("X-Source")),
+	}
+	if raw := strings.TrimSpace(h.Get("X-Bitrate")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			meta.BitrateKbps = v
+		}
+	}
+	rr.mu.Lock()
+	rr.respMeta = meta
+	rr.mu.Unlock()
 }
 
 func (rr *RangeReader) wake() {
@@ -665,8 +722,12 @@ func (rr *RangeReader) doGet(ctx context.Context, start, end int64, useCachedCDN
 	}
 	rr.mu.Unlock()
 
-	for range maxMediaRedirects {
-		if rr.allowURL != nil && !rr.allowURL(cur) {
+	for hop := range maxMediaRedirects {
+		check := rr.allowURL
+		if (hop > 0 || usedCDN) && rr.allowRedirect != nil {
+			check = rr.allowRedirect
+		}
+		if check != nil && !check(cur) {
 			return nil, "", usedCDN, errors.New("player: disallowed media URL")
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur, nil)
