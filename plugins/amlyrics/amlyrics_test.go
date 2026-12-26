@@ -913,38 +913,51 @@ func TestMountedLyricsScrollActiveLineIntoPosition(t *testing.T) {
 			EndMs:   int64(i+1) * 1000,
 		}
 	}
-	state := ui.NewSignalFunc(State{
-		VideoID: "mounted-scroll",
-		Sources: []*SourceResult{{
-			Provider:     "test",
-			IsLineSynced: true,
-			Lines:        lines,
-		}},
-		ActiveIndex: 0,
-	}, nil)
-	view := func() {
-		ui.Box().Style(s.Width(360), s.Height(viewportH)).Children(func() {
-			View(ViewOptions{
-				State:       state.Get,
-				PositionSec: func() float64 { return 9.5 },
-				Playing:     func() bool { return false },
-				NoBlur:      true,
-			})
-		})
-	}
-	tt := ui.NewTesterWith(view, 360, viewportH, ui.TesterOptions{ReduceMotion: true})
-	for range 4 {
-		tt.Advance(time.Millisecond)
-	}
+	for _, tc := range []struct {
+		name      string
+		activeIdx int
+		position  float64
+	}{
+		{name: "first", activeIdx: 0, position: 0.5},
+		{name: "last", activeIdx: 9, position: 9.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := ui.NewSignalFunc(State{
+				VideoID: "mounted-scroll",
+				Sources: []*SourceResult{{
+					Provider:     "test",
+					IsLineSynced: true,
+					Lines:        lines,
+				}},
+				ActiveIndex: tc.activeIdx,
+			}, nil)
+			view := func() {
+				ui.Box().Style(s.Width(360), s.Height(viewportH)).Children(func() {
+					View(ViewOptions{
+						State:       state.Get,
+						PositionSec: func() float64 { return tc.position },
+						Playing:     func() bool { return false },
+						NoBlur:      true,
+					})
+				})
+			}
+			tt := ui.NewTesterWith(view, 360, viewportH, ui.TesterOptions{ReduceMotion: true})
+			for range 4 {
+				tt.Advance(time.Millisecond)
+			}
 
-	active, ok := tt.Find("Mounted line 9")
-	if !ok {
-		t.Fatal("active lyric line was not mounted")
-	}
-	wantY := viewportH * 0.34
-	delta := active.Center().Y - wantY
-	if delta < -12 || delta > 12 {
-		t.Fatalf("active line center = %.1f, want near %.1f (delta %.1f)", active.Center().Y, wantY, delta)
+			active, ok := tt.Find(fmt.Sprintf("Mounted line %d", tc.activeIdx))
+			if !ok {
+				t.Fatalf("active lyric line %d was not mounted", tc.activeIdx)
+			}
+			centerY := active.Center().Y
+			if tc.activeIdx == 0 && centerY > 150 {
+				t.Fatalf("first active line center = %.1f, want near top instead of centered", centerY)
+			}
+			if tc.activeIdx == len(lines)-1 && centerY < viewportH-150 {
+				t.Fatalf("last active line center = %.1f, want near bottom instead of centered", centerY)
+			}
+		})
 	}
 }
 

@@ -760,10 +760,12 @@ func View(opts ViewOptions) ui.Element {
 	if bottomPad <= 0 {
 		bottomPad = opts.BottomPad
 	}
-	if opts.Compact {
-		bottomPad = max(bottomPad, 140)
-	} else {
-		bottomPad = max(bottomPad, 220)
+	if bottomPad <= 0 {
+		if opts.Compact {
+			bottomPad = 32
+		} else {
+			bottomPad = 48
+		}
 	}
 	if opts.TopMargin > 0 {
 		topPad = opts.TopMargin
@@ -853,18 +855,16 @@ func View(opts ViewOptions) ui.Element {
 			s.Width(s.Fill),
 		)
 
-	viewportSize := root.Size()
 	scrollRatio := float32(0.34)
 	if opts.Compact {
 		scrollRatio = 0.38
 	}
-	var paddedViewportHeight float32
 	scrollToLine := func(idx int, reduceMotion bool) bool {
 		if idx < 0 || userScrolling.Peek() {
 			return false
 		}
 		viewport := root.Bounds()
-		if viewport.H <= 0 || paddedViewportHeight != viewport.H {
+		if viewport.H <= 0 {
 			return false
 		}
 		lineHeightsMu.Lock()
@@ -1031,18 +1031,7 @@ func View(opts ViewOptions) ui.Element {
 
 				ui.Column().Style(
 					s.Width(s.Fill),
-					s.Dynamic(func() s.Attr {
-						height := viewportSize.Get().Height
-						if height > 0 {
-							paddedViewportHeight = height
-						}
-						return s.Margin(
-							max(topPad, height*scrollRatio),
-							0,
-							max(bottomPad, height*(1-scrollRatio)),
-							0,
-						)
-					}),
+					s.Margin(topPad, 0, bottomPad, 0),
 					s.Padding(0, sidePad),
 					s.Gap(lineGap),
 					s.Position(s.Relative),
