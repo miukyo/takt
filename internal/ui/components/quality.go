@@ -148,7 +148,7 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 
 		btn.Children(func() {
 			ui.Show(func() bool {
-				return opts.Compact || st.AudioQuality.Get().Lossless || canUpgrade()
+				return opts.Compact || st.AudioQuality.Get().Lossless || (opts.Compact && canUpgrade())
 			}, func() {
 				ui.Icon(assets.AppleLosslessIcon).Style(
 					s.Width(17),
