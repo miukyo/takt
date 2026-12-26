@@ -13,6 +13,8 @@ import (
 
 const challengeURL = "https://monochrome.st/challenge"
 
+const hiddenChallengeTimeout = 10 * time.Second
+
 const challengePreload = `(function() {
   if (window.__taktLosslessHooked) return;
   window.__taktLosslessHooked = true;
@@ -103,7 +105,25 @@ func OpenChallenge(
 	onStatus func(string),
 	onDone func(token string, canceled bool, err error),
 ) func() {
-	ctx, cancelCtx := context.WithTimeout(context.Background(), 2*time.Minute)
+	return openChallenge(parent, onStatus, onDone, false, 2*time.Minute)
+}
+
+func OpenChallengeHidden(
+	parent *mygo.Window,
+	onStatus func(string),
+	onDone func(token string, canceled bool, err error),
+) func() {
+	return openChallenge(parent, onStatus, onDone, true, hiddenChallengeTimeout)
+}
+
+func openChallenge(
+	parent *mygo.Window,
+	onStatus func(string),
+	onDone func(token string, canceled bool, err error),
+	hidden bool,
+	timeout time.Duration,
+) func() {
+	ctx, cancelCtx := context.WithTimeout(context.Background(), timeout)
 	sess := mygo.NewEphemeralSession()
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Verify lossless playback",
@@ -112,6 +132,8 @@ func OpenChallenge(
 		Height:          210,
 		MinWidth:        340,
 		MinHeight:       170,
+		Hidden:          hidden,
+		SkipTaskbar:     hidden,
 		Parent:          parent,
 		BackgroundColor: "light-dark(#ffffff, #141416)",
 		Page: mygo.PageOptions{

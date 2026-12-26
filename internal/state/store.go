@@ -135,6 +135,9 @@ type Store struct {
 	losslessClient      *lossless.Client
 	losslessLoginFn     func(*mygo.Window, func(string), func(string, bool, error)) func()
 	losslessLoginCancel func()
+	losslessAutoLoginFn func(*mygo.Window, func(string), func(string, bool, error)) func()
+	losslessAutoCancel  func()
+	losslessAutoTried   bool
 	openExternalFn      func(string) error
 
 	// Authentication / Account
@@ -354,15 +357,16 @@ func NewStore(
 		amLyricsFetcher:  amlyrics.NewFetcher(amlyrics.FetcherConfig{CacheDir: cache.DefaultDir("lyrics"), ProviderOrder: initial.LyricsProviderOrder}),
 		lyricsSources:    sanitizeLyricsSources(initial.LyricsSources),
 
-		integCfg:         defaultInteg,
-		spotifyClient:     &spotify.Client{},
-		spotifyMatchCache: spotify.NewMatchCache(cache.DefaultDir("spotify-matches")),
-		spotifyHarvestFn:  spotify.HarvestSpotifyToken,
-		spotifyLoginFn:   spotify.OpenSpotifyLogin,
-		spotifyCookieFn:  auth.ReadBrowserSpotifyCookie,
-		losslessClient:   lossless.NewClient(nil),
-		losslessLoginFn:  lossless.OpenChallenge,
-		openExternalFn:   mygo.Shell.OpenExternal,
+		integCfg:            defaultInteg,
+		spotifyClient:       &spotify.Client{},
+		spotifyMatchCache:   spotify.NewMatchCache(cache.DefaultDir("spotify-matches")),
+		spotifyHarvestFn:    spotify.HarvestSpotifyToken,
+		spotifyLoginFn:      spotify.OpenSpotifyLogin,
+		spotifyCookieFn:     auth.ReadBrowserSpotifyCookie,
+		losslessClient:      lossless.NewClient(nil),
+		losslessLoginFn:     lossless.OpenChallenge,
+		losslessAutoLoginFn: lossless.OpenChallengeHidden,
+		openExternalFn:      mygo.Shell.OpenExternal,
 
 		webViewLoginFn:    auth.OpenWebViewLogin,
 		browserDiscoverFn: auth.DiscoverBrowserProfiles,

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"takt/internal/cache"
@@ -124,13 +125,19 @@ func (s *Store) CloseIntegrations() {
 		s.spotifyLoginCancel()
 		s.spotifyLoginCancel = nil
 	}
-	if s.losslessLoginCancel != nil {
-		s.losslessLoginCancel()
-		s.losslessLoginCancel = nil
-	}
+	losslessCancel := s.losslessLoginCancel
+	s.losslessLoginCancel = nil
+	losslessAutoCancel := s.losslessAutoCancel
+	s.losslessAutoCancel = nil
 	rpc := s.discordRPC
 	s.discordRPC = nil
 	s.integMu.Unlock()
+	if losslessCancel != nil {
+		losslessCancel()
+	}
+	if losslessAutoCancel != nil {
+		losslessAutoCancel()
+	}
 	if rpc != nil {
 		rpc.Close()
 	}
@@ -648,15 +655,23 @@ func (s *Store) DisconnectListenBrainz() {
 
 func (s *Store) ConnectLossless() {
 	s.integMu.Lock()
-	if s.losslessLoginCancel != nil {
-		s.losslessLoginCancel()
-	}
+	previousCancel := s.losslessLoginCancel
+	s.losslessLoginCancel = nil
+	autoCancel := s.losslessAutoCancel
+	s.losslessAutoCancel = nil
 	loginFn := s.losslessLoginFn
 	s.integMu.Unlock()
+	if previousCancel != nil {
+		previousCancel()
+	}
+	if autoCancel != nil {
+		autoCancel()
+	}
 	if loginFn == nil {
 		return
 	}
 	s.IntegrationsErr.Set("")
+	s.LosslessStatus.Set("")
 	s.IntegrationsBusy.Set(true)
 	s.IntegrationsStatus.Set("Opening browser check for lossless playback.")
 
@@ -712,7 +727,96 @@ func (s *Store) ConnectLossless() {
 	s.integMu.Unlock()
 }
 
+// TryAutoConnectLossless quietly attempts a short Monochrome browser check once per app launch.
+func (s *Store) TryAutoConnectLossless() {
+	s.integMu.Lock()
+	client := s.losslessClient
+	if client == nil || client.HasSession() || s.losslessAutoTried {
+		s.integMu.Unlock()
+		return
+	}
+	loginFn := s.losslessAutoLoginFn
+	if loginFn == nil {
+		s.integMu.Unlock()
+		return
+	}
+	s.losslessAutoTried = true
+	s.integMu.Unlock()
+
+	ctx, cancelCtx := context.WithTimeout(context.Background(), 10*time.Second)
+	var challengeMu sync.Mutex
+	var cancelChallenge func()
+	cancelAuto := func() {
+		cancelCtx()
+		challengeMu.Lock()
+		cancel := cancelChallenge
+		challengeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+	}
+	s.integMu.Lock()
+	s.losslessAutoCancel = cancelAuto
+	s.integMu.Unlock()
+	s.Post(func() { s.LosslessStatus.Set("Checking Monochrome access…") })
+
+	var finished sync.Once
+	finish := func(status string) {
+		finished.Do(func() {
+			cancelCtx()
+			s.integMu.Lock()
+			s.losslessAutoCancel = nil
+			s.integMu.Unlock()
+			if status != "" {
+				s.Post(func() { s.LosslessStatus.Set(status) })
+			}
+		})
+	}
+	cancel := loginFn(s.Window(), func(string) {}, func(token string, canceled bool, err error) {
+		if canceled || ctx.Err() == context.Canceled {
+			finish("")
+			return
+		}
+		if err != nil {
+			finish("Automatic Monochrome check failed: " + err.Error() + ". Connect manually in Settings.")
+			return
+		}
+		if strings.TrimSpace(token) == "" {
+			finish("Automatic Monochrome check returned no session. Connect manually in Settings.")
+			return
+		}
+		if ctx.Err() != nil {
+			finish("Automatic Monochrome check timed out. Connect manually in Settings.")
+			return
+		}
+		session, err := client.CreateSession(ctx, token)
+		if err != nil {
+			if ctx.Err() == context.Canceled {
+				finish("")
+				return
+			}
+			finish("Could not create a Monochrome session: " + err.Error() + ". Connect manually in Settings.")
+			return
+		}
+		if err := s.saveLosslessSessionWithToast(session, false); err != nil {
+			finish("Could not save the Monochrome session: " + err.Error() + ". Connect manually in Settings.")
+			return
+		}
+		finish("")
+	})
+	challengeMu.Lock()
+	cancelChallenge = cancel
+	challengeMu.Unlock()
+	if ctx.Err() != nil && cancel != nil {
+		cancel()
+	}
+}
+
 func (s *Store) saveLosslessSession(session lossless.Session) {
+	_ = s.saveLosslessSessionWithToast(session, true)
+}
+
+func (s *Store) saveLosslessSessionWithToast(session lossless.Session, showToast bool) error {
 	s.integMu.Lock()
 	cfg := s.integCfg
 	s.integMu.Unlock()
@@ -724,15 +828,22 @@ func (s *Store) saveLosslessSession(session lossless.Session) {
 	err := s.saveIntegrationsData(cfg)
 	s.Post(func() {
 		s.syncIntegrationSignals(cfg)
-		s.IntegrationsBusy.Set(false)
+		if showToast {
+			s.IntegrationsBusy.Set(false)
+		}
 		if err != nil {
-			s.IntegrationsStatus.Set("")
+			if showToast {
+				s.IntegrationsStatus.Set("")
+			}
 			s.IntegrationsErr.Set(err.Error())
 			return
 		}
 		s.IntegrationsStatus.Set("Lossless playback connected. FLAC is tried before YouTube Music.")
-		s.Toast("Lossless playback enabled")
+		if showToast {
+			s.Toast("Lossless playback enabled")
+		}
 	})
+	return err
 }
 
 func (s *Store) DisconnectLossless() {

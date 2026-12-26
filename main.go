@@ -72,6 +72,7 @@ func main() {
 			Content:         ui.View(appui.AppView(st)),
 		})
 		st.SetWindow(win)
+		st.TryAutoConnectLossless()
 		st.LoadInitial()
 	})
 

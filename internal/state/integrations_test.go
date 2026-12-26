@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
+
 	"takt/internal/auth"
 	"takt/internal/domain"
 	"takt/internal/integrations"
@@ -284,6 +286,48 @@ func TestLosslessConfigRestoreToggleAndSessionPersistence(t *testing.T) {
 	}
 	if loaded.Lossless.Enabled || loaded.Lossless.Session != "" || loaded.Lossless.Expires != 0 {
 		t.Fatalf("lossless config not cleared: %+v", loaded.Lossless)
+	}
+}
+
+func TestTryAutoConnectLosslessFallsBackToManualSettings(t *testing.T) {
+	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	defer st.CloseIntegrations()
+	st.SetPoster(func(fn func()) { fn() }, func(string) {})
+
+	called := false
+	st.losslessAutoLoginFn = func(_ *mygo.Window, _ func(string), done func(string, bool, error)) func() {
+		called = true
+		done("", false, context.DeadlineExceeded)
+		return nil
+	}
+
+	st.TryAutoConnectLossless()
+
+	if !called {
+		t.Fatal("expected automatic Monochrome check to start without a valid session")
+	}
+	if got := st.LosslessStatus.Peek(); !strings.Contains(got, "Connect manually in Settings") {
+		t.Fatalf("lossless status = %q, want manual Settings guidance", got)
+	}
+	if st.IntegrationsBusy.Peek() {
+		t.Fatal("automatic connection attempt must not block other integrations")
+	}
+}
+
+func TestTryAutoConnectLosslessSkipsValidSession(t *testing.T) {
+	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	defer st.CloseIntegrations()
+	st.losslessClient.Configure(false, "valid-session", time.Now().Add(time.Hour))
+	called := false
+	st.losslessAutoLoginFn = func(_ *mygo.Window, _ func(string), _ func(string, bool, error)) func() {
+		called = true
+		return nil
+	}
+
+	st.TryAutoConnectLossless()
+
+	if called {
+		t.Fatal("automatic check should be skipped when a valid session exists")
 	}
 }
 
