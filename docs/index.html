@@ -1,0 +1,975 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#131317" />
+  <title>Takt — Native desktop YouTube Music client</title>
+  <meta name="description" content="A native desktop YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, and Linux." />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Takt" />
+  <meta property="og:title" content="Takt — Native desktop YouTube Music client" />
+  <meta property="og:description" content="A native desktop YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, and Linux." />
+  <meta property="og:image" content="https://raw.githubusercontent.com/miukyo/takt/master/.github/banner.png" />
+  <meta property="og:image:alt" content="Takt, a native desktop YouTube Music client" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Takt — Native desktop YouTube Music client" />
+  <meta name="twitter:description" content="A native desktop YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, and Linux." />
+  <meta name="twitter:image" content="https://raw.githubusercontent.com/miukyo/takt/master/.github/banner.png" />
+  <meta name="twitter:image:alt" content="Takt, a native desktop YouTube Music client" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23c81e3e'/%3E%3Crect x='16' y='36' width='12' height='12' fill='%23ffffff'/%3E%3Cpath d='M28 16h20v8H36v12h-8z' fill='%23ffffff'/%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg-top: #1e1e23;
+      --bg-mid: #131317;
+      --bg-bot: #08080a;
+      --surface: #18181d;
+      --surface-hover: #222229;
+      --border: rgba(255, 255, 255, 0.10);
+      --border-strong: rgba(255, 255, 255, 0.14);
+      --text: rgba(255, 255, 255, 0.96);
+      --text-secondary: rgba(255, 255, 255, 0.68);
+      --text-muted: rgba(255, 255, 255, 0.48);
+      --accent: #d92649;
+      --accent-link: #ff5c77;
+      --btn-bg: #f4f4f6;
+      --btn-hover: #ffffff;
+      --btn-fg: #0c0c0f;
+      --radius-panel: 16px;
+      --radius-control: 12px;
+      --radius-row: 8px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --font: "Inter Tight", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      background-color: var(--bg-bot);
+      color: var(--text);
+      font-family: var(--font);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
+      margin: 0;
+      color: var(--text);
+      background-color: var(--bg-bot);
+      background-image: radial-gradient(1100px 540px at 50% 0%, var(--bg-top) 0%, var(--bg-mid) 48%, var(--bg-bot) 100%);
+      background-repeat: no-repeat;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      background: none;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-link);
+      outline-offset: 2px;
+    }
+
+    .page {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 40px 32px 32px;
+    }
+
+    /* Banner header */
+    .header {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+    }
+
+    .brand {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .logo-link {
+      display: inline-flex;
+      align-items: center;
+      width: fit-content;
+    }
+
+    .logo {
+      display: block;
+      height: 36px;
+      width: auto;
+    }
+
+    .logo-fallback {
+      display: none;
+      font-size: 36px;
+      font-weight: 600;
+      letter-spacing: -0.04em;
+      line-height: 1;
+      color: var(--text);
+    }
+
+    .logo-fallback.is-visible {
+      display: inline-block;
+    }
+
+    .tagline {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 400;
+      line-height: 1.3;
+      color: var(--text-secondary);
+    }
+
+    .specs {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 8px;
+      padding-bottom: 2px;
+      flex-shrink: 0;
+    }
+
+    .spec-strip {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .accent-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .spec-sep {
+      width: 1px;
+      height: 12px;
+      background: rgba(255, 255, 255, 0.22);
+      flex-shrink: 0;
+    }
+
+    .platforms-line {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 400;
+      color: var(--text-muted);
+    }
+
+    /* Download bar */
+    .downloads {
+      margin-top: 28px;
+    }
+
+    .cta-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    .btn-primary,
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      height: 44px;
+      padding: 0 20px;
+      border-radius: var(--radius-control);
+      font-size: 14px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease), transform 120ms var(--ease);
+    }
+
+    .btn-primary {
+      background: var(--btn-bg);
+      color: var(--btn-fg);
+    }
+
+    .btn-primary:hover {
+      background: var(--btn-hover);
+    }
+
+    .btn-primary:active,
+    .btn-secondary:active {
+      transform: scale(0.985);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary .chevron {
+      width: 14px;
+      height: 14px;
+      color: var(--text-muted);
+      transition: transform 180ms var(--ease);
+    }
+
+    .btn-secondary[aria-expanded="true"] .chevron {
+      transform: rotate(180deg);
+    }
+
+    .icon-16 {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      display: block;
+    }
+
+    .link-quiet {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 44px;
+      padding: 0 12px;
+      border-radius: var(--radius-control);
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      transition: color 160ms var(--ease);
+    }
+
+    .link-quiet:hover {
+      color: var(--text);
+    }
+
+    .dl-meta {
+      margin: 12px 0 0;
+      font-size: 13px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      min-height: 20px;
+    }
+
+    /* Expandable all platforms drawer */
+    .downloads-panel {
+      margin-top: 16px;
+      padding: 20px;
+      border-radius: var(--radius-panel);
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+
+    .downloads-panel[hidden] {
+      display: none;
+    }
+
+    .dl-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+    }
+
+    .dl-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .dl-col-head {
+      margin: 0 0 8px;
+      padding: 0 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .dl-col-note {
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--text-muted);
+    }
+
+    .dl-item {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 12px;
+      height: 36px;
+      padding: 0 8px;
+      border-radius: var(--radius-row);
+      font-size: 13px;
+      color: var(--text-secondary);
+      transition: background-color 140ms var(--ease), color 140ms var(--ease);
+    }
+
+    .dl-item:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+    }
+
+    .dl-item.is-detected {
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+    }
+
+    .dl-name {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .dl-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .dl-fmt {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .dl-size {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      min-width: 52px;
+      white-space: nowrap;
+    }
+
+    .dl-panel-foot {
+      margin-top: 16px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .dl-panel-links {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .dl-panel-links a {
+      color: var(--text-secondary);
+      transition: color 140ms var(--ease);
+    }
+
+    .dl-panel-links a:hover {
+      color: var(--accent-link);
+    }
+
+    /* Banner window composition showcase */
+    .showcase {
+      margin-top: 28px;
+    }
+
+    .banner-stage {
+      width: 100%;
+      aspect-ratio: 2400 / 986;
+      overflow: hidden;
+      -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 3%, #000 98.5%, transparent 100%), linear-gradient(to right, transparent 0%, #000 2.5%, #000 97.5%, transparent 100%);
+      -webkit-mask-composite: source-in;
+      mask-image: linear-gradient(to bottom, transparent 0%, #000 3%, #000 98.5%, transparent 100%), linear-gradient(to right, transparent 0%, #000 2.5%, #000 97.5%, transparent 100%);
+      mask-composite: intersect;
+    }
+
+    .banner-art {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center bottom;
+    }
+
+    /* Footer */
+    .footer {
+      margin-top: 32px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px 24px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .footer-right {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 16px;
+    }
+
+    .footer-links {
+      display: inline-flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .footer a {
+      color: var(--text-secondary);
+      transition: color 140ms var(--ease);
+    }
+
+    .footer a:hover {
+      color: var(--text);
+    }
+
+    .foot-dot {
+      color: rgba(255, 255, 255, 0.24);
+    }
+
+    @media (max-width: 960px) {
+      .header {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 16px;
+      }
+
+      .specs {
+        align-items: flex-start;
+      }
+
+      .dl-grid {
+        grid-template-columns: 1fr;
+        gap: 20px;
+      }
+    }
+
+    @media (max-width: 759px) {
+      .page {
+        padding: 24px 20px 28px;
+      }
+
+      .logo {
+        height: 28px;
+      }
+
+      .logo-fallback {
+        font-size: 28px;
+      }
+
+      .tagline {
+        font-size: 16px;
+      }
+
+      .spec-strip {
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 12px;
+        white-space: normal;
+      }
+
+      .spec-sep {
+        height: 10px;
+      }
+
+      .downloads {
+        margin-top: 24px;
+      }
+
+      .cta-row {
+        gap: 8px;
+      }
+
+      .btn-primary,
+      .btn-secondary {
+        flex: 1 1 auto;
+        padding: 0 16px;
+      }
+
+      .link-quiet {
+        padding: 0 8px;
+      }
+
+      .showcase {
+        margin-top: 24px;
+        margin-left: -12px;
+        margin-right: -12px;
+      }
+
+      .footer {
+        margin-top: 24px;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+      }
+
+      .footer-right {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+      }
+
+      .foot-dot--disclaimer {
+        display: none;
+      }
+    }
+
+    @media (max-width: 359px) {
+      .spec-sep {
+        display: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <header class="header">
+      <div class="brand">
+        <a class="logo-link" href="https://github.com/miukyo/takt" aria-label="Takt on GitHub">
+          <img
+            class="logo"
+            src="https://raw.githubusercontent.com/miukyo/takt/master/.github/logo.png"
+            alt="Takt."
+            height="36"
+            onerror="this.style.display='none';this.nextElementSibling.classList.add('is-visible');"
+          />
+          <span class="logo-fallback" aria-hidden="true">Takt.</span>
+        </a>
+        <p class="tagline">Native desktop YouTube Music client</p>
+      </div>
+      <div class="specs" aria-label="Key capabilities">
+        <div class="spec-strip">
+          <span class="accent-dot" aria-hidden="true"></span>
+          <span>Pure Go</span>
+          <span class="spec-sep" aria-hidden="true"></span>
+          <span>Lossless FLAC</span>
+          <span class="spec-sep" aria-hidden="true"></span>
+          <span>Synced Lyrics</span>
+          <span class="spec-sep" aria-hidden="true"></span>
+          <span>Dynamic EQ</span>
+        </div>
+        <p class="platforms-line">Windows · macOS · Linux</p>
+      </div>
+    </header>
+
+    <main>
+      <section class="downloads" aria-label="Download Takt">
+        <div class="cta-row">
+          <a id="primary-dl" class="btn-primary" href="https://github.com/miukyo/takt/releases/latest">
+            <span id="primary-icon" aria-hidden="true">
+              <svg class="icon-16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 2.5v7.75" />
+                <path d="M4.75 7.25 8 10.5l3.25-3.25" />
+                <path d="M2.5 13h11" />
+              </svg>
+            </span>
+            <span id="primary-label">Download latest release</span>
+          </a>
+
+          <button id="toggle-all" class="btn-secondary" type="button" aria-expanded="false" aria-controls="downloads-panel">
+            <span>All platforms</span>
+            <svg class="chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m4 6 4 4 4-4" />
+            </svg>
+          </button>
+
+          <a class="link-quiet" href="https://github.com/miukyo/takt">
+            <svg class="icon-16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M8 1.3a6.7 6.7 0 0 0-2.12 13.06c.34.06.46-.14.46-.32v-1.25c-1.87.4-2.26-.8-2.26-.8-.3-.78-.75-.98-.75-.98-.61-.42.05-.41.05-.41.68.05 1.03.7 1.03.7.6 1.02 1.57.73 1.96.56.06-.44.23-.73.42-.9-1.49-.17-3.06-.75-3.06-3.32 0-.73.26-1.33.7-1.8-.07-.17-.3-.85.06-1.78 0 0 .56-.18 1.84.69a6.4 6.4 0 0 1 3.36 0c1.28-.87 1.84-.69 1.84-.69.36.93.13 1.61.07 1.78.43.47.69 1.07.69 1.8 0 2.58-1.57 3.15-3.07 3.31.24.21.46.62.46 1.25v1.85c0 .18.12.39.46.32A6.7 6.7 0 0 0 8 1.3Z" />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+
+        <p id="dl-meta" class="dl-meta">Loading latest release from GitHub</p>
+
+        <div id="downloads-panel" class="downloads-panel" hidden>
+          <div class="dl-grid">
+            <div class="dl-col">
+              <p class="dl-col-head"><span>Windows</span><span class="dl-col-note">Windows 10+</span></p>
+              <a class="dl-item" data-asset="windows-amd64" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">x64 installer</span>
+                <span class="dl-fmt">.exe</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="windows-arm64" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">ARM64 installer</span>
+                <span class="dl-fmt">.exe</span>
+                <span class="dl-size">—</span>
+              </a>
+            </div>
+
+            <div class="dl-col">
+              <p class="dl-col-head"><span>macOS</span><span class="dl-col-note">macOS 15+</span></p>
+              <a class="dl-item" data-asset="darwin-arm64" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">Apple Silicon</span>
+                <span class="dl-fmt">.dmg</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="darwin-amd64" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">Intel</span>
+                <span class="dl-fmt">.dmg</span>
+                <span class="dl-size">—</span>
+              </a>
+            </div>
+
+            <div class="dl-col">
+              <p class="dl-col-head"><span>Linux</span><span class="dl-col-note">.deb, .rpm, .tar.gz</span></p>
+              <a class="dl-item" data-asset="linux-amd64-deb" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">x64 Debian / Ubuntu</span>
+                <span class="dl-fmt">.deb</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="linux-arm64-deb" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">ARM64 Debian / Ubuntu</span>
+                <span class="dl-fmt">.deb</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="linux-amd64-rpm" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">x64 Fedora / RHEL</span>
+                <span class="dl-fmt">.rpm</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="linux-arm64-rpm" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">ARM64 Fedora / RHEL</span>
+                <span class="dl-fmt">.rpm</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="linux-amd64-tar" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">x64 archive</span>
+                <span class="dl-fmt">.tar.gz</span>
+                <span class="dl-size">—</span>
+              </a>
+              <a class="dl-item" data-asset="linux-arm64-tar" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">ARM64 archive</span>
+                <span class="dl-fmt">.tar.gz</span>
+                <span class="dl-size">—</span>
+              </a>
+            </div>
+          </div>
+
+          <div class="dl-panel-foot">
+            <span>macOS builds are unsigned — allow Takt in System Settings on first launch</span>
+            <div class="dl-panel-links">
+              <a id="checksums-link" href="https://github.com/miukyo/takt/releases/latest">SHA256SUMS</a>
+              <a href="https://github.com/miukyo/takt/releases">All releases</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="showcase" aria-label="Takt desktop interface preview">
+        <div class="banner-stage">
+          <img
+            class="banner-art"
+            src="https://raw.githubusercontent.com/miukyo/takt/master/.github/banner.png"
+            alt="Takt Home screen, Dynamic Equalizer, and Full View synced lyrics"
+            width="2400"
+            height="1260"
+          />
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>GPLv3 · Pure Go + MyGo</span>
+      <div class="footer-right">
+        <span class="footer-links">
+          <a href="https://github.com/miukyo/takt/releases">Releases</a>
+          <span class="foot-dot" aria-hidden="true">·</span>
+          <a href="https://github.com/miukyo/takt">Source</a>
+        </span>
+        <span class="foot-dot foot-dot--disclaimer" aria-hidden="true">·</span>
+        <span>Not affiliated with YouTube, Google, or Spotify</span>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      var REPO = "miukyo/takt";
+      var LATEST_URL = "https://github.com/" + REPO + "/releases/latest";
+      var API_URL = "https://api.github.com/repos/" + REPO + "/releases/latest";
+      var CACHE_KEY = "takt_latest_release_v1";
+      var CACHE_TTL_MS = 3 * 60 * 1000;
+
+      var ASSET_MATCHERS = {
+        "windows-amd64": /^takt-setup-.*-amd64\.exe$/i,
+        "windows-arm64": /^takt-setup-.*-arm64\.exe$/i,
+        "darwin-arm64": /^takt-.*-arm64\.dmg$/i,
+        "darwin-amd64": /^takt-.*-amd64\.dmg$/i,
+        "linux-amd64-deb": /^takt_.*_amd64\.deb$/i,
+        "linux-arm64-deb": /^takt_.*_arm64\.deb$/i,
+        "linux-amd64-rpm": /^takt-.*\.x86_64\.rpm$/i,
+        "linux-arm64-rpm": /^takt-.*\.aarch64\.rpm$/i,
+        "linux-amd64-tar": /^takt-.*-linux-amd64\.tar\.gz$/i,
+        "linux-arm64-tar": /^takt-.*-linux-arm64\.tar\.gz$/i,
+        "checksums": /^SHA256SUMS$/
+      };
+
+      var TARGET_META = {
+        "windows-amd64": { label: "Download for Windows (x64)", icon: "windows", note: "Windows\u00a010+" },
+        "windows-arm64": { label: "Download for Windows (ARM64)", icon: "windows", note: "Windows\u00a010+" },
+        "darwin-arm64": { label: "Download for macOS (Apple Silicon)", icon: "apple", note: "macOS\u00a015+ · Unsigned, allow on first launch" },
+        "darwin-amd64": { label: "Download for macOS (Intel)", icon: "apple", note: "macOS\u00a015+ · Unsigned, allow on first launch" },
+        "linux-amd64-deb": { label: "Download for Linux (x64 .deb)", icon: "linux", note: "Also available as .rpm and .tar.gz" },
+        "linux-arm64-deb": { label: "Download for Linux (ARM64 .deb)", icon: "linux", note: "Also available as .rpm and .tar.gz" }
+      };
+
+      var ICONS = {
+        windows: '<svg class="icon-16" viewBox="0 0 16 16" fill="currentColor"><path d="M2 3.1 7.3 2.4v5.1H2V3.1Zm6.2-.8L14 1.5v6H8.2V2.3ZM2 8.4h5.3v5.1L2 12.8V8.4Zm6.2 0H14v6l-5.8-.8V8.4Z"/></svg>',
+        apple: '<svg class="icon-16" viewBox="0 0 16 16" fill="currentColor"><path d="M11.6 8.4c0-1.6 1.3-2.4 1.4-2.4-.8-1.1-2-1.3-2.4-1.3-1-.1-2 .6-2.5.6-.5 0-1.3-.6-2.1-.6-1.1 0-2.1.6-2.6 1.6-1.1 2-.3 4.9.8 6.5.5.8 1.2 1.7 2 1.6.8 0 1.1-.5 2.1-.5s1.2.5 2.1.5c.9 0 1.4-.8 2-1.6.6-.9.9-1.8.9-1.8 0 0-1.7-.7-1.7-2.6ZM10 3.7c.4-.5.7-1.3.6-2-.7 0-1.5.5-2 1-.4.5-.7 1.2-.6 2 .7.1 1.5-.4 2-1Z"/></svg>',
+        linux: '<svg class="icon-16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.2 8 2l5.5 2.2v7.6L8 14l-5.5-2.2V4.2Z"/><path d="M2.5 4.2 8 6.4l5.5-2.2"/><path d="M8 6.4V14"/></svg>',
+        download: '<svg class="icon-16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.5 13h11"/></svg>'
+      };
+
+      function formatMB(bytes) {
+        if (typeof bytes !== "number" || !isFinite(bytes) || bytes <= 0) {
+          return "—";
+        }
+        return (bytes / 1048576).toFixed(1) + "\u00a0MB";
+      }
+
+      function detectMacArch() {
+        try {
+          var canvas = document.createElement("canvas");
+          var gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+          if (gl) {
+            var ext = gl.getExtension("WEBGL_debug_renderer_info");
+            if (ext) {
+              var renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "");
+              if (/apple\s*(m\d|gpu)/i.test(renderer)) {
+                return "darwin-arm64";
+              }
+              if (/intel|amd|radeon/i.test(renderer)) {
+                return "darwin-amd64";
+              }
+            }
+          }
+        } catch (err) {
+          // Ignore WebGL restrictions.
+        }
+        return "darwin-arm64";
+      }
+
+      async function detectTarget() {
+        var ua = navigator.userAgent || "";
+        var platform = navigator.platform || "";
+        var touchPoints = navigator.maxTouchPoints || 0;
+
+        if (/android|iphone|ipad|ipod/i.test(ua) || (platform === "MacIntel" && touchPoints > 1)) {
+          return null;
+        }
+
+        if (navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === "function") {
+          try {
+            var hints = await navigator.userAgentData.getHighEntropyValues(["platform", "architecture", "bitness"]);
+            var p = String(hints.platform || "").toLowerCase();
+            var arch = String(hints.architecture || "").toLowerCase();
+            var isArm = arch === "arm";
+            if (p.indexOf("win") !== -1) {
+              return isArm ? "windows-arm64" : "windows-amd64";
+            }
+            if (p.indexOf("mac") !== -1) {
+              return isArm ? "darwin-arm64" : (arch === "x86" ? "darwin-amd64" : detectMacArch());
+            }
+            if (p.indexOf("linux") !== -1) {
+              return isArm ? "linux-arm64-deb" : "linux-amd64-deb";
+            }
+          } catch (err) {
+            // Fall through to legacy UA detection.
+          }
+        }
+
+        if (/win/i.test(platform) || /windows/i.test(ua)) {
+          return /arm64|aarch64|woa64/i.test(ua) ? "windows-arm64" : "windows-amd64";
+        }
+        if (/mac/i.test(platform) || /macintosh|mac os x/i.test(ua)) {
+          return detectMacArch();
+        }
+        if (/linux/i.test(platform) || /linux/i.test(ua)) {
+          return /aarch64|arm64/i.test(ua) ? "linux-arm64-deb" : "linux-amd64-deb";
+        }
+        return null;
+      }
+
+      function readCache() {
+        try {
+          var raw = sessionStorage.getItem(CACHE_KEY);
+          if (!raw) return null;
+          var parsed = JSON.parse(raw);
+          if (!parsed || !parsed.savedAt || (Date.now() - parsed.savedAt) > CACHE_TTL_MS) {
+            return null;
+          }
+          return parsed.data;
+        } catch (err) {
+          return null;
+        }
+      }
+
+      function writeCache(data) {
+        try {
+          sessionStorage.setItem(CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data: data }));
+        } catch (err) {
+          // Ignore storage errors in sandboxed/file contexts.
+        }
+      }
+
+      async function fetchLatestRelease() {
+        var cached = readCache();
+        if (cached) return cached;
+        var res = await fetch(API_URL, { headers: { "Accept": "application/vnd.github+json" } });
+        if (!res.ok) throw new Error("GitHub API status " + res.status);
+        var data = await res.json();
+        writeCache(data);
+        return data;
+      }
+
+      function mapAssets(release) {
+        var out = {};
+        var list = release && Array.isArray(release.assets) ? release.assets : [];
+        for (var i = 0; i < list.length; i++) {
+          var a = list[i];
+          if (!a || !a.name || !a.browser_download_url) continue;
+          for (var key in ASSET_MATCHERS) {
+            if (Object.prototype.hasOwnProperty.call(ASSET_MATCHERS, key) && !out[key]) {
+              if (ASSET_MATCHERS[key].test(a.name)) {
+                out[key] = { name: a.name, url: a.browser_download_url, size: a.size };
+              }
+            }
+          }
+        }
+        return out;
+      }
+
+      function renderRelease(target, release) {
+        var primaryDl = document.getElementById("primary-dl");
+        var primaryIcon = document.getElementById("primary-icon");
+        var primaryLabel = document.getElementById("primary-label");
+        var dlMeta = document.getElementById("dl-meta");
+        var checksumsLink = document.getElementById("checksums-link");
+
+        var assets = release ? mapAssets(release) : {};
+        var tag = release && release.tag_name ? String(release.tag_name) : "";
+        var info = target ? TARGET_META[target] : null;
+        var matched = target ? assets[target] : null;
+
+        if (info) {
+          primaryIcon.innerHTML = ICONS[info.icon] || ICONS.download;
+          primaryLabel.textContent = info.label;
+          primaryDl.href = (matched && matched.url) ? matched.url : LATEST_URL;
+        } else {
+          primaryIcon.innerHTML = ICONS.download;
+          primaryLabel.textContent = "Download latest release";
+          primaryDl.href = LATEST_URL;
+        }
+
+        var parts = [];
+        if (tag) parts.push(tag);
+        if (matched) {
+          parts.push(matched.name);
+          parts.push(formatMB(matched.size));
+        }
+        if (info) {
+          parts.push(info.note);
+        } else {
+          parts.push("Desktop builds for Windows, macOS, and Linux");
+        }
+        dlMeta.textContent = parts.join(" · ");
+
+        if (assets.checksums && checksumsLink) {
+          checksumsLink.href = assets.checksums.url;
+        }
+
+        var rows = document.querySelectorAll(".dl-item[data-asset]");
+        for (var i = 0; i < rows.length; i++) {
+          var row = rows[i];
+          var key = row.getAttribute("data-asset");
+          var item = assets[key];
+          var sizeEl = row.querySelector(".dl-size");
+          var nameEl = row.querySelector(".dl-name");
+
+          if (item) {
+            row.href = item.url;
+            if (sizeEl) sizeEl.textContent = formatMB(item.size);
+          }
+
+          if (key === target) {
+            row.classList.add("is-detected");
+            if (nameEl && !nameEl.querySelector(".dl-dot")) {
+              var dot = document.createElement("span");
+              dot.className = "dl-dot";
+              dot.setAttribute("aria-hidden", "true");
+              nameEl.insertBefore(dot, nameEl.firstChild);
+            }
+          }
+        }
+      }
+
+      // Expandable all platforms drawer
+      var toggleAll = document.getElementById("toggle-all");
+      var panel = document.getElementById("downloads-panel");
+      if (toggleAll && panel) {
+        toggleAll.addEventListener("click", function () {
+          var open = toggleAll.getAttribute("aria-expanded") === "true";
+          toggleAll.setAttribute("aria-expanded", String(!open));
+          panel.hidden = open;
+        });
+      }
+
+      // Detect platform immediately, then hydrate latest GitHub release assets
+      detectTarget().then(function (target) {
+        renderRelease(target, null);
+        fetchLatestRelease()
+          .then(function (release) {
+            renderRelease(target, release);
+          })
+          .catch(function () {
+            // Keep safe fallback link to releases/latest with zero console noise.
+          });
+      });
+    })();
+  </script>
+</body>
+</html>
