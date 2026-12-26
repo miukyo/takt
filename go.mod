@@ -30,6 +30,7 @@ require (
 	github.com/mewpkg/term v0.0.0-20241026122259-37a80af23985 // indirect
 	github.com/pierrec/lz4/v4 v4.1.26 // indirect
 	github.com/tphakala/go-aac v0.7.1 // indirect
+	github.com/tphakala/go-audio-dsp v0.12.0 // indirect
 	github.com/tphakala/simd v1.16.0 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	github.com/zalando/go-keyring v0.2.7 // indirect

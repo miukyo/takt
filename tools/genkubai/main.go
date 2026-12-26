@@ -92,6 +92,7 @@ var specs = []iconSpec{
 	{Var: "Download", Kubai: "Download", Variant: "fill"},
 	{Var: "AudioLines", Kubai: "AudioLines", Variant: "fill"},
 	{Var: "GripVertical", Kubai: "GripVertical", Variant: "fill"},
+	{Var: "Sliders", Kubai: "SlidersVertical", Variant: "fill"},
 }
 
 type kubaiScene struct {

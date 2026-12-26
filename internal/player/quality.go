@@ -183,6 +183,10 @@ func probeStreamHeader(r io.ReadSeeker) streamProbe {
 // openAudioStreamWithProbe probes container metadata, opens the decoder via audio.NewDecoder,
 // preserves io.Closer and io.ReaderAt behavior identical to audio.OpenStream, and returns the player.
 func openAudioStreamWithProbe(r io.ReadSeeker) (*audio.Player, streamProbe, error) {
+	return openAudioStreamWithProbeAndDSP(r, nil)
+}
+
+func openAudioStreamWithProbeAndDSP(r io.ReadSeeker, dsp *dspController) (*audio.Player, streamProbe, error) {
 	probe := probeStreamHeader(r)
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, probe, err
@@ -219,6 +223,9 @@ func openAudioStreamWithProbe(r io.ReadSeeker) (*audio.Player, streamProbe, erro
 		}
 	}
 
+	if dsp != nil {
+		d = newDSPAudioDecoder(d, dsp)
+	}
 	if owner != nil {
 		d = closingAudioDecoder{Decoder: d, owner: owner}
 	}

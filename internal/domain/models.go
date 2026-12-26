@@ -284,8 +284,12 @@ type LibrarySnapshot struct {
 	DisableLyricsBlur      bool       `json:"disableLyricsBlur,omitempty"`
 	HideLyricsTranslations bool       `json:"hideLyricsTranslations,omitempty"`
 	LyricsProviderOrder    []string          `json:"lyricsProviderOrder,omitempty"`
-	LyricsSources          map[string]string `json:"lyricsSources,omitempty"`
-	LosslessTracks         []string          `json:"losslessTracks,omitempty"`
+	LyricsSources          map[string]string            `json:"lyricsSources,omitempty"`
+	LosslessTracks         []string                     `json:"losslessTracks,omitempty"`
+	Equalizer              EqualizerSettings            `json:"equalizer,omitempty"`
+	TrackEqualizers        map[string]EqualizerSettings `json:"trackEqualizers,omitempty"`
+	LoudnessNormalization  bool                         `json:"loudnessNormalization,omitempty"`
+	LoudnessTargetLUFS     float64                      `json:"loudnessTargetLufs,omitempty"`
 }
 
 // AccountInfo holds non-sensitive profile metadata for a signed-in YouTube Music account.

@@ -119,6 +119,9 @@ type Store struct {
 	amLyricsFetcher *amlyrics.Fetcher
 	lyricsSources   map[string]string
 
+	eqMu            sync.RWMutex
+	trackEqualizers map[string]domain.EqualizerSettings
+
 	integMu             sync.Mutex
 	integStore          *integrations.Store
 	integCfg            integrations.Config
@@ -255,13 +258,22 @@ type Store struct {
 	PlaylistManageErr         *ui.Signal[string]
 
 	// App Settings
-	SettingsCategory       *ui.Signal[int] // 0=General, 1=Playback & Lyrics, 2=Integrations, 3=Storage & Cache
-	Appearance             *ui.Signal[string]
-	LyricsBlur             *ui.Signal[bool]
-	LyricsShowTranslations *ui.Signal[bool]
-	LyricsProviderOrder    *ui.Signal[[]string]
-	ArtworkCacheBytes      *ui.Signal[int64]
-	LyricsCacheBytes       *ui.Signal[int64]
+	SettingsCategory        *ui.Signal[int] // 0=General, 1=Playback & Lyrics, 2=Integrations, 3=Storage & Cache, 4=Equalizer
+	Appearance              *ui.Signal[string]
+	LyricsBlur              *ui.Signal[bool]
+	LyricsShowTranslations  *ui.Signal[bool]
+	LyricsProviderOrder     *ui.Signal[[]string]
+	ArtworkCacheBytes       *ui.Signal[int64]
+	LyricsCacheBytes        *ui.Signal[int64]
+	EqualizerDialogOpen     *ui.Signal[bool]
+	EqScope                 *ui.Signal[int] // 0=All Songs (Global), 1=This Song
+	GlobalEqualizer         *ui.Signal[domain.EqualizerSettings]
+	ActiveEqualizer         *ui.Signal[domain.EqualizerSettings]
+	CurrentTrackHasCustomEq *ui.Signal[bool]
+	TrackEqualizerCount     *ui.Signal[int]
+	LoudnessNormalization   *ui.Signal[bool]
+	LoudnessTargetLUFS      *ui.Signal[float64]
+	LoudnessStatus          *ui.Signal[player.LoudnessStatus]
 
 	// Integrations & Spotify
 	IntegrationsStatus       *ui.Signal[string]
@@ -359,6 +371,7 @@ func NewStore(
 		favToggleGen:     make(map[string]uint64),
 		amLyricsFetcher:  amlyrics.NewFetcher(amlyrics.FetcherConfig{CacheDir: cache.DefaultDir("lyrics"), ProviderOrder: initial.LyricsProviderOrder}),
 		lyricsSources:    sanitizeLyricsSources(initial.LyricsSources),
+		trackEqualizers:  sanitizeTrackEqualizers(initial.TrackEqualizers),
 
 		integCfg:            defaultInteg,
 		spotifyClient:       &spotify.Client{},
@@ -481,13 +494,22 @@ func NewStore(
 		PlaylistManageBusy:        ui.NewSignal(false),
 		PlaylistManageErr:         ui.NewSignal(""),
 
-		SettingsCategory:       ui.NewSignal(0),
-		Appearance:             ui.NewSignal(normalizeAppearance(initial.Appearance)),
-		LyricsBlur:             ui.NewSignal(!initial.DisableLyricsBlur),
-		LyricsShowTranslations: ui.NewSignal(!initial.HideLyricsTranslations),
-		LyricsProviderOrder:    ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
-		ArtworkCacheBytes:      ui.NewSignal(int64(0)),
-		LyricsCacheBytes:       ui.NewSignal(int64(0)),
+		SettingsCategory:        ui.NewSignal(0),
+		Appearance:              ui.NewSignal(normalizeAppearance(initial.Appearance)),
+		LyricsBlur:              ui.NewSignal(!initial.DisableLyricsBlur),
+		LyricsShowTranslations:  ui.NewSignal(!initial.HideLyricsTranslations),
+		LyricsProviderOrder:     ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
+		ArtworkCacheBytes:       ui.NewSignal(int64(0)),
+		LyricsCacheBytes:        ui.NewSignal(int64(0)),
+		EqualizerDialogOpen:     ui.NewSignal(false),
+		EqScope:                 ui.NewSignal(0),
+		GlobalEqualizer:         ui.NewSignal(initial.Equalizer.Normalized()),
+		ActiveEqualizer:         ui.NewSignal(initial.Equalizer.Normalized()),
+		CurrentTrackHasCustomEq: ui.NewSignal(false),
+		TrackEqualizerCount:     ui.NewSignal(len(sanitizeTrackEqualizers(initial.TrackEqualizers))),
+		LoudnessNormalization:   ui.NewSignal(initial.LoudnessNormalization),
+		LoudnessTargetLUFS:      ui.NewSignal(domain.NormalizeLoudnessTargetLUFS(initial.LoudnessTargetLUFS)),
+		LoudnessStatus:          ui.NewSignal(player.LoudnessStatus{}),
 
 		IntegrationsStatus:       ui.NewSignal(""),
 		IntegrationsErr:          ui.NewSignal(""),
@@ -532,10 +554,13 @@ func NewStore(
 			st.Post(func() { st.LosslessStatus.Set(msg) })
 		})
 	}
+	st.refreshActiveEqualizer()
 	if eng != nil {
 		eng.SetLossless(st.losslessClient)
 		eng.SetLosslessMode(domain.LosslessModeManual)
 		eng.SetLosslessTracks(initial.LosslessTracks)
+		eng.SetEqualizer(st.GlobalEqualizer.Peek(), st.cloneTrackEqualizers())
+		eng.SetLoudnessNormalization(st.LoudnessNormalization.Peek(), st.LoudnessTargetLUFS.Peek())
 		eng.SetCallbacks(
 			func(snap player.Snapshot) {
 				st.Post(func() { st.applySnapshot(snap) })
@@ -878,7 +903,8 @@ func (s *Store) AnyDialogOpenPeek() bool {
 		s.AuthDialog.Peek() ||
 		s.PlaylistPickerOpen.Peek() ||
 		s.PlaylistCreateOpen.Peek() ||
-		s.PlaylistEditOpen.Peek()
+		s.PlaylistEditOpen.Peek() ||
+		s.EqualizerDialogOpen.Peek()
 }
 
 // IsSignedIn reports reactively whether a YouTube Music account is active.
@@ -944,10 +970,14 @@ func sameQueueTracks(a, b []domain.Track) bool {
 }
 
 func (s *Store) applySnapshot(snap player.Snapshot) {
+	prevTrackID := s.currentTrackIDPeek()
 	queueChanged := s.QueueIndex.Peek() != snap.QueueIndex ||
 		!sameQueueIDs(s.Queue.Peek(), snap.Queue) ||
 		!slices.Equal(s.QueueUIDs.Peek(), snap.QueueUIDs)
 	s.CurrentTrack.Set(snap.Current)
+	if s.currentTrackIDPeek() != prevTrackID {
+		s.refreshActiveEqualizer()
+	}
 	s.Playing.Set(snap.Playing)
 	s.Buffering.Set(snap.Buffering)
 	s.PlayerErr.Set(snap.Error)
@@ -975,6 +1005,7 @@ func (s *Store) applySnapshot(snap player.Snapshot) {
 	s.QueueIndex.Set(snap.QueueIndex)
 	s.QueueLoading.Set(snap.QueueLoading)
 	s.AudioQuality.Set(snap.Quality)
+	s.LoudnessStatus.Set(snap.Loudness)
 	s.forwardPlaybackToIntegrations(snap)
 	if queueChanged {
 		s.persistCurrent()
@@ -1041,6 +1072,10 @@ func (s *Store) persistCurrent() {
 		LyricsProviderOrder:    slices.Clone(s.LyricsProviderOrder.Peek()),
 		LyricsSources:          s.cloneLyricsSources(),
 		LosslessTracks:         s.cloneLosslessTracksSlice(),
+		Equalizer:              s.GlobalEqualizer.Peek().Normalized(),
+		TrackEqualizers:        s.cloneTrackEqualizers(),
+		LoudnessNormalization:  s.LoudnessNormalization.Peek(),
+		LoudnessTargetLUFS:     domain.NormalizeLoudnessTargetLUFS(s.LoudnessTargetLUFS.Peek()),
 	}
 	s.playbackSavedPosMs = posMs
 	s.playbackSavedAt = time.Now()

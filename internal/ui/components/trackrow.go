@@ -452,6 +452,12 @@ func NowPlayingMenuEntries(st *state.Store, track domain.Track, c *ui.Context) [
 			},
 		},
 		MenuEntry{
+			Label: "Equalizer…",
+			OnClick: func() {
+				st.OpenEqualizerDialog()
+			},
+		},
+		MenuEntry{
 			Label: "Copy YouTube Music Link",
 			OnClick: func() {
 				st.CopyTrackLink(track, c)

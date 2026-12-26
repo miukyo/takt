@@ -292,7 +292,7 @@ func trackAlbumName(t domain.Track) string {
 
 // OpenSettings navigates to the dedicated categorized Settings page.
 func (s *Store) OpenSettings(category int) {
-	if category < 0 || category > 3 {
+	if category < 0 || category > 4 {
 		category = 0
 	}
 	if s.FullViewOpen.Peek() {

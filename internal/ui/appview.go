@@ -147,6 +147,7 @@ func AppView(st *state.Store) func() {
 		views.PlaylistPickerDialog(st)
 		views.PlaylistCreateDialog(st)
 		views.PlaylistEditDialog(st)
+		views.EqualizerDialog(st)
 		ui.ToastViewport(func(v ui.Element) {
 			v.Style(s.Position(s.Absolute), s.Bottom(theme.PlayerBarHeight+theme.PlayerBarBottomMargin+16), s.Right(20))
 		})
@@ -187,6 +188,9 @@ func registerShortcuts(st *state.Store, c *ui.Context) {
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyL, func() {
 		st.ToggleInspectorTab(1)
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyE, func() {
+		st.OpenEqualizerDialog()
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyO, func() {
 		st.OpenURLDialog.Set(true)

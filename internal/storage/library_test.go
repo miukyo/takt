@@ -238,3 +238,59 @@ func TestStoreLosslessTracksRoundTripAndNormalization(t *testing.T) {
 		t.Fatalf("expected nil LosslessTracks when all entries blank, got %v", got)
 	}
 }
+
+func TestStoreEqualizerAndLoudnessRoundTripAndNormalization(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "library.json")
+	st := NewStore(path)
+
+	rawGlobal := domain.EqualizerSettings{
+		Enabled: true,
+		Mode:    "MANUAL",
+		ToneX:   99,
+		ToneY:   -10,
+		Bands:   [domain.EqualizerBandCount]float64{25, -20, 1.24, -0.1, 3.3, 0, 5.74},
+		Balance: 1.8,
+	}
+	rawPerTrack := map[string]domain.EqualizerSettings{
+		" SongA ": {
+			Enabled: true,
+			Mode:    "bogus",
+			ToneX:   -3,
+			ToneY:   4,
+			Focused: true,
+			Balance: -0.001,
+		},
+		"   ": {Enabled: true, ToneX: 2},
+	}
+	if err := st.SaveSync(domain.LibrarySnapshot{
+		Equalizer:             rawGlobal,
+		TrackEqualizers:       rawPerTrack,
+		LoudnessNormalization: true,
+		LoudnessTargetLUFS:    -40,
+	}); err != nil {
+		t.Fatalf("SaveSync equalizer snapshot: %v", err)
+	}
+	rawPerTrack["SongA"] = domain.EqualizerSettings{}
+
+	loaded := NewStore(path).Load()
+	if !loaded.Equalizer.Enabled || loaded.Equalizer.Mode != domain.EqualizerModeManual {
+		t.Fatalf("unexpected global EQ mode/enabled: %+v", loaded.Equalizer)
+	}
+	if loaded.Equalizer.ToneX != 5 || loaded.Equalizer.ToneY != -5 || loaded.Equalizer.Balance != 1 {
+		t.Fatalf("expected clamped tone/balance, got %+v", loaded.Equalizer)
+	}
+	wantBands := [domain.EqualizerBandCount]float64{12, -12, 1, 0, 3.5, 0, 5.5}
+	if loaded.Equalizer.Bands != wantBands {
+		t.Fatalf("Bands = %v, want %v", loaded.Equalizer.Bands, wantBands)
+	}
+	if len(loaded.TrackEqualizers) != 1 {
+		t.Fatalf("expected 1 trimmed track EQ, got %+v", loaded.TrackEqualizers)
+	}
+	songA, ok := loaded.TrackEqualizers["SongA"]
+	if !ok || songA.Mode != domain.EqualizerModeDynamic || !songA.Focused || songA.ToneX != -3 || songA.ToneY != 4 || songA.Balance != 0 {
+		t.Fatalf("unexpected SongA EQ: %+v (ok=%v)", songA, ok)
+	}
+	if !loaded.LoudnessNormalization || loaded.LoudnessTargetLUFS != domain.MinLoudnessTargetLUFS {
+		t.Fatalf("unexpected loudness fields: on=%v target=%v", loaded.LoudnessNormalization, loaded.LoudnessTargetLUFS)
+	}
+}

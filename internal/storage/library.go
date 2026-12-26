@@ -47,11 +47,13 @@ func NewStore(path string) *Store {
 
 func defaultSnapshot() domain.LibrarySnapshot {
 	return domain.LibrarySnapshot{
-		Volume:         0.85,
-		Favorites:      []domain.Track{},
-		Recent:         []domain.Track{},
-		RecentSearches: []string{},
-		Queue:          []domain.Track{},
+		Volume:             0.85,
+		Favorites:          []domain.Track{},
+		Recent:             []domain.Track{},
+		RecentSearches:     []string{},
+		Queue:              []domain.Track{},
+		Equalizer:          domain.DefaultEqualizerSettings(),
+		LoudnessTargetLUFS: domain.DefaultLoudnessTargetLUFS,
 	}
 }
 
@@ -224,6 +226,25 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	} else {
 		out.LosslessTracks = nil
 	}
+	out.Equalizer = out.Equalizer.Normalized()
+	if len(out.TrackEqualizers) > 0 {
+		clean := make(map[string]domain.EqualizerSettings, len(out.TrackEqualizers))
+		for k, v := range out.TrackEqualizers {
+			tk := strings.TrimSpace(k)
+			if tk == "" {
+				continue
+			}
+			clean[tk] = v.Normalized()
+		}
+		if len(clean) == 0 {
+			out.TrackEqualizers = nil
+		} else {
+			out.TrackEqualizers = clean
+		}
+	} else {
+		out.TrackEqualizers = nil
+	}
+	out.LoudnessTargetLUFS = domain.NormalizeLoudnessTargetLUFS(out.LoudnessTargetLUFS)
 	if out.Volume < 0 || out.Volume > 1 {
 		out.Volume = 0.85
 	}
@@ -271,6 +292,14 @@ func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 		copy(out.LosslessTracks, in.LosslessTracks)
 	} else {
 		out.LosslessTracks = nil
+	}
+	if len(in.TrackEqualizers) > 0 {
+		out.TrackEqualizers = make(map[string]domain.EqualizerSettings, len(in.TrackEqualizers))
+		for k, v := range in.TrackEqualizers {
+			out.TrackEqualizers[k] = v
+		}
+	} else {
+		out.TrackEqualizers = nil
 	}
 	return out
 }

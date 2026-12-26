@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"slices"
@@ -111,8 +112,9 @@ type Snapshot struct {
 	QueueIndex      int
 	UnshuffledOrder []int
 	QueueLoading    bool
-	Error        string
-	Quality      domain.AudioQuality
+	Error           string
+	Quality         domain.AudioQuality
+	Loudness        LoudnessStatus
 }
 
 // Engine manages pure-Go audio streaming, queue progression, and OS media controls.
@@ -193,6 +195,17 @@ type Engine struct {
 	offCmd   func()
 	offBg    func()
 	sysInit  bool
+
+	dsp                *dspController
+	globalEQ           domain.EqualizerSettings
+	trackEQs           map[string]domain.EqualizerSettings
+	loudnessEnabled    bool
+	loudnessTargetLUFS float64
+	lastDSPFlushAt     time.Time
+	dspFlushTimer      *time.Timer
+	loudMu             sync.Mutex
+	trackLoudness      map[string]trackLoudness
+	trackLoudnessOrder []string
 }
 
 // NewEngine creates a playback engine seeded with saved volume/shuffle/repeat preferences.
@@ -208,21 +221,26 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		vol = 1
 	}
 	e := &Engine{
-		yt:             yt,
-		art:            art,
-		index:          -1,
-		volume:         vol,
-		shuffle:        prefs.Shuffle,
-		repeat:         prefs.Repeat,
-		upNextCooldown:    upNextRetryCooldown,
-		loadRetryDelay:    loadRetryBaseDelay,
-		losslessResolveTO: losslessResolveTimeout,
-		ytFallbackDelay:   ytFallbackHeadStart,
-		preloadDelay:      defaultPreloadDelay,
-		preloadMaxAge:     defaultPreloadMaxAge,
-		cacheRetainDelay:  defaultLosslessCacheRetainGrace,
-		stopTick:          make(chan struct{}),
+		yt:                 yt,
+		art:                art,
+		index:              -1,
+		volume:             vol,
+		shuffle:            prefs.Shuffle,
+		repeat:             prefs.Repeat,
+		upNextCooldown:     upNextRetryCooldown,
+		loadRetryDelay:     loadRetryBaseDelay,
+		losslessResolveTO:  losslessResolveTimeout,
+		ytFallbackDelay:    ytFallbackHeadStart,
+		preloadDelay:       defaultPreloadDelay,
+		preloadMaxAge:      defaultPreloadMaxAge,
+		cacheRetainDelay:   defaultLosslessCacheRetainGrace,
+		stopTick:           make(chan struct{}),
+		globalEQ:           prefs.Equalizer.Normalized(),
+		trackEQs:           cloneTrackEQMap(prefs.TrackEqualizers),
+		loudnessEnabled:    prefs.LoudnessNormalization,
+		loudnessTargetLUFS: domain.NormalizeLoudnessTargetLUFS(prefs.LoudnessTargetLUFS),
 	}
+	e.dsp = newDSPController(e.recordMeasuredLoudness)
 	if yt != nil {
 		e.fetchUpNext = e.defaultFetchUpNext
 		e.histReporter = yt
@@ -262,8 +280,208 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 			e.upNextEnabled = true
 		}
 	}
+	e.syncDSPLocked()
 	go e.tickLoop()
 	return e
+}
+
+func cloneTrackEQMap(in map[string]domain.EqualizerSettings) map[string]domain.EqualizerSettings {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]domain.EqualizerSettings, len(in))
+	for k, v := range in {
+		if tk := strings.TrimSpace(k); tk != "" {
+			out[tk] = v.Normalized()
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (e *Engine) effectiveEQLocked(trackID string) domain.EqualizerSettings {
+	if trackID != "" && e.trackEQs != nil {
+		if eq, ok := e.trackEQs[trackID]; ok {
+			return eq
+		}
+	}
+	return e.globalEQ
+}
+
+func (e *Engine) getTrackLoudness(trackID string) *trackLoudness {
+	if trackID == "" {
+		return nil
+	}
+	e.loudMu.Lock()
+	m, ok := e.trackLoudness[trackID]
+	e.loudMu.Unlock()
+	if !ok {
+		return nil
+	}
+	cp := m
+	return &cp
+}
+
+func (e *Engine) storeTrackLoudness(trackID string, m trackLoudness) {
+	if trackID == "" || math.IsNaN(m.measuredLUFS) || math.IsInf(m.measuredLUFS, 0) {
+		return
+	}
+	e.loudMu.Lock()
+	if e.trackLoudness == nil {
+		e.trackLoudness = make(map[string]trackLoudness)
+	}
+	if prev, exists := e.trackLoudness[trackID]; exists {
+		// Preserve measured true peak once available unless overwritten by a fresh measurement.
+		if prev.hasTruePeak && !m.hasTruePeak {
+			e.loudMu.Unlock()
+			return
+		}
+		e.trackLoudness[trackID] = m
+		e.loudMu.Unlock()
+		return
+	}
+	e.trackLoudness[trackID] = m
+	e.trackLoudnessOrder = append(e.trackLoudnessOrder, trackID)
+	for len(e.trackLoudnessOrder) > dspMaxTrackLoudnessCache {
+		oldest := e.trackLoudnessOrder[0]
+		e.trackLoudnessOrder = e.trackLoudnessOrder[1:]
+		delete(e.trackLoudness, oldest)
+	}
+	e.loudMu.Unlock()
+}
+
+func (e *Engine) recordMeasuredLoudness(trackID string, m trackLoudness) {
+	e.storeTrackLoudness(trackID, m)
+}
+
+func (e *Engine) recordStreamLoudness(trackID string, stream *extraction.ExtractedStream) {
+	if trackID == "" || stream == nil {
+		return
+	}
+	var raw float64
+	switch {
+	case stream.LoudnessDB != nil && !math.IsNaN(*stream.LoudnessDB) && !math.IsInf(*stream.LoudnessDB, 0):
+		raw = *stream.LoudnessDB
+	case stream.PerceptualLoudnessDB != nil && !math.IsNaN(*stream.PerceptualLoudnessDB) && !math.IsInf(*stream.PerceptualLoudnessDB, 0):
+		raw = *stream.PerceptualLoudnessDB
+	default:
+		return
+	}
+	// YouTube's loudnessDb is relative to -14 LUFS (e.g. +3.0 means -11 LUFS).
+	e.storeTrackLoudness(trackID, trackLoudness{measuredLUFS: -14.0 + raw})
+	e.mu.Lock()
+	if e.activeTrack.ID == trackID {
+		e.syncDSPLocked()
+	}
+	e.mu.Unlock()
+}
+
+const (
+	dspFlushInterval = 45 * time.Millisecond
+	dspFlushLead     = 40 * time.Millisecond // matches audio.LatencyInteractive.ahead()
+)
+
+func (e *Engine) activeTrackIDLocked() string {
+	if e.activeTrack.ID != "" {
+		return e.activeTrack.ID
+	}
+	if e.index >= 0 && e.index < len(e.queue) {
+		return e.queue[e.index].ID
+	}
+	return ""
+}
+
+func (e *Engine) syncDSPLocked() {
+	if e.dsp == nil {
+		return
+	}
+	trackID := e.activeTrackIDLocked()
+	e.dsp.Update(
+		e.effectiveEQLocked(trackID),
+		e.loudnessEnabled,
+		e.loudnessTargetLUFS,
+		trackID,
+		e.getTrackLoudness(trackID),
+	)
+}
+
+func (e *Engine) scheduleDSPFlushLocked() {
+	if e.closed || e.buffering || e.activePlayer == nil {
+		return
+	}
+	elapsed := time.Since(e.lastDSPFlushAt)
+	if elapsed >= dspFlushInterval {
+		if e.dspFlushTimer != nil {
+			e.dspFlushTimer.Stop()
+			e.dspFlushTimer = nil
+		}
+		e.flushDSPPlaybackLocked()
+		return
+	}
+	if e.dspFlushTimer != nil {
+		return
+	}
+	wait := dspFlushInterval - elapsed
+	e.dspFlushTimer = time.AfterFunc(wait, func() {
+		e.mu.Lock()
+		e.dspFlushTimer = nil
+		if !e.closed {
+			e.flushDSPPlaybackLocked()
+		}
+		e.mu.Unlock()
+	})
+}
+
+func (e *Engine) flushDSPPlaybackLocked() {
+	if e.closed || e.buffering || e.activePlayer == nil {
+		return
+	}
+	p := e.activePlayer
+	target := p.Position()
+	if p.Playing() {
+		target += dspFlushLead
+	}
+	if target < 0 {
+		return
+	}
+	if dur := p.Duration(); dur > 0 && target >= dur-200*time.Millisecond {
+		return
+	}
+	e.lastDSPFlushAt = time.Now()
+	p.Seek(target)
+}
+
+// SetEqualizer updates the global and per-song equalizer configurations live.
+func (e *Engine) SetEqualizer(global domain.EqualizerSettings, perTrack map[string]domain.EqualizerSettings) {
+	e.mu.Lock()
+	trackID := e.activeTrackIDLocked()
+	oldEQ := e.effectiveEQLocked(trackID)
+	e.globalEQ = global.Normalized()
+	e.trackEQs = cloneTrackEQMap(perTrack)
+	newEQ := e.effectiveEQLocked(trackID)
+	e.syncDSPLocked()
+	if newEQ != oldEQ {
+		e.scheduleDSPFlushLocked()
+	}
+	e.mu.Unlock()
+	e.emit()
+}
+
+// SetLoudnessNormalization updates loudness normalization state and target LUFS live.
+func (e *Engine) SetLoudnessNormalization(enabled bool, targetLUFS float64) {
+	norm := domain.NormalizeLoudnessTargetLUFS(targetLUFS)
+	e.mu.Lock()
+	changed := e.loudnessEnabled != enabled || e.loudnessTargetLUFS != norm
+	e.loudnessEnabled = enabled
+	e.loudnessTargetLUFS = norm
+	e.syncDSPLocked()
+	if changed {
+		e.scheduleDSPFlushLocked()
+	}
+	e.mu.Unlock()
+	e.emit()
 }
 
 // SetCallbacks wires state, track-change, and preference persistence hooks.
@@ -1223,6 +1441,10 @@ func (e *Engine) Close() {
 		e.cacheCleanupTimer.Stop()
 		e.cacheCleanupTimer = nil
 	}
+	if e.dspFlushTimer != nil {
+		e.dspFlushTimer.Stop()
+		e.dspFlushTimer = nil
+	}
 	e.cacheGraceUntil = nil
 	e.resetUpNextLocked(false)
 	offCmd, offBg := e.offCmd, e.offBg
@@ -1392,6 +1614,10 @@ func (e *Engine) nextGenLocked() uint64 {
 }
 
 func (e *Engine) stopActiveLocked() {
+	if e.dspFlushTimer != nil {
+		e.dspFlushTimer.Stop()
+		e.dspFlushTimer = nil
+	}
 	if e.activeReport != nil {
 		pos := 0.0
 		if e.activePlayer != nil {
@@ -1922,6 +2148,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		specYT = e.startSpeculativeYTLocked(track.ID, excluded)
 	}
 	e.activeSpecYT = specYT
+	e.syncDSPLocked()
 	e.mu.Unlock()
 	discardPreload(preStale)
 
@@ -2028,7 +2255,9 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		e.activeExcluded = maps.Clone(excluded)
 		e.mu.Unlock()
 
-		p, probe, err := openAudioStreamWithProbe(reader)
+		e.recordStreamLoudness(track.ID, stream)
+
+		p, probe, err := openAudioStreamWithProbeAndDSP(reader, e.dsp)
 		if err != nil {
 			_ = closer.Close()
 			if ctx.Err() != nil {
@@ -2173,13 +2402,21 @@ func (e *Engine) resolveAudio(ctx context.Context, track domain.Track, excluded 
 }
 
 func (e *Engine) resolveYouTubeOnly(ctx context.Context, videoID string, excluded map[string]bool) (*extraction.ExtractedStream, error) {
+	var (
+		stream *extraction.ExtractedStream
+		err    error
+	)
 	if e.resolveStream != nil {
-		return e.resolveStream(ctx, videoID, excluded)
-	}
-	if e.yt == nil {
+		stream, err = e.resolveStream(ctx, videoID, excluded)
+	} else if e.yt == nil {
 		return nil, errors.New("player: no YouTube Music client")
+	} else {
+		stream, err = e.yt.ResolveAudioStream(ctx, videoID, excluded)
 	}
-	return e.yt.ResolveAudioStream(ctx, videoID, excluded)
+	if err == nil && stream != nil {
+		e.recordStreamLoudness(videoID, stream)
+	}
+	return stream, err
 }
 
 func (e *Engine) resolveAudioWithLossless(
@@ -2918,6 +3155,7 @@ func (e *Engine) snapshotLocked() Snapshot {
 		QueueLoading:    e.upNextFetching,
 		Error:           e.lastErr,
 		Quality:         e.activeQuality,
+		Loudness:        e.dsp.Status(),
 	}
 	if e.index >= 0 && e.index < len(e.queue) {
 		t := e.queue[e.index]

@@ -49,7 +49,7 @@ func Settings(st *state.Store) {
 				components.Tabs(st.SettingsCategory, components.TabsOptions{
 					Label:       "Settings Categories",
 					FillEqually: true,
-				}, "General", "Playback & Lyrics", "Integrations", "Storage & Cache")
+				}, "General", "Playback & Lyrics", "Integrations", "Storage & Cache", "Equalizer")
 
 				ui.DynamicOn(st.SettingsCategory.Get, func(cat int) {
 					switch cat {
@@ -59,6 +59,8 @@ func Settings(st *state.Store) {
 						renderIntegrationsSettings(st)
 					case 3:
 						renderStorageCacheSettings(st)
+					case 4:
+						renderEqualizerSettings(st)
 					default:
 						renderGeneralSettings(st)
 					}
@@ -155,6 +157,7 @@ func renderGeneralSettings(st *state.Store) {
 				{"Search", "Ctrl+F"},
 				{"Open URL", "Ctrl+O"},
 				{"Toggle Lyrics", "Ctrl+L"},
+				{"Equalizer", "Ctrl+E"},
 				{"Full View", "Ctrl+Shift+F"},
 				{"New Playlist", "Ctrl+Shift+N"},
 				{"Settings", "Ctrl+,"},
@@ -197,6 +200,17 @@ func renderGeneralSettings(st *state.Store) {
 			// 	settingsDivider()
 			// 	settingsRow("Config Folder", cfgDir, nil)
 			// }
+		})
+	})
+}
+
+func renderEqualizerSettings(st *state.Store) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
+		settingsCard("Equalizer", func() {
+			components.EqualizerPanel(st, components.EqualizerPanelOptions{ShowBalance: true})
+		})
+		settingsCard("Loudness Normalization", func() {
+			components.LoudnessControls(st)
 		})
 	})
 }

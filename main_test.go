@@ -2035,3 +2035,163 @@ func TestLosslessManualUpgradeButtonAndSettingsMode(t *testing.T) {
 		t.Errorf("static effects: %v", se)
 	}
 }
+
+func TestEqualizerAndLoudnessUI(t *testing.T) {
+	lib := storage.NewStore(filepath.Join(t.TempDir(), "library.json"))
+	defer lib.Close()
+	st := state.NewStore(nil, nil, nil, lib, domain.LibrarySnapshot{Volume: 0.8})
+	defer st.CloseIntegrations()
+	st.CurrentTrack.Set(&domain.Track{
+		ID:    "eqTrack1",
+		Title: "Equalizer Test Song",
+	})
+
+	tt := ui.NewTester(appui.AppView(st), 1200, 780)
+	defer tt.Close()
+	tt.Advance(100 * time.Millisecond)
+
+	// Open Settings -> Equalizer tab.
+	st.OpenSettings(4)
+	tt.Advance(120 * time.Millisecond)
+	if !tt.HasText("Enable Equalizer") || !tt.HasText("Loudness Normalization") {
+		t.Fatalf("expected Equalizer settings tab contents, texts=%q", tt.Texts())
+	}
+	if pad, ok := tt.Find("Equalizer Tone Pad"); !ok {
+		t.Fatalf("expected Equalizer Tone Pad in Dynamic mode, texts=%q", tt.Texts())
+	} else {
+		if pad.W <= 0 || pad.H <= 0 || pad.W-pad.H > 1 || pad.H-pad.W > 1 {
+			t.Fatalf("expected 1:1 square Tone Pad in Settings, got %.1fx%.1f", pad.W, pad.H)
+		}
+	}
+
+	// Enable Equalizer, switch to Focused, then Manual, pick Bass Boost, then Reset.
+	if err := tt.Click("Enable Equalizer"); err != nil {
+		t.Fatalf("click Enable Equalizer: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if !st.GlobalEqualizer.Peek().Enabled {
+		t.Fatal("expected GlobalEqualizer enabled")
+	}
+
+	if err := tt.Click("Focused"); err != nil {
+		t.Fatalf("click Focused: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if !st.GlobalEqualizer.Peek().Focused {
+		t.Fatal("expected GlobalEqualizer Focused=true")
+	}
+
+	if err := tt.Click("Manual"); err != nil {
+		t.Fatalf("click Manual mode: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if st.GlobalEqualizer.Peek().Mode != domain.EqualizerModeManual {
+		t.Fatalf("expected manual mode, got %q", st.GlobalEqualizer.Peek().Mode)
+	}
+
+	if err := tt.Click("Equalizer Preset"); err != nil {
+		t.Fatalf("click Equalizer Preset: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if err := tt.Click("Bass Boost"); err != nil {
+		t.Fatalf("click Bass Boost preset: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if got := domain.MatchEqualizerPreset(st.GlobalEqualizer.Peek().Bands); got != "Bass Boost" {
+		t.Fatalf("expected Bass Boost preset, got %q (%v)", got, st.GlobalEqualizer.Peek().Bands)
+	}
+
+	if err := tt.Click("Reset Equalizer Bands"); err != nil {
+		t.Fatalf("click Reset Equalizer Bands: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if got := domain.MatchEqualizerPreset(st.GlobalEqualizer.Peek().Bands); got != "Flat" {
+		t.Fatalf("expected Flat after reset, got %q", got)
+	}
+
+	// Switch scope to This Song, customize a preset, verify saved, and Reset to Global.
+	if err := tt.Click("This Song"); err != nil {
+		t.Fatalf("click This Song scope: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if err := tt.Click("Equalizer Preset"); err != nil {
+		t.Fatalf("click Equalizer Preset for song: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if err := tt.Click("Rock"); err != nil {
+		t.Fatalf("click Rock preset for song: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if !st.CurrentTrackHasCustomEq.Peek() || !st.TrackHasCustomEqualizer("eqTrack1") {
+		t.Fatal("expected eqTrack1 saved with custom EQ")
+	}
+	if err := tt.Click("Reset to Global"); err != nil {
+		t.Fatalf("click Reset to Global: %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if st.CurrentTrackHasCustomEq.Peek() {
+		t.Fatal("expected eqTrack1 custom EQ cleared after Reset to Global")
+	}
+
+	// Scroll down to Loudness Normalization, toggle it, and choose Quiet (-16).
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 420)
+	tt.Advance(80 * time.Millisecond)
+	if err := tt.Click("Loudness Normalization"); err != nil {
+		t.Fatalf("click Loudness Normalization: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if !st.LoudnessNormalization.Peek() {
+		t.Fatal("expected LoudnessNormalization enabled")
+	}
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 200)
+	tt.Advance(80 * time.Millisecond)
+	if err := tt.Click("Quiet (-16)"); err != nil {
+		t.Fatalf("click Quiet (-16): %v", err)
+	}
+	tt.Advance(80 * time.Millisecond)
+	if st.LoudnessTargetLUFS.Peek() != -16.0 {
+		t.Fatalf("expected LoudnessTargetLUFS -16.0, got %v", st.LoudnessTargetLUFS.Peek())
+	}
+
+	// Navigate away from Settings so dialog checks reflect only EqualizerDialog contents.
+	st.Navigate(domain.Route{Kind: domain.RouteHome, Title: "Home"})
+	tt.Advance(100 * time.Millisecond)
+
+	// Open compact equalizer-only EqualizerDialog via PlayerBar button.
+	if err := tt.Click("Equalizer"); err != nil {
+		t.Fatalf("click PlayerBar Equalizer: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	if !st.EqualizerDialogOpen.Peek() {
+		t.Fatal("expected EqualizerDialogOpen=true")
+	}
+	// Switch dialog to Dynamic mode and confirm square Tone Pad + no Loudness/Balance inside dialog.
+	if err := tt.Click("Dynamic"); err != nil {
+		t.Fatalf("click Dynamic in dialog: %v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if pad, ok := tt.Find("Equalizer Tone Pad"); !ok {
+		t.Fatalf("expected Equalizer Tone Pad in compact dialog, texts=%q", tt.Texts())
+	} else {
+		if pad.W <= 0 || pad.H <= 0 || pad.W-pad.H > 1 || pad.H-pad.W > 1 {
+			t.Fatalf("expected 1:1 square Tone Pad in dialog, got %.1fx%.1f", pad.W, pad.H)
+		}
+	}
+	if tt.HasText("Loudness Normalization") || tt.HasText("Balance") {
+		t.Fatalf("expected EqualizerDialog to exclude Loudness Normalization and Balance, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Close Equalizer"); err != nil {
+		t.Fatalf("click Close Equalizer: %v", err)
+	}
+	tt.Advance(120 * time.Millisecond)
+	if st.EqualizerDialogOpen.Peek() {
+		t.Fatal("expected EqualizerDialogOpen=false after close")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

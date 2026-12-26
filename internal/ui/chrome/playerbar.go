@@ -24,13 +24,13 @@ var playerDockGlass = squircleglass.Glass{
 }
 
 const (
-	playerBarCollapseWidth           = 780
+	playerBarCollapseWidth           = 820
 	playerDetailsFadeDuration        = 180 * time.Millisecond
 	playerControlsCollapseDuration   = 260 * time.Millisecond
 	playerLeftControlsWidth          = 172
-	playerRightWideWidth             = 234
+	playerRightWideWidth             = 266
 	playerRightCompactCollapsedWidth = 92
-	playerRightCompactExpandedWidth  = 266
+	playerRightCompactExpandedWidth  = 298
 )
 
 type playerBarTransitionPhase uint8
@@ -500,6 +500,17 @@ func PlayerBar(st *state.Store) ui.Element {
 										IgnoreInput(func() bool { return controlsCollapsed.Get() }).
 										AccessHidden(func() bool { return controlsCollapsed.Get() }).
 										Children(func() {
+											playerIconButton(playerIconBtnOptions{
+												Size:     28,
+												IconSize: 15,
+												Icon:     icons.Sliders,
+												Label:    "Equalizer",
+												ActiveFn: func() bool {
+													return st.ActiveEqualizer.Get().Active()
+												},
+												OnClick: st.OpenEqualizerDialog,
+											})
+
 											playerIconButton(playerIconBtnOptions{
 												Size:     28,
 												IconSize: 15,
