@@ -43,6 +43,22 @@ var (
 		Border:       s.Transparent,
 		BottomGlow:   0,
 	}
+	queueRowDarkSurface = squircleglass.Surface{
+		CornerRadius: 14,
+		Fill:         s.Transparent,
+		HoverFill:    s.RGBA(255, 255, 255, 0.10),
+		PressedFill:  s.RGBA(255, 255, 255, 0.16),
+		Border:       s.Transparent,
+		BottomGlow:   0,
+	}
+	queueRemoveDarkSurface = squircleglass.Surface{
+		CornerRadius: 14,
+		Fill:         s.Transparent,
+		HoverFill:    s.RGBA(255, 255, 255, 0.14),
+		PressedFill:  s.RGBA(255, 255, 255, 0.22),
+		Border:       s.Transparent,
+		BottomGlow:   0,
+	}
 )
 
 // QueueList renders a virtualized, animated, drag-reorderable Playing Next queue list.
@@ -128,11 +144,9 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 				s.Padding(8),
 				s.Gap(10),
 				s.Align(s.Center),
-				s.Radius(14),
-				s.Hover(s.Background(s.RGBA(255, 255, 255, 0.10))),
 				s.Cursor(s.CursorPointer),
 				theme.RowMotion,
-			)
+			).Material(queueRowDarkSurface)
 		} else {
 			row = ui.Row().Style(
 				s.Width(s.Fill),
@@ -181,12 +195,11 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 						Style(
 							s.Width(28),
 							s.Height(28),
-							s.Radius(14),
-							s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))),
 							s.Align(s.Center),
 							s.Justify(s.Center),
 							s.Cursor(s.CursorPointer),
 						).
+						Material(queueRemoveDarkSurface).
 						Label("Full View Remove " + it.title).
 						OnClick(func() {
 							if st.Player != nil {
@@ -248,7 +261,7 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 		}
 	})
 
-	if opts.HideScrollbars {
+	if opts.HideScrollbars || theme.HideScrollbars {
 		list.Scrollbars(false)
 	} else if opts.BottomPadding > 0 {
 		list.ScrollbarInsets(s.Pad(0, 0, opts.BottomPadding, 0))

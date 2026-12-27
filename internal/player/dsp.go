@@ -47,10 +47,28 @@ type dspConfig struct {
 
 // dspController bridges Engine settings/metadata to the audio-thread decoder without locks.
 type dspController struct {
-	version    atomic.Uint64
-	config     atomic.Pointer[dspConfig]
-	status     atomic.Pointer[LoudnessStatus]
-	onMeasured func(trackID string, m trackLoudness)
+	version          atomic.Uint64
+	config           atomic.Pointer[dspConfig]
+	status           atomic.Pointer[LoudnessStatus]
+	bitPerfectBypass atomic.Bool
+	onMeasured       func(trackID string, m trackLoudness)
+}
+
+func (c *dspController) SetBitPerfectBypass(on bool) {
+	if c == nil {
+		return
+	}
+	c.bitPerfectBypass.Store(on)
+	if on {
+		c.publishStatus(LoudnessStatus{Enabled: false})
+	}
+}
+
+func (c *dspController) BitPerfectBypass() bool {
+	if c == nil {
+		return false
+	}
+	return c.bitPerfectBypass.Load()
 }
 
 func newDSPController(onMeasured func(trackID string, m trackLoudness)) *dspController {
@@ -604,6 +622,10 @@ func (d *dspAudioDecoder) Read(buf []float32) (int, error) {
 		}
 	}
 	if n <= 0 || d.ctrl == nil {
+		return n, err
+	}
+	if d.ctrl.BitPerfectBypass() {
+		d.ctrl.publishStatus(LoudnessStatus{Enabled: false})
 		return n, err
 	}
 	cfg := d.ctrl.config.Load()

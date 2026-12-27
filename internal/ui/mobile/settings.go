@@ -1,0 +1,352 @@
+package mobile
+
+import (
+	"fmt"
+	"runtime"
+	"slices"
+	"strings"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"takt/internal/domain"
+	"takt/internal/state"
+	"takt/internal/ui/assets"
+	"takt/internal/ui/components"
+	"takt/internal/ui/icons"
+	"takt/internal/ui/theme"
+	"takt/plugins/amlyrics"
+	"takt/plugins/squircleglass"
+)
+
+// Settings renders BitChord's grouped inset mobile Settings screen.
+func Settings(st *state.Store, bottomInset ui.Reader[float32]) {
+	c := ui.Current()
+	safe := c.SafeArea()
+
+	theme.ApplyScrollbars(ui.ScrollView().
+		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion)).
+		Children(func() {
+			ui.Column().
+				Style(
+					s.Width(s.Fill),
+					s.Gap(18),
+					s.Dynamic(func() s.Attr {
+						return s.Padding(mobileTopInset(safe), theme.MobilePageGutter, mobileBottomPadding(bottomInset), theme.MobilePageGutter)
+					}),
+				).
+				Children(func() {
+					ui.Text("Settings").Style(theme.MobileDisplayTitle)
+
+					// Account card.
+					mobileSurfaceCard(func() {
+						ui.DynamicOn(
+							func() domain.AccountInfo {
+								if acct := st.Account.Get(); acct != nil {
+									return *acct
+								}
+								return domain.AccountInfo{}
+							},
+							func(acct domain.AccountInfo) {
+								title := "Sign in to YouTube Music"
+								sub := "Sync playlists, likes, and listening history."
+								if acct.Name != "" {
+									title = acct.Name
+									sub = strings.TrimSpace(acct.ChannelHandle)
+									if sub == "" {
+										sub = strings.TrimSpace(acct.Email)
+									}
+									if sub == "" {
+										sub = "Signed in"
+									}
+								}
+								ui.ButtonBase().
+									Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+									Label("Manage Account").
+									OnClick(st.OpenAuthDialog).
+									Children(func() {
+										if acct.Name != "" && acct.AvatarURL != "" {
+											components.Avatar(st.Art, acct.AvatarURL, 42)
+										} else {
+											ui.Box().Style(s.Width(42), s.Height(42), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).
+												Material(squircleglass.Surface{
+													CornerRadius: 21,
+													Fill:         theme.ControlActive,
+													Border:       s.Transparent,
+													BottomGlow:   0,
+												}).
+												PassThrough(true).
+												Children(func() {
+												ui.Icon(icons.User).Style(s.Width(20), s.Height(20), s.TextColor(theme.AccentLink))
+											})
+										}
+										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+											ui.Text(title).Style(theme.Headline, s.SingleLine(true))
+											ui.Text(sub).Style(theme.Caption, s.SingleLine(true))
+										})
+										ui.Icon(icons.ChevronRight).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+									})
+							},
+						)
+					})
+
+					// Appearance card.
+					mobileSurfaceCard(func() {
+						ui.Text("Appearance").Style(theme.Headline)
+						initIdx := 0
+						switch st.Appearance.Peek() {
+						case "light":
+							initIdx = 1
+						case "dark":
+							initIdx = 2
+						}
+						appSel := ui.NewSignal(initIdx)
+						ui.Watch(appSel.Get, func(idx, _ int) {
+							switch idx {
+							case 1:
+								st.SetAppearance("light")
+							case 2:
+								st.SetAppearance("dark")
+							default:
+								st.SetAppearance("system")
+							}
+						})
+						components.Tabs(appSel, components.TabsOptions{Label: "Theme", FillEqually: true}, "System", "Light", "Dark")
+					})
+
+					// Audio & Playback card.
+					mobileSurfaceCard(func() {
+						ui.Text("Audio & Playback").Style(theme.Headline)
+						ui.ButtonBase().
+							Style(s.Width(s.Fill), s.Padding(4, 0), s.Gap(12), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+							Label("Equalizer").
+							OnClick(st.OpenEqualizerDialog).
+							Children(func() {
+								ui.Icon(icons.Sliders).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink), s.NoShrink(true))
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+									ui.Text("Equalizer").Style(theme.CardTitle)
+									ui.Text("Tone pad, 7-band EQ, and per-song presets.").Style(theme.Caption)
+								})
+								ui.Text(func() string {
+									if st.ActiveEqualizer.Get().Active() {
+										return "Active"
+									}
+									return "Off"
+								}).Style(theme.Caption, s.NoShrink(true))
+								ui.Icon(icons.ChevronRight).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							})
+
+						mobileHairline()
+
+						loudSig := ui.NewSignal(st.LoudnessNormalization.Peek())
+						ui.Watch(loudSig.Get, func(on, _ bool) {
+							if st.LoudnessNormalization.Peek() != on {
+								st.SetLoudnessNormalization(on)
+							}
+						})
+						mobileSwitchRow("Loudness Normalization", "Keep song loudness consistent across tracks.", loudSig, "Loudness Normalization")
+
+						mobileHairline()
+
+						losslessModeIdx := func(mode string) int {
+							switch domain.NormalizeLosslessMode(mode) {
+							case domain.LosslessModeDisable:
+								return 0
+							case domain.LosslessModeEnable:
+								return 2
+							default:
+								return 1
+							}
+						}
+						modeSel := ui.NewSignal(losslessModeIdx(st.LosslessMode.Peek()))
+						ui.Watch(st.LosslessMode.Get, func(mode, _ string) {
+							want := losslessModeIdx(mode)
+							if modeSel.Peek() != want {
+								modeSel.Set(want)
+							}
+						})
+						ui.Watch(modeSel.Get, func(idx, _ int) {
+							switch idx {
+							case 0:
+								st.SetLosslessMode(domain.LosslessModeDisable)
+							case 2:
+								st.SetLosslessMode(domain.LosslessModeEnable)
+							default:
+								st.SetLosslessMode(domain.LosslessModeManual)
+							}
+						})
+						ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+							ui.Text("Lossless Audio").Style(theme.CardTitle)
+							components.Tabs(modeSel, components.TabsOptions{Label: "Lossless Playback Mode", FillEqually: true}, "Disable", "Manual", "Enable")
+						})
+
+						mobileHairline()
+
+						shufSig := ui.NewSignal(st.Shuffle.Peek())
+						ui.Watch(shufSig.Get, func(want, _ bool) {
+							if st.Player != nil && st.Shuffle.Peek() != want {
+								st.Player.ToggleShuffle()
+							}
+						})
+						mobileSwitchRow("Shuffle", "Reorder upcoming queue randomly.", shufSig, "Settings Shuffle")
+					})
+
+					// Audio Output card (Android native audio module).
+					ui.Show(st.AudioOutputAvailable.Get, func() {
+						audioOutputSettingsCard(st)
+					})
+
+					// Lyrics card.
+					mobileSurfaceCard(func() {
+						ui.Text("Lyrics").Style(theme.Headline)
+						blurSig := ui.NewSignal(st.LyricsBlur.Peek())
+						ui.Watch(blurSig.Get, func(on, _ bool) { st.SetLyricsBlur(on) })
+						mobileSwitchRow("Blur unfocused lyrics", "Soft defocus on surrounding lines.", blurSig, "Blur unfocused lyrics")
+
+						mobileHairline()
+
+						trSig := ui.NewSignal(st.LyricsShowTranslations.Peek())
+						ui.Watch(trSig.Get, func(on, _ bool) { st.SetLyricsShowTranslations(on) })
+						mobileSwitchRow("Translations & romanization", "Show alternate lyric lines when available.", trSig, "Translations and romanization")
+
+						mobileHairline()
+
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							ui.Text("Provider Priority").Style(theme.CardTitle, s.Grow(1))
+							components.SecondaryButton("Reset", icons.Refresh, st.ResetLyricsProviderOrder).
+								Style(s.Height(28), s.Padding(0, 10)).
+								Disabled(func() bool { return slices.Equal(st.LyricsProviderOrder.Get(), amlyrics.DefaultProviderOrder()) })
+						})
+
+						ui.Dynamic(func() {
+							order := st.LyricsProviderOrder.Get()
+							ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+								for i, id := range order {
+									info, ok := amlyrics.ProviderInfoByID(id)
+									if !ok {
+										continue
+									}
+									idx, pid := i, id
+									ui.Row().Style(s.Width(s.Fill), s.Height(38), s.Align(s.Center), s.Gap(8)).Children(func() {
+										ui.Text(fmt.Sprintf("%d", idx+1)).Style(theme.Caption, s.Width(18))
+										ui.Text(info.Name).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Text), s.Grow(1), s.SingleLine(true))
+										components.IconButton(icons.ArrowUp, "Move "+info.Name+" up", components.IconButtonOptions{
+											Size:     28,
+											IconSize: 13,
+											Radius:   8,
+											Disabled: func() bool { return idx == 0 },
+											OnClick:  func() { st.MoveLyricsProvider(pid, -1) },
+										})
+										components.IconButton(icons.ArrowDown, "Move "+info.Name+" down", components.IconButtonOptions{
+											Size:     28,
+											IconSize: 13,
+											Radius:   8,
+											Disabled: func() bool { return idx == len(order)-1 },
+											OnClick:  func() { st.MoveLyricsProvider(pid, 1) },
+										})
+									})
+								}
+							})
+						})
+					})
+
+					// Connected Services card.
+					mobileSurfaceCard(func() {
+						ui.Text("Connected Services").Style(theme.Headline)
+						ui.ButtonBase().
+							Style(s.Width(s.Fill), s.Padding(4, 0), s.Gap(12), s.Align(s.Center), s.Cursor(s.CursorPointer)).
+							Label("Spotify").
+							OnClick(func() { st.Navigate(domain.Route{Kind: domain.RouteSpotify, Title: "Spotify"}) }).
+							Children(func() {
+								ui.Icon(assets.SpotifyIcon).Style(s.Width(20), s.Height(20), s.TextColor(s.Palette.Text), s.NoShrink(true))
+								ui.Text("Spotify").Style(theme.CardTitle, s.Grow(1))
+								ui.Text(func() string {
+									if st.SpotifyConnected.Get() {
+										return "Connected"
+									}
+									return "Import"
+								}).Style(theme.Caption, s.NoShrink(true))
+								ui.Icon(icons.ChevronRight).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							})
+
+						if runtime.GOOS != "android" && runtime.GOOS != "ios" {
+							mobileHairline()
+							discordOn := ui.NewSignal(st.DiscordEnabled.Peek())
+							ui.Watch(discordOn.Get, func(on, _ bool) {
+								if st.DiscordEnabled.Peek() != on {
+									st.DiscordEnabled.Set(on)
+									st.SaveDiscordSettings()
+								}
+							})
+							mobileSwitchRow("Discord Rich Presence", "Show active track via local Discord IPC.", discordOn, "Enable Discord Rich Presence")
+						}
+					})
+
+					// Storage & Cache card.
+					mobileSurfaceCard(func() {
+						ui.Text("Storage & Cache").Style(theme.Headline)
+						cacheRow("Artwork Cache", func() string { return formatBytes(st.ArtworkCacheBytes.Get()) }, st.ClearArtworkCache)
+						mobileHairline()
+						cacheRow("Lyrics Cache", func() string { return formatBytes(st.LyricsCacheBytes.Get()) }, st.ClearLyricsCache)
+						mobileHairline()
+						cacheRow("Recent Searches", func() string { return fmt.Sprintf("%d saved", len(st.RecentSearches.Get())) }, st.ClearRecentSearches)
+					})
+
+					// About Takt card.
+					mobileSurfaceCard(func() {
+						ui.Text("About Takt").Style(theme.Headline)
+						version := mygo.App.Version()
+						if version == "" {
+							version = "Development"
+						}
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+							ui.Column().Style(s.Gap(1)).Children(func() {
+								ui.Text("Version").Style(theme.CardTitle)
+								ui.Text(version).Style(theme.Caption)
+							})
+							if runtime.GOOS != "android" && runtime.GOOS != "ios" {
+								components.SecondaryButton("Check Updates", icons.Refresh, updater.CheckForUpdates).
+									Style(s.Height(30), s.Padding(0, 12))
+							}
+						})
+					})
+				})
+		})
+}
+
+func mobileSwitchRow(title, subtitle string, sig *ui.Signal[bool], label string) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text(title).Style(theme.CardTitle)
+			if subtitle != "" {
+				ui.Text(subtitle).Style(theme.Caption)
+			}
+		})
+		ui.Switch(sig, "").Label(label)
+	})
+}
+
+func cacheRow(title string, valueFn func() string, onClear func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text(title).Style(theme.CardTitle)
+			ui.Text(valueFn).Style(theme.Caption)
+		})
+		components.SecondaryButton("Clear", icons.Trash, onClear).Style(s.Height(30), s.Padding(0, 12))
+	})
+}
+
+func formatBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	case n < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	default:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1024*1024*1024))
+	}
+}

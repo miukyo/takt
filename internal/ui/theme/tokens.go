@@ -1,11 +1,26 @@
 package theme
 
 import (
+	"runtime"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"takt/internal/ui/fonts"
 )
+
+// HideScrollbars suppresses scrollbars across scroll containers and theme defaults.
+// Enabled by default on Android so touch scrolling runs cleanly without scrollbar chrome.
+var HideScrollbars = runtime.GOOS == "android"
+
+// ApplyScrollbars configures el's scrollbars according to the platform policy,
+// disabling them on Android while leaving desktop scrollbars unchanged.
+func ApplyScrollbars(el ui.Element) ui.Element {
+	if HideScrollbars {
+		el.Scrollbars(false)
+	}
+	return el
+}
 
 // Layout constants in DIPs aligned with floating squircle-glass HIG geometry.
 const (
@@ -19,6 +34,17 @@ const (
 	ContentBottomPad      = 112
 	ContentInsetX         = 28
 	MinSidebarSize        = 820
+
+	// Mobile shell & BitChord-inspired floating chrome geometry in DIPs.
+	MobileBreakpoint       = 600
+	MobilePageGutter       = 18
+	MobileNavBarGutter     = 18
+	MobileNavBarLift       = 6
+	MobileNavBarHeight     = 62
+	MobileMiniPlayerHeight = 56
+	MobileMiniPlayerGap    = 8
+	MobileTopBarHeight     = 52
+	MobileTopControlSize   = 44
 )
 
 // Squircle corner radii in DIPs used consistently across chrome and controls.
@@ -34,7 +60,7 @@ const (
 
 // Light returns Takt's Apple HIG Light theme using Inter Tight with >= 4.5:1 contrast.
 func Light() *ui.Theme {
-	return &ui.Theme{
+	t := &ui.Theme{
 		Font:            fonts.Family,
 		Background:      s.RGBA(255, 255, 255, 1),
 		Surface:         s.RGBA(245, 245, 247, 0.96),
@@ -61,11 +87,21 @@ func Light() *ui.Theme {
 		FontSize:        13.5,
 		Spacing:         4,
 	}
+	if HideScrollbars {
+		t.Scrollbar = s.Transparent
+		t.ScrollbarStyle = ui.ScrollbarStyle{
+			Track:  s.Transparent,
+			Thumb:  s.Transparent,
+			Hover:  s.Transparent,
+			Active: s.Transparent,
+		}
+	}
+	return t
 }
 
 // Dark returns Takt's Apple HIG Dark theme using Inter Tight with >= 4.5:1 contrast.
 func Dark() *ui.Theme {
-	return &ui.Theme{
+	t := &ui.Theme{
 		Dark:            true,
 		Font:            fonts.Family,
 		Background:      s.RGBA(20, 20, 22, 1),
@@ -93,6 +129,16 @@ func Dark() *ui.Theme {
 		FontSize:        13.5,
 		Spacing:         4,
 	}
+	if HideScrollbars {
+		t.Scrollbar = s.Transparent
+		t.ScrollbarStyle = ui.ScrollbarStyle{
+			Track:  s.Transparent,
+			Thumb:  s.Transparent,
+			Hover:  s.Transparent,
+			Active: s.Transparent,
+		}
+	}
+	return t
 }
 
 // Adaptive semantic colors that switch cleanly between Light and Dark appearances.
@@ -120,8 +166,10 @@ var (
 
 // Typography style bundles tuned for Inter Tight.
 var (
-	LargeTitle   = s.Of(s.FontSize(28), s.FontWeight(s.Bold))
-	SectionTitle = s.Of(s.FontSize(18), s.FontWeight(s.Bold))
+	LargeTitle         = s.Of(s.FontSize(28), s.FontWeight(s.Bold))
+	MobileDisplayTitle = s.Of(s.FontSize(32), s.FontWeight(s.Bold))
+	MobileSectionTitle = s.Of(s.FontSize(20), s.FontWeight(s.Bold))
+	SectionTitle       = s.Of(s.FontSize(18), s.FontWeight(s.Bold))
 	Headline     = s.Of(s.FontSize(14), s.FontWeight(s.Semibold))
 	CardTitle    = s.Of(s.FontSize(13.5), s.FontWeight(s.Semibold))
 	Body         = s.Of(s.FontSize(13.5), s.FontWeight(s.Regular))

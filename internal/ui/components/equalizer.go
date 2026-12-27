@@ -109,9 +109,12 @@ func EqualizerPanel(st *state.Store, opts EqualizerPanelOptions) {
 					}, func() {
 						ui.Box().Style(
 							s.Padding(2, 7),
-							s.Radius(8),
-							s.Background(theme.RowActive),
-						).Children(func() {
+						).Material(squircleglass.Surface{
+							CornerRadius: 8,
+							Fill:         theme.RowActive,
+							Border:       s.Transparent,
+							BottomGlow:   0,
+						}).Children(func() {
 							ui.Text("Per-Song").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(theme.AccentLink))
 						})
 					})
@@ -138,9 +141,12 @@ func EqualizerPanel(st *state.Store, opts EqualizerPanelOptions) {
 						}, func() {
 							ui.Box().Style(
 								s.Padding(2, 7),
-								s.Radius(8),
-								s.Background(theme.RowActive),
-							).Children(func() {
+							).Material(squircleglass.Surface{
+								CornerRadius: 8,
+								Fill:         theme.RowActive,
+								Border:       s.Transparent,
+								BottomGlow:   0,
+							}).Children(func() {
 								ui.Text("Per-Song").Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(theme.AccentLink))
 							})
 						})
@@ -322,9 +328,6 @@ func toneMetricBox(label string, valFn func() string) {
 }
 
 func eqShapeOption(st *state.Store, title, desc string, focused, compact bool) {
-	selected := func() bool {
-		return st.EditingEqualizer().Focused == focused
-	}
 	padV, padH := float32(10), float32(12)
 	if compact {
 		padV, padH = 8, 10
@@ -356,23 +359,39 @@ func eqShapeOption(st *state.Store, title, desc string, focused, compact bool) {
 		}
 		squircleglass.PaintSurface(p, r, surf)
 	})
+	var dot ui.Element
 	ui.Effect(func() {
 		st.EditingEqualizer()
 		btn.Repaint()
+		if dot.Valid() {
+			dot.Repaint()
+		}
 	})
 	btn.Children(func() {
-		ui.Box().Style(
+		dot = ui.Box().Style(
 			s.Width(14),
 			s.Height(14),
-			s.Radius(7),
 			s.NoShrink(true),
-			s.Dynamic(func() s.Attr {
-				if selected() {
-					return s.Of(s.BorderWidth(4), s.BorderColor(s.Palette.Accent), s.Background(s.Palette.AccentText))
-				}
-				return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.BorderStrong), s.Background(s.Transparent))
-			}),
-		)
+		).PassThrough(true)
+		dot.Draw(func(p *ui.Painter, r ui.Rect) {
+			if st.EditingEqualizerPeek().Focused == focused {
+				squircleglass.PaintSurface(p, r, squircleglass.Surface{
+					CornerRadius: 7,
+					Fill:         s.Palette.AccentText,
+					Border:       s.Palette.Accent,
+					BorderWidth:  4,
+					BottomGlow:   0,
+				})
+				return
+			}
+			squircleglass.PaintSurface(p, r, squircleglass.Surface{
+				CornerRadius: 7,
+				Fill:         s.Transparent,
+				Border:       s.Palette.BorderStrong,
+				BorderWidth:  1.5,
+				BottomGlow:   0,
+			})
+		})
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 			ui.Text(title).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 			ui.Text(desc).Style(theme.Caption, s.SingleLine(true))

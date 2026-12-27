@@ -91,6 +91,13 @@ var (
 		ExitDuration: 160 * time.Millisecond,
 		ExitEase:     ui.EaseIn,
 	}
+	MobileSheetTransition = &ui.Transition{
+		Animation:    ui.Animation{Spring: ui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.0}},
+		Opacity:      true,
+		Pose:         true,
+		ExitDuration: 200 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+	}
 )
 
 // Reusable style motion bundles paired with Takt's transitions.
@@ -111,4 +118,6 @@ var (
 	PopMotion          = s.Of(ui.Animate(PopTransition), s.Enter(s.Opacity(0), s.Scale(0.75)), s.Exit(s.Opacity(0), s.Scale(0.75)))
 	MenuMotion         = s.Of(ui.Animate(MenuTransition), s.Enter(s.Opacity(0), s.Scale(0.96), s.Y(-4)))
 	FullViewMotion     = s.Of(ui.Animate(FullViewTransition), s.Enter(s.Opacity(0), s.Scale(0.97)), s.Exit(s.Opacity(0), s.Scale(0.98)))
+	MobileSheetMotion  = s.Of(ui.Animate(MobileSheetTransition), s.Enter(s.Opacity(0), s.Y(64)), s.Exit(s.Opacity(0), s.Y(64)))
+	MobileBarMotion    = s.Of(ui.Animate(PopTransition), s.Enter(s.Opacity(0), s.Y(16)), s.Exit(s.Opacity(0), s.Y(16)))
 )

@@ -118,6 +118,9 @@ type Snapshot struct {
 	Error           string
 	Quality         domain.AudioQuality
 	Loudness        LoudnessStatus
+	OutputAvailable bool
+	OutputDevices   []domain.AudioOutputDevice
+	OutputStatus    domain.AudioOutputStatus
 }
 
 type cachedYTStreamMeta struct {
@@ -136,7 +139,8 @@ type Engine struct {
 	art *artwork.Cache
 
 	mu               sync.Mutex
-	activePlayer      *audio.Player
+	activePlayer      playbackPlayer
+	androidOut        *androidOutputManager
 	activeStream      io.Closer
 	activeStreamErr   func() error
 	activeStreamMeta  func() streamResponseMeta
@@ -262,6 +266,10 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		loudnessTargetLUFS: domain.NormalizeLoudnessTargetLUFS(prefs.LoudnessTargetLUFS),
 	}
 	e.dsp = newDSPController(e.recordMeasuredLoudness)
+	e.androidOut = newAndroidOutputManager(e.emit)
+	if e.androidOut != nil {
+		e.androidOut.SetPreferences(prefs.AndroidAudioOutput)
+	}
 	if yt != nil {
 		e.fetchUpNext = e.defaultFetchUpNext
 		e.histReporter = yt
@@ -457,7 +465,7 @@ func (e *Engine) scheduleDSPFlushLocked() {
 }
 
 func (e *Engine) flushDSPPlaybackLocked() {
-	if e.closed || e.buffering || e.activePlayer == nil {
+	if e.closed || e.buffering || e.activePlayer == nil || e.dsp.BitPerfectBypass() {
 		return
 	}
 	p := e.activePlayer
@@ -1527,7 +1535,37 @@ func (e *Engine) Close() {
 	if offBg != nil {
 		offBg()
 	}
+	e.androidOut.Close()
 	mygo.NowPlaying.Clear()
+}
+
+// AudioOutputAvailable reports whether the native Android audio backend is active.
+func (e *Engine) AudioOutputAvailable() bool {
+	return e.androidOut != nil
+}
+
+// SetAudioOutputPrefs updates native Android audio routing, bit-perfect, and precision settings.
+func (e *Engine) SetAudioOutputPrefs(prefs domain.AudioOutputPrefs) {
+	if e.androidOut == nil {
+		return
+	}
+	e.androidOut.SetPreferences(prefs)
+	e.emit()
+}
+
+func (e *Engine) openPlaybackPlayer(r io.ReadSeeker, isLossless bool) (playbackPlayer, streamProbe, error) {
+	d, probe, err := openAudioDecoderWithProbeAndDSP(r, e.dsp)
+	if err != nil {
+		return nil, probe, err
+	}
+	if e.androidOut != nil {
+		ap, aerr := e.androidOut.OpenPlayer(d, probe, isLossless, e.dsp)
+		if aerr == nil {
+			return ap, probe, nil
+		}
+		// Fall back seamlessly to MyGo's built-in audio output if native stream opening fails.
+	}
+	return wrapMyGoPlayer(audio.NewPlayer(d)), probe, nil
 }
 
 func (e *Engine) pickNextIndex(fromEnd bool) (int, bool) {
@@ -1694,6 +1732,9 @@ func (e *Engine) stopActiveLocked() {
 		e.releaseNowPl = nil
 	}
 	if e.activePlayer != nil {
+		if ap, ok := e.activePlayer.(*androidPlayer); ok {
+			e.androidOut.ClearActive(ap)
+		}
 		e.activePlayer.Close()
 		e.activePlayer = nil
 	}
@@ -2473,7 +2514,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 
 		e.recordStreamLoudness(track.ID, stream)
 
-		p, probe, err := openAudioStreamWithProbeAndDSP(reader, e.dsp)
+		p, probe, err := e.openPlaybackPlayer(reader, stream.ProfileID == lossless.ProfileID)
 		if err != nil {
 			_ = closer.Close()
 			if ctx.Err() != nil {
@@ -2544,6 +2585,9 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		e.mu.Lock()
 		if e.closed || gen != e.loadGen {
 			e.mu.Unlock()
+			if ap, ok := p.(*androidPlayer); ok {
+				e.androidOut.ClearActive(ap)
+			}
 			p.Close()
 			_ = closer.Close()
 			return
@@ -2556,7 +2600,8 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		if e.muted {
 			effVol = 0
 		}
-		p.SetPrimary(true).SetVolume(effVol)
+		p.SetPrimary(true)
+		p.SetVolume(effVol)
 		e.activePlayer = p
 		e.playbackStartedAt = time.Now()
 		e.loadingPos = 0
@@ -3431,7 +3476,7 @@ func (e *Engine) runUpNextFill(
 
 type tickState struct {
 	wasPlaying   bool
-	player       *audio.Player
+	player       playbackPlayer
 	lastPos      time.Duration
 	stallSince   time.Time
 	recovered    bool
@@ -3537,6 +3582,9 @@ func (e *Engine) snapshotLocked() Snapshot {
 		Error:           e.lastErr,
 		Quality:         e.activeQuality,
 		Loudness:        e.dsp.Status(),
+	}
+	if e.androidOut != nil {
+		snap.OutputAvailable, snap.OutputDevices, snap.OutputStatus = e.androidOut.Snapshot()
 	}
 	if e.index >= 0 && e.index < len(e.queue) {
 		t := e.queue[e.index]

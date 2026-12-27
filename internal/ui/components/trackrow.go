@@ -49,6 +49,20 @@ var (
 		s.NoShrink(true),
 		s.Cursor(s.CursorDefault),
 	)
+	explicitBadgeSurface = squircleglass.Surface{
+		CornerRadius: 6,
+		Fill:         theme.ExplicitBg,
+		Border:       s.Transparent,
+		BottomGlow:   0,
+	}
+	trackRowIconBtnSurface = squircleglass.Surface{
+		CornerRadius: 10,
+		Fill:         s.Transparent,
+		HoverFill:    theme.ControlHover,
+		PressedFill:  s.Palette.SurfacePressed,
+		Border:       s.Transparent,
+		BottomGlow:   0,
+	}
 )
 
 // TrackRow renders a 54-DIP interactive squircle song or episode row with favorite and context menus.
@@ -165,12 +179,10 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 					ui.Box().Style(
 						s.Padding(0, 4),
 						s.Height(15),
-						s.Radius(6),
-						s.Background(theme.ExplicitBg),
 						s.Align(s.Center),
 						s.Justify(s.Center),
 						s.NoShrink(true),
-					).Children(func() {
+					).Material(explicitBadgeSurface).PassThrough(true).Children(func() {
 						ui.Text("E").Style(s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted))
 					})
 				}
@@ -187,15 +199,13 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 			ui.Box().Style(s.Width(40), s.NoShrink(true))
 		}
 
-		// Favorite toggle (native rounded box so rows batch cleanly on the GPU).
+		// Favorite toggle (squircle surface material).
 		ui.ButtonBase().
 			Style(
 				iconBtnStyle,
-				s.Radius(10),
-				s.Hover(s.Background(theme.ControlHover)),
-				s.Pressed(s.Background(s.Palette.SurfacePressed)),
 				theme.IconBtnMotion,
 			).
+			Material(trackRowIconBtnSurface).
 			Label(func() string {
 				if st.IsFavorite(track.ID) {
 					return "Remove Favorite " + track.Title
@@ -228,15 +238,13 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 				)
 			})
 
-		// Overflow menu button (native rounded box so rows batch cleanly on the GPU).
+		// Overflow menu button (squircle surface material).
 		moreBtn := ui.ButtonBase().
 			Style(
 				iconBtnStyle,
-				s.Radius(10),
-				s.Hover(s.Background(theme.ControlHover)),
-				s.Pressed(s.Background(s.Palette.SurfacePressed)),
 				theme.IconBtnMotion,
 			).
+			Material(trackRowIconBtnSurface).
 			Label("More Actions").
 			Tooltip("More Actions").
 			Children(func() {

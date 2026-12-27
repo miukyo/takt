@@ -664,3 +664,51 @@ func TestGlassAndSurfaceBlockClickThrough(t *testing.T) {
 		}
 	})
 }
+
+func TestSurfaceSplitStripe(t *testing.T) {
+	stripeColor := style.RGB(200, 60, 80)
+	bodyColor := style.RGB(80, 40, 120)
+	bgColor := style.RGB(10, 10, 14)
+
+	view := func() {
+		ui.Box().Style(
+			style.Width(160),
+			style.Height(86),
+			style.Background(bgColor),
+		).Children(func() {
+			ui.Box().Style(
+				style.Width(160),
+				style.Height(86),
+			).Material(Surface{
+				CornerRadius: 16,
+				Fill:         bodyColor,
+				StripeFrac:   0.26,
+				StripeFill:   stripeColor,
+				Border:       style.Transparent,
+				BottomGlow:   0,
+			})
+		})
+	}
+	tt := ui.NewTester(view, 160, 86)
+	tt.SetDark(true)
+	img := tt.Image()
+
+	left := img.RGBAAt(12, 43)
+	if left.R < 180 || left.G > 80 {
+		t.Errorf("stripe pixel (12,43) = %v, want stripe %v", left, stripeColor)
+	}
+	right := img.RGBAAt(100, 43)
+	if right.B < 100 || right.R > 100 {
+		t.Errorf("body pixel (100,43) = %v, want body %v", right, bodyColor)
+	}
+	corner := img.RGBAAt(1, 1)
+	if corner.R > 25 || corner.G > 25 || corner.B > 25 {
+		t.Errorf("outer corner (1,1) = %v, want background %v", corner, bgColor)
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}

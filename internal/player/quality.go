@@ -187,6 +187,14 @@ func openAudioStreamWithProbe(r io.ReadSeeker) (*audio.Player, streamProbe, erro
 }
 
 func openAudioStreamWithProbeAndDSP(r io.ReadSeeker, dsp *dspController) (*audio.Player, streamProbe, error) {
+	d, probe, err := openAudioDecoderWithProbeAndDSP(r, dsp)
+	if err != nil {
+		return nil, probe, err
+	}
+	return audio.NewPlayer(d), probe, nil
+}
+
+func openAudioDecoderWithProbeAndDSP(r io.ReadSeeker, dsp *dspController) (audio.Decoder, streamProbe, error) {
 	probe := probeStreamHeader(r)
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, probe, err
@@ -229,7 +237,7 @@ func openAudioStreamWithProbeAndDSP(r io.ReadSeeker, dsp *dspController) (*audio
 	if owner != nil {
 		d = closingAudioDecoder{Decoder: d, owner: owner}
 	}
-	return audio.NewPlayer(d), probe, nil
+	return d, probe, nil
 }
 
 func buildAudioQuality(stream *extraction.ExtractedStream, probe streamProbe, meta streamResponseMeta, totalBytes int64, dur time.Duration) domain.AudioQuality {

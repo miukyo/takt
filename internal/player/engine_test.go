@@ -2992,7 +2992,7 @@ func TestEnginePlaybackStallShowsBufferingAndRecoversAtPosition(t *testing.T) {
 		eng.queue = []domain.Track{track}
 		eng.index = 0
 		eng.activeTrack = track
-		eng.activePlayer = p
+		eng.activePlayer = wrapMyGoPlayer(p)
 		eng.activeProfile = "OLD_PROFILE"
 		eng.activeClient = "OLD_CLIENT"
 		eng.mu.Unlock()
@@ -3050,7 +3050,7 @@ func TestEnginePlaybackStallShowsBufferingAndRecoversAtPosition(t *testing.T) {
 		eng.queue = []domain.Track{track}
 		eng.index = 0
 		eng.activeTrack = track
-		eng.activePlayer = p
+		eng.activePlayer = wrapMyGoPlayer(p)
 		eng.mu.Unlock()
 
 		var st tickState
@@ -3080,7 +3080,7 @@ func TestEngineTickLoopEmitsWhenPlayerStopsExternally(t *testing.T) {
 	p := audio.NewPlayer(dec)
 	p.Play()
 	eng.mu.Lock()
-	eng.activePlayer = p
+	eng.activePlayer = wrapMyGoPlayer(p)
 	eng.mu.Unlock()
 
 	var mu sync.Mutex

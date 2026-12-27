@@ -197,6 +197,12 @@ func (s *Store) RefreshCurrent() {
 		s.SyncHistory()
 		return
 	}
+	if r.Kind == domain.RouteLibrary && s.IsSignedInPeek() {
+		s.SyncFavorites()
+		s.SyncLibrary()
+		s.SyncPlaylists()
+		return
+	}
 	if r.Kind == domain.RouteFavorites && s.IsSignedInPeek() {
 		s.SyncFavorites()
 		return
@@ -237,6 +243,12 @@ func (s *Store) loadRoute(r domain.Route, forceRefresh bool) {
 			return
 		}
 		s.loadDetail(r)
+	case domain.RouteLibrary:
+		if s.IsSignedInPeek() {
+			s.MaybeSyncFavorites(forceRefresh)
+			s.MaybeSyncLibrary(forceRefresh)
+			s.MaybeSyncPlaylists(forceRefresh)
+		}
 	case domain.RouteRecent:
 		if s.IsSignedInPeek() {
 			s.MaybeSyncHistory(forceRefresh)

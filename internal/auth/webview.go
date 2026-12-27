@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,9 @@ type WebViewLoginResult struct {
 func OpenWebViewLogin(parent *mygo.Window, onStatus func(string), onDone func(WebViewLoginResult, error)) func() {
 	ctx, cancelCtx := context.WithCancel(context.Background())
 	sess := mygo.NewEphemeralSession()
+	if runtime.GOOS == "android" {
+		sess = mygo.DefaultSession()
+	}
 
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Sign in to YouTube Music",

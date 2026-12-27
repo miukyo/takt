@@ -148,13 +148,18 @@ func InputBox(value *ui.Signal[string], opts InputOptions) ui.Element {
 					Style(
 						s.Width(20),
 						s.Height(20),
-						s.Radius(8),
-						s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.14))),
-						s.Hover(s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(255, 255, 255, 0.22)))),
 						s.Cursor(s.CursorPointer),
 						theme.PopMotion,
 						theme.IconBtnMotion,
 					).
+					Material(squircleglass.Surface{
+						CornerRadius: 8,
+						Fill:         s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.14)),
+						HoverFill:    s.LightDark(s.RGBA(0, 0, 0, 0.14), s.RGBA(255, 255, 255, 0.22)),
+						PressedFill:  s.LightDark(s.RGBA(0, 0, 0, 0.20), s.RGBA(255, 255, 255, 0.28)),
+						Border:       s.Transparent,
+						BottomGlow:   0,
+					}).
 					KeepFocus().
 					Label("Clear").
 					Tooltip("Clear").

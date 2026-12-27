@@ -101,18 +101,11 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 			btnAttrs = append(btnAttrs,
 				s.Height(22),
 				s.Padding(0, 9),
-				s.Radius(7),
 				s.Gap(4),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Cursor(s.CursorPointer),
 				theme.IconBtnMotion,
-				s.Dynamic(func() s.Attr {
-					if opts.OnDark {
-						return s.Hover(s.Background(s.RGBA(255, 255, 255, 0.19)))
-					}
-					return s.Hover(s.Background(theme.ControlHover))
-				}),
 			)
 		}
 		btn := ui.ButtonBase().
@@ -128,6 +121,19 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 			OnClick(func() {
 				open.Set(!open.Peek())
 			})
+		if !opts.Compact {
+			hoverBg := theme.ControlHover
+			if opts.OnDark {
+				hoverBg = s.RGBA(255, 255, 255, 0.19)
+			}
+			btn.Material(squircleglass.Surface{
+				CornerRadius: 7,
+				Fill:         s.Transparent,
+				HoverFill:    hoverBg,
+				Border:       s.Transparent,
+				BottomGlow:   0,
+			})
+		}
 
 		fgAttr := func() s.Attr {
 			q := st.AudioQuality.Get()
@@ -190,7 +196,7 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 				if !q.Valid() {
 					return
 				}
-				renderAudioQualityDetails(q, opts.OnDark)
+				renderAudioQualityDetails(q, st.AudioOutputStatus.Get(), opts.OnDark)
 				dividerColor := qualityPopoverLightDivider
 				if opts.OnDark {
 					dividerColor = qualityPopoverDarkDivider
@@ -213,7 +219,7 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 	})
 }
 
-func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
+func renderAudioQualityDetails(q domain.AudioQuality, outStatus domain.AudioOutputStatus, onDark bool) {
 	titleColor := s.Palette.Text
 	mutedColor := s.Palette.TextMuted
 	dividerColor := qualityPopoverLightDivider
@@ -243,12 +249,15 @@ func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
 		ui.Box().Style(
 			s.Width(30),
 			s.Height(30),
-			s.Radius(9),
 			s.NoShrink(true),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Background(iconTileBg),
-		).Children(func() {
+		).Material(squircleglass.Surface{
+			CornerRadius: 9,
+			Fill:         iconTileBg,
+			Border:       s.Transparent,
+			BottomGlow:   0,
+		}).Children(func() {
 			ui.Icon(icon).Style(s.Width(iconWidth), s.Height(iconHeight), s.TextColor(iconColor))
 		})
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
@@ -284,7 +293,15 @@ func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
 	if q.Itag > 0 {
 		addRow("Stream", fmt.Sprintf("itag %d", q.Itag))
 	}
-	if outRate := audio.OutputRate(); outRate > 0 {
+	if outStatus.Active {
+		if outStatus.DeviceName != "" {
+			addRow("Output Device", outStatus.DeviceName)
+		}
+		addRow("Output", outStatus.PipelineSummary())
+		if outStatus.DSPBypassed {
+			addRow("DSP", "Bypassed (Bit-Perfect)")
+		}
+	} else if outRate := audio.OutputRate(); outRate > 0 {
 		addRow("Output", domain.FormatSampleRate(outRate))
 	}
 

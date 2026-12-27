@@ -3,6 +3,7 @@ package lossless
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -125,6 +126,9 @@ func openChallenge(
 ) func() {
 	ctx, cancelCtx := context.WithTimeout(context.Background(), timeout)
 	sess := mygo.NewEphemeralSession()
+	if runtime.GOOS == "android" {
+		sess = mygo.DefaultSession()
+	}
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Verify lossless playback",
 		URL:             challengeURL,

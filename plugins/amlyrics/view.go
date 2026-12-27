@@ -10,6 +10,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"takt/plugins/squircleglass"
 )
 
 const (
@@ -779,12 +781,14 @@ func View(opts ViewOptions) ui.Element {
 	defaultLineGap, defaultPadX, _, _ := lyricMetricsForFont(defaultFontSize, opts.Compact)
 	var fontSizeMemo ui.Reader[float32]
 	var recenterPending *ui.Signal[bool]
-	peekFontSize := func() float32 { return defaultFontSize }
+	currentFontSize := defaultFontSize
+	peekFontSize := func() float32 { return currentFontSize }
 	if opts.FontSize != nil {
 		fontSizeMemo = ui.NewMemo(func() float32 { return normalizeLyricFontSize(opts.FontSize()) })
 		recenterPending = ui.NewSignal(false)
-		peekFontSize = fontSizeMemo.Peek
-		ui.Watch(fontSizeMemo.Get, func(_, _ float32) {
+		currentFontSize = fontSizeMemo.Peek()
+		ui.Watch(fontSizeMemo.Get, func(next, _ float32) {
+			currentFontSize = next
 			lineHeightsMu.Lock()
 			paintEls := slices.Clone(linePaintEls)
 			gaps := slices.Clone(gapEls)
@@ -1105,11 +1109,14 @@ func View(opts ViewOptions) ui.Element {
 						ui.Box().Style(
 							s.Width(48),
 							s.Height(48),
-							s.Radius(14),
-							s.Background(pal.emptyIconBg),
 							s.Align(s.Center),
 							s.Justify(s.Center),
-						).Children(func() {
+						).Material(squircleglass.Surface{
+							CornerRadius: 14,
+							Fill:         pal.emptyIconBg,
+							Border:       s.Transparent,
+							BottomGlow:   0,
+						}).Children(func() {
 							ui.Icon(opts.EmptyIcon).Style(s.Width(22), s.Height(22), s.TextColor(pal.muted))
 						})
 					}
@@ -1217,11 +1224,16 @@ func View(opts ViewOptions) ui.Element {
 										s.Width(s.Fill),
 										s.Align(btnAlign),
 										s.Cursor(s.CursorPointer),
-										s.Radius(14),
-										s.Hover(s.Background(pal.hoverBg)),
 										ui.Animate(lyricLineTransition),
 										s.Pressed(s.Scale(0.95)),
 									).
+									Material(squircleglass.Surface{
+										CornerRadius: 14,
+										Fill:         s.Transparent,
+										HoverFill:    pal.hoverBg,
+										Border:       s.Transparent,
+										BottomGlow:   0,
+									}).
 									Label(line.Text).
 									OnClick(func() {
 										if synced && opts.OnSeek != nil {
@@ -1505,13 +1517,17 @@ func View(opts ViewOptions) ui.Element {
 										Style(
 											s.Height(26),
 											s.Padding(0, 10),
-											s.Radius(13),
-											s.Background(pal.pillBg),
-											s.Hover(s.Background(pal.pillHoverBg)),
 											s.Gap(5),
 											s.Align(s.Center),
 											s.Cursor(s.CursorPointer),
 										).
+										Material(squircleglass.Surface{
+											CornerRadius: 13,
+											Fill:         pal.pillBg,
+											HoverFill:    pal.pillHoverBg,
+											Border:       s.Transparent,
+											BottomGlow:   0,
+										}).
 										Label("Toggle Translations").
 										OnClick(func() {
 											showTranslations.Set(!showTranslations.Peek())
@@ -1534,13 +1550,17 @@ func View(opts ViewOptions) ui.Element {
 										Style(
 											s.Height(26),
 											s.Padding(0, 10),
-											s.Radius(13),
-											s.Background(pal.pillBg),
-											s.Hover(s.Background(pal.pillHoverBg)),
 											s.Gap(5),
 											s.Align(s.Center),
 											s.Cursor(s.CursorPointer),
 										).
+										Material(squircleglass.Surface{
+											CornerRadius: 13,
+											Fill:         pal.pillBg,
+											HoverFill:    pal.pillHoverBg,
+											Border:       s.Transparent,
+											BottomGlow:   0,
+										}).
 										Label("Switch Lyrics Source").
 										OnClick(opts.OnSwitchSource).
 										Children(func() {

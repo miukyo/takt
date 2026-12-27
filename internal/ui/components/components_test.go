@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -292,6 +293,69 @@ func TestHorizontalShelfSongsAlwaysListAndMixed(t *testing.T) {
 	tt.Advance(16 * time.Millisecond)
 	if !st.IsFavoritePeek("m2") {
 		t.Fatalf("expected clicking Favorite Mixed Track 2 to favorite track m2")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestPopoverMenuButtonSquircleGlassKeyboardAndDismiss(t *testing.T) {
+	chosen := ""
+	view := func() {
+		ui.Box().Style(s.Width(360), s.Height(300), s.Padding(20)).Children(func() {
+			btn := ui.ButtonBase().
+				Style(s.Width(120), s.Height(36)).
+				Label("Open Menu").
+				Children(func() {
+					ui.Text("Open Menu")
+				})
+			AttachMenuButton(nil, btn, mygo.PlacementBottomStart, 6, func() []MenuEntry {
+				return []MenuEntry{
+					{Label: "Disabled", Disabled: true},
+					{Separator: true},
+					{Label: "First Option", OnClick: func() { chosen = "first" }},
+					{Label: "Second Option", OnClick: func() { chosen = "second" }},
+				}
+			})
+		})
+	}
+	tt := ui.NewTester(view, 360, 300)
+	tt.SetDark(true)
+	tt.Advance(16 * time.Millisecond)
+
+	if err := tt.Click("Open Menu"); err != nil {
+		t.Fatalf("click Open Menu: %v", err)
+	}
+	tt.Advance(32 * time.Millisecond)
+	if !tt.HasText("First Option") || !tt.HasText("Second Option") {
+		t.Fatalf("expected popover menu items, texts=%q", tt.Texts())
+	}
+
+	// Escape dismisses the popover cleanly.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(32 * time.Millisecond)
+	if tt.HasText("First Option") {
+		t.Fatalf("expected popover dismissed on Escape, texts=%q", tt.Texts())
+	}
+
+	// Re-open and navigate with Down + Enter.
+	if err := tt.Click("Open Menu"); err != nil {
+		t.Fatalf("re-click Open Menu: %v", err)
+	}
+	tt.Advance(32 * time.Millisecond)
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(16 * time.Millisecond)
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(32 * time.Millisecond)
+	if chosen != "first" {
+		t.Fatalf("chosen = %q, want %q", chosen, "first")
+	}
+	if tt.HasText("First Option") {
+		t.Fatalf("expected popover dismissed after Enter, texts=%q", tt.Texts())
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {

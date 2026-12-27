@@ -88,7 +88,15 @@ func MoodTile(st *state.Store, item domain.ShelfItem) ui.Element {
 		Label(item.Title).
 		OnClick(func() { st.OpenShelfItem(item) }).
 		Children(func() {
-			ui.Box().Style(s.Width(4), s.Height(24), s.Radius(2), s.Background(accent), s.NoShrink(true))
+			ui.Box().
+				Style(s.Width(4), s.Height(24), s.NoShrink(true)).
+				Material(squircleglass.Surface{
+					CornerRadius: 2,
+					Fill:         accent,
+					Border:       s.Transparent,
+					BottomGlow:   0,
+				}).
+				PassThrough(true)
 			ui.Text(item.Title).Style(theme.CardTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 		})
 }
@@ -162,9 +170,9 @@ func HorizontalShelf(st *state.Store, sec domain.Section) ui.Element {
 			renderTrackList(st, trackItems)
 		case len(trackItems) > 0 && len(otherItems) > 0:
 			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
-				ui.Row().
+				theme.ApplyScrollbars(ui.Row().
 					Style(s.Overflow(s.ScrollX), s.Gap(10), s.Padding(6, theme.ContentInsetX, 12, theme.ContentInsetX), s.Width(s.Fill)).
-					ScrollbarInsets(s.Pad(0, theme.ContentInsetX)).
+					ScrollbarInsets(s.Pad(0, theme.ContentInsetX))).
 					Children(func() {
 						ui.For(otherItems, func(it domain.ShelfItem) string { return string(it.Kind) + "|" + it.ID + "|" + it.Title }, func(it domain.ShelfItem) {
 							ShelfCard(st, it)
@@ -173,9 +181,9 @@ func HorizontalShelf(st *state.Store, sec domain.Section) ui.Element {
 				renderTrackList(st, trackItems)
 			})
 		default:
-			ui.Row().
+			theme.ApplyScrollbars(ui.Row().
 				Style(s.Overflow(s.ScrollX), s.Gap(10), s.Padding(6, theme.ContentInsetX, 12, theme.ContentInsetX), s.Width(s.Fill)).
-				ScrollbarInsets(s.Pad(0, theme.ContentInsetX)).
+				ScrollbarInsets(s.Pad(0, theme.ContentInsetX))).
 				Children(func() {
 					ui.For(sec.Items, func(it domain.ShelfItem) string { return string(it.Kind) + "|" + it.ID + "|" + it.Title }, func(it domain.ShelfItem) {
 						ShelfCard(st, it)

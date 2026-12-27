@@ -274,6 +274,10 @@ type Store struct {
 	LoudnessNormalization   *ui.Signal[bool]
 	LoudnessTargetLUFS      *ui.Signal[float64]
 	LoudnessStatus          *ui.Signal[player.LoudnessStatus]
+	AudioOutputAvailable    *ui.Signal[bool]
+	AudioOutputDevices      *ui.Signal[[]domain.AudioOutputDevice]
+	AudioOutputStatus       *ui.Signal[domain.AudioOutputStatus]
+	AudioOutputPrefs        *ui.Signal[domain.AudioOutputPrefs]
 
 	// Integrations & Spotify
 	IntegrationsStatus       *ui.Signal[string]
@@ -510,6 +514,10 @@ func NewStore(
 		LoudnessNormalization:   ui.NewSignal(initial.LoudnessNormalization),
 		LoudnessTargetLUFS:      ui.NewSignal(domain.NormalizeLoudnessTargetLUFS(initial.LoudnessTargetLUFS)),
 		LoudnessStatus:          ui.NewSignal(player.LoudnessStatus{}),
+		AudioOutputAvailable:    ui.NewSignal(false),
+		AudioOutputDevices:      ui.NewSignalFunc([]domain.AudioOutputDevice(nil), equalAudioOutputDevices),
+		AudioOutputStatus:       ui.NewSignal(domain.AudioOutputStatus{}),
+		AudioOutputPrefs:        ui.NewSignal(initial.AndroidAudioOutput.Normalized()),
 
 		IntegrationsStatus:       ui.NewSignal(""),
 		IntegrationsErr:          ui.NewSignal(""),
@@ -561,6 +569,8 @@ func NewStore(
 		eng.SetLosslessTracks(initial.LosslessTracks)
 		eng.SetEqualizer(st.GlobalEqualizer.Peek(), st.cloneTrackEqualizers())
 		eng.SetLoudnessNormalization(st.LoudnessNormalization.Peek(), st.LoudnessTargetLUFS.Peek())
+		eng.SetAudioOutputPrefs(st.AudioOutputPrefs.Peek())
+		st.AudioOutputAvailable.Set(eng.AudioOutputAvailable())
 		eng.SetCallbacks(
 			func(snap player.Snapshot) {
 				st.Post(func() { st.applySnapshot(snap) })
@@ -1006,6 +1016,9 @@ func (s *Store) applySnapshot(snap player.Snapshot) {
 	s.QueueLoading.Set(snap.QueueLoading)
 	s.AudioQuality.Set(snap.Quality)
 	s.LoudnessStatus.Set(snap.Loudness)
+	s.AudioOutputAvailable.Set(snap.OutputAvailable)
+	s.AudioOutputDevices.Set(slices.Clone(snap.OutputDevices))
+	s.AudioOutputStatus.Set(snap.OutputStatus)
 	s.forwardPlaybackToIntegrations(snap)
 	if queueChanged {
 		s.persistCurrent()
@@ -1076,6 +1089,7 @@ func (s *Store) persistCurrent() {
 		TrackEqualizers:        s.cloneTrackEqualizers(),
 		LoudnessNormalization:  s.LoudnessNormalization.Peek(),
 		LoudnessTargetLUFS:     domain.NormalizeLoudnessTargetLUFS(s.LoudnessTargetLUFS.Peek()),
+		AndroidAudioOutput:     s.AudioOutputPrefs.Peek().Normalized(),
 	}
 	s.playbackSavedPosMs = posMs
 	s.playbackSavedAt = time.Now()

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -23,7 +24,10 @@ import (
 )
 
 func main() {
-	mygo.Use(updater.Plugin)
+	isMobileOS := runtime.GOOS == "android" || runtime.GOOS == "ios"
+	if !isMobileOS {
+		mygo.Use(updater.Plugin)
+	}
 	if err := fonts.Register(); err != nil {
 		log.Printf("register font: %v", err)
 	}
@@ -59,19 +63,44 @@ func main() {
 	defer stopCookieRotation()
 
 	mygo.App.WhenReady(func() {
-		mygo.App.SetMenu(appui.BuildMenuWithUpdateItem(st, updater.MenuItem()))
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "Takt",
-			Width:           1220,
-			Height:          780,
-			MinWidth:        720,
-			MinHeight:       500,
-			StateKey:        "takt-main",
-			BackgroundColor: "light-dark(#ffffff, #141416)",
-			TitleBarStyle:   mygo.TitleBarHiddenInset,
-			TitleBarHeight:  theme.TitleBarHeight,
-			Content:         ui.View(appui.AppView(st)),
-		})
+		var winOpts mygo.WindowOptions
+		switch {
+		case isMobileOS:
+			winOpts = mygo.WindowOptions{
+				Title:           "Takt",
+				BackgroundColor: "light-dark(#ffffff, #141416)",
+				Content:         ui.View(appui.AppView(st)),
+			}
+		case appui.IsMobilePlatform():
+			mygo.App.SetMenu(appui.BuildMenuWithUpdateItem(st, updater.MenuItem()))
+			winOpts = mygo.WindowOptions{
+				Title:           "Takt",
+				Width:           390,
+				Height:          844,
+				MinWidth:        320,
+				MinHeight:       568,
+				StateKey:        "takt-mobile-preview",
+				BackgroundColor: "light-dark(#ffffff, #141416)",
+				TitleBarStyle:   mygo.TitleBarHiddenInset,
+				TitleBarHeight:  theme.TitleBarHeight,
+				Content:         ui.View(appui.AppView(st)),
+			}
+		default:
+			mygo.App.SetMenu(appui.BuildMenuWithUpdateItem(st, updater.MenuItem()))
+			winOpts = mygo.WindowOptions{
+				Title:           "Takt",
+				Width:           1220,
+				Height:          780,
+				MinWidth:        720,
+				MinHeight:       500,
+				StateKey:        "takt-main",
+				BackgroundColor: "light-dark(#ffffff, #141416)",
+				TitleBarStyle:   mygo.TitleBarHiddenInset,
+				TitleBarHeight:  theme.TitleBarHeight,
+				Content:         ui.View(appui.AppView(st)),
+			}
+		}
+		win := mygo.NewWindow(winOpts)
 		st.SetWindow(win)
 		st.TryAutoConnectLossless()
 		st.LoadInitial()

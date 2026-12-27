@@ -213,6 +213,7 @@ const (
 	RouteSpotify
 	RouteSpotifyPlaylist
 	RouteSettings
+	RouteLibrary
 )
 
 // Route uniquely identifies a navigable screen and is comparable for signals/history.
@@ -290,6 +291,7 @@ type LibrarySnapshot struct {
 	TrackEqualizers        map[string]EqualizerSettings `json:"trackEqualizers,omitempty"`
 	LoudnessNormalization  bool                         `json:"loudnessNormalization,omitempty"`
 	LoudnessTargetLUFS     float64                      `json:"loudnessTargetLufs,omitempty"`
+	AndroidAudioOutput     AudioOutputPrefs             `json:"androidAudioOutput,omitempty"`
 }
 
 // AccountInfo holds non-sensitive profile metadata for a signed-in YouTube Music account.
