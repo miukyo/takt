@@ -218,6 +218,7 @@ type Engine struct {
 	offCmd   func()
 	offBg    func()
 	sysInit  bool
+	npClear  bool
 
 	dsp                *dspController
 	globalEQ           domain.EqualizerSettings
@@ -266,7 +267,7 @@ func NewEngine(yt *ytmusic.Client, art *artwork.Cache, prefs domain.LibrarySnaps
 		loudnessTargetLUFS: domain.NormalizeLoudnessTargetLUFS(prefs.LoudnessTargetLUFS),
 	}
 	e.dsp = newDSPController(e.recordMeasuredLoudness)
-	e.androidOut = newAndroidOutputManager(e.emit)
+	e.androidOut = newAndroidOutputManager(e.emit, e.StopForAppClose)
 	if e.androidOut != nil {
 		e.androidOut.SetPreferences(prefs.AndroidAudioOutput)
 	}
@@ -1198,7 +1199,14 @@ func (e *Engine) Play() {
 		e.mu.Lock()
 		e.stalledBuffering = false
 		e.activeReport.onResume(pos)
+		restoreNP := e.npClear
+		e.npClear = false
+		gen := e.loadGen
+		track := e.activeTrack
 		e.mu.Unlock()
+		if restoreNP && track.ID != "" {
+			go e.updateNowPlaying(context.Background(), gen, track, p.Duration())
+		}
 		mygo.NowPlaying.Sync()
 		e.emit()
 	}
@@ -1488,6 +1496,40 @@ func (e *Engine) CycleRepeat() {
 	if onPrefs != nil {
 		onPrefs(vol, shuf, rep)
 	}
+}
+
+// StopForAppClose pauses playback, cancels any in-flight track load, and clears
+// system media controls/notifications when the Android app task is swiped away.
+// Unlike Close, the engine stays usable if the cached process is reopened.
+func (e *Engine) StopForAppClose() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.loadGen++
+	cancel := e.activeCancel
+	e.activeCancel = nil
+	e.buffering = false
+	e.stalledBuffering = false
+	e.npClear = true
+	p := e.activePlayer
+	rep := e.activeReport
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if p != nil && p.Playing() {
+		pos := p.Position().Seconds()
+		p.Pause()
+		e.mu.Lock()
+		task := rep.onPauseTask(pos)
+		e.mu.Unlock()
+		rep.run(task)
+	}
+	mygo.NowPlaying.Clear()
+	e.emit()
 }
 
 // Close stops audio playback, releases system hooks, and halts the ticker goroutine.
@@ -3038,6 +3080,9 @@ func (e *Engine) scheduleLoadRetry(
 }
 
 func (e *Engine) updateNowPlaying(ctx context.Context, gen uint64, track domain.Track, dur time.Duration) {
+	e.mu.Lock()
+	e.npClear = false
+	e.mu.Unlock()
 	artists := make([]string, 0, len(track.Artists))
 	for _, a := range track.Artists {
 		if a.Name != "" {

@@ -6,8 +6,17 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-//go:embed InterTight-VF.ttf
-var InterTightFont []byte
+//go:embed InterTight-Regular.ttf
+var InterTightRegular []byte
+
+//go:embed InterTight-Medium.ttf
+var InterTightMedium []byte
+
+//go:embed InterTight-SemiBold.ttf
+var InterTightSemiBold []byte
+
+//go:embed InterTight-Bold.ttf
+var InterTightBold []byte
 
 //go:embed apple_lossless.svg
 var appleLosslessSVG []byte

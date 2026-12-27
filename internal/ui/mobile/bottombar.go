@@ -49,6 +49,7 @@ func bottomChrome(
 	lastExploreKind *ui.Signal[domain.RouteKind],
 	barBottomOffset ui.Reader[float32],
 	bottomChromeHeight ui.Reader[float32],
+	instantReveal bool,
 ) {
 	ui.Box().
 		Style(
@@ -89,15 +90,15 @@ func bottomChrome(
 				).
 				PassThrough(true).
 				Children(func() {
-					MiniPlayer(st)
-					BottomBar(st, lastTab, lastExploreKind)
+					MiniPlayer(st, instantReveal)
+					BottomBar(st, lastTab, lastExploreKind, instantReveal)
 				})
 		})
 }
 
 // BottomBar renders BitChord's floating frosted pill navigation bar with a gliding
 // spring active pill and horizontal drag scrubbing across the 4 primary tabs.
-func BottomBar(st *state.Store, activeTab *ui.Signal[int], lastExploreKind *ui.Signal[domain.RouteKind]) {
+func BottomBar(st *state.Store, activeTab *ui.Signal[int], lastExploreKind *ui.Signal[domain.RouteKind], instantReveal bool) {
 	pillKey := mobileTabPillKey{id: new(int)}
 	pillTr := &ui.Transition{
 		Animation:    ui.Animation{Spring: ui.SpringOptions{Duration: 280 * time.Millisecond, Bounce: 0.12}},
@@ -139,16 +140,19 @@ func BottomBar(st *state.Store, activeTab *ui.Signal[int], lastExploreKind *ui.S
 		).
 		PassThrough(true).
 		Children(func() {
+			barStyle := []s.Attr{
+				s.Width(s.Fill),
+				s.MaxWidth(460),
+				s.Height(theme.MobileNavBarHeight),
+				s.Padding(4),
+				s.Gap(4),
+				s.Align(s.Stretch),
+			}
+			if !instantReveal {
+				barStyle = append(barStyle, theme.MobileBarMotion)
+			}
 			barEl = ui.Row().
-				Style(
-					s.Width(s.Fill),
-					s.MaxWidth(460),
-					s.Height(theme.MobileNavBarHeight),
-					s.Padding(4),
-					s.Gap(4),
-					s.Align(s.Stretch),
-					theme.MobileBarMotion,
-				).
+				Style(barStyle...).
 				Material(bottomBarGlass).
 				Role(ui.RoleTabList).
 				Label("Main Navigation").

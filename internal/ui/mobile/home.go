@@ -10,7 +10,6 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
-	"takt/internal/ui/assets"
 	"takt/internal/ui/components"
 	"takt/internal/ui/icons"
 	"takt/internal/ui/theme"
@@ -35,18 +34,9 @@ func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 					}),
 				).
 				Children(func() {
-					// Wordmark on Home; large display title on pushed Browse screens.
-					ui.Row().Style(s.Align(s.Center), s.Padding(0, theme.MobilePageGutter)).Children(func() {
-						if route.Kind == domain.RouteHome {
-							ui.Dynamic(func() {
-								logoBytes := assets.SidebarLogoPNG
-								if !c.Theme().Dark {
-									logoBytes = assets.SidebarLogoBlackPNG
-								}
-								logo, _ := ui.DecodeBitmap(logoBytes)
-								ui.Image(logo).Fit(ui.Contain).Style(s.Width(86), s.Height(30))
-							})
-						} else {
+					// Home uses the top-bar wordmark; pushed Browse screens keep their title here.
+					ui.Show(func() bool { return route.Kind != domain.RouteHome }, func() {
+						ui.Row().Style(s.Align(s.Center), s.Padding(0, theme.MobilePageGutter)).Children(func() {
 							ui.Text(func() string {
 								if t := st.BrowseData.Get().Title; t != "" {
 									return t
@@ -56,7 +46,7 @@ func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 								}
 								return "Browse"
 							}).Style(theme.MobileDisplayTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						}
+						})
 					})
 
 					ui.Show(

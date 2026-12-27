@@ -137,6 +137,9 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 
 		fgAttr := func() s.Attr {
 			q := st.AudioQuality.Get()
+			if opts.OnDark {
+				return s.TextColor(s.RGBA(255, 255, 255, 0.62))
+			}
 			if !q.Lossless && canUpgrade() {
 				return s.TextColor(s.Palette.TextMuted)
 			}
@@ -179,10 +182,21 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 
 		ui.PopoverBase(btn, open, func(panel ui.Element) {
 			panel.Label("Audio Quality Details")
-			panel.Material(squircleglass.Glass{
-				CornerRadius:  theme.RadiusControl,
-				BorderOpacity: 1.0,
-			}).Style(
+			if opts.OnDark {
+				panel.Material(squircleglass.Surface{
+					CornerRadius: theme.RadiusControl,
+					Fill:         qualityPopoverDarkBg,
+					Border:       qualityPopoverDarkBorder,
+					BottomGlow:   0,
+					Shadow:       true,
+				})
+			} else {
+				panel.Material(squircleglass.Glass{
+					CornerRadius:  theme.RadiusControl,
+					BorderOpacity: 1.0,
+				})
+			}
+			panel.Style(
 				s.Direction(s.Vertical),
 				s.Width(256),
 				s.Padding(14, 16),

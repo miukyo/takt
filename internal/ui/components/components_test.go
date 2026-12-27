@@ -188,6 +188,42 @@ func TestMeterInteraction(t *testing.T) {
 	}
 }
 
+func TestAudioQualityPopoverStaysDarkOnDarkBackdrop(t *testing.T) {
+	st := state.NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	defer st.CloseIntegrations()
+	st.AudioQuality.Set(domain.AudioQuality{
+		Tier:     domain.AudioQualityLossless,
+		Codec:    "FLAC",
+		Lossless: true,
+	})
+
+	view := func() {
+		ui.Box().Style(s.Width(360), s.Height(240), s.Background(s.RGB(18, 18, 20))).Children(func() {
+			AudioQualityBadge(st, AudioQualityBadgeOptions{
+				OnDark: true,
+				Label:  "Test Audio Quality",
+			})
+		})
+	}
+	tt := ui.NewTester(view, 360, 240)
+	tt.SetDark(false)
+	tt.Advance(16 * time.Millisecond)
+	if err := tt.Click("Test Audio Quality"); err != nil {
+		t.Fatalf("open audio quality popover: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+
+	panel, ok := tt.Find("Audio Quality Details")
+	if !ok {
+		t.Fatal("audio quality popover did not open")
+	}
+	img := tt.Image()
+	pixel := img.RGBAAt(int(panel.X+panel.W/2), int(panel.Y+8))
+	if pixel.R > 100 || pixel.G > 100 || pixel.B > 110 {
+		t.Fatalf("dark popover background pixel = %v, want dark surface under light app theme", pixel)
+	}
+}
+
 func TestFlyoutMenuViewKeyboardAndClick(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

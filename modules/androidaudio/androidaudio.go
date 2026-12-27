@@ -127,6 +127,8 @@ type Engine interface {
 	Status() OutputStatus
 	// WatchStatus calls onChange whenever the active output pipeline status changes.
 	WatchStatus(onChange func(OutputStatus)) io.Closer
+	// WatchTaskRemoved calls onRemoved when the user closes (swipes away) the app task from Recents.
+	WatchTaskRemoved(onRemoved func()) io.Closer
 	// OpenStream negotiates and opens an output stream for cfg.
 	OpenStream(cfg StreamConfig) (Stream, error)
 }

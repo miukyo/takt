@@ -11,6 +11,11 @@ import (
 
 const softKeyboardThreshold = float32(120)
 
+type sheetChromeState struct {
+	dragging *ui.Signal[bool]
+	settled  *ui.Signal[bool]
+}
+
 func isRootTab(kind domain.RouteKind) bool {
 	switch kind {
 	case domain.RouteHome, domain.RouteMoods, domain.RouteCharts, domain.RouteLibrary, domain.RouteSearch:
@@ -55,6 +60,43 @@ func View(st *state.Store) {
 		initialExploreKind = cur
 	}
 	lastExploreKind := ui.NewSignal(initialExploreKind)
+
+	sheetChrome := &sheetChromeState{
+		dragging: ui.NewSignal(false),
+		settled:  ui.NewSignal(false),
+	}
+	var openSettleCancel func()
+	ui.OnCleanup(func() {
+		if openSettleCancel != nil {
+			openSettleCancel()
+			openSettleCancel = nil
+		}
+	})
+	scheduleOpenSettle := func() {
+		if openSettleCancel != nil {
+			openSettleCancel()
+		}
+		openSettleCancel = c.After(theme.MobileSheetOpenSettleDuration, func() {
+			openSettleCancel = nil
+			if st.FullViewOpen.Peek() {
+				sheetChrome.settled.Set(true)
+			}
+		})
+	}
+	ui.Watch(st.FullViewOpen.Get, func(open, _ bool) {
+		if openSettleCancel != nil {
+			openSettleCancel()
+			openSettleCancel = nil
+		}
+		if open {
+			sheetChrome.dragging.Set(false)
+			sheetChrome.settled.Set(false)
+			scheduleOpenSettle()
+			return
+		}
+		sheetChrome.dragging.Set(false)
+		sheetChrome.settled.Set(false)
+	})
 
 	ui.Watch(func() domain.Route { return st.Route.Get() }, func(r, prev domain.Route) {
 		if idx := tabIndexForRoute(r.Kind); idx >= 0 {
@@ -105,15 +147,20 @@ func View(st *state.Store) {
 		return h
 	})
 
-	chromeVisible := ui.NewMemo(func() bool {
-		if st.FullViewOpen.Get() {
-			return false
-		}
+	keyboardVisible := ui.NewMemo(func() bool {
 		return safe.Get().Bottom <= softKeyboardThreshold
 	})
 
+	chromeSuppressed := ui.NewMemo(func() bool {
+		return st.FullViewOpen.Get() && sheetChrome.settled.Get() && !sheetChrome.dragging.Get()
+	})
+
+	chromeVisible := ui.NewMemo(func() bool {
+		return keyboardVisible.Get() && !chromeSuppressed.Get()
+	})
+
 	bottomInset := ui.NewMemo(func() float32 {
-		if !chromeVisible.Get() {
+		if !keyboardVisible.Get() {
 			return safe.Get().Bottom + 20
 		}
 		return bottomChromeHeight.Get() + 20
@@ -163,16 +210,16 @@ func View(st *state.Store) {
 			)
 		})
 
-		// Floating frosted top bar with circular Back button and trailing glass pill.
+		// Floating top bar with the root wordmark or Back button and trailing glass pill.
 		TopBar(st)
 
 		// Floating frosted bottom stack (MiniPlayer above floating pill BottomBar).
 		ui.Show(chromeVisible.Get, func() {
-			bottomChrome(st, lastTab, lastExploreKind, barBottomOffset, bottomChromeHeight)
+			bottomChrome(st, lastTab, lastExploreKind, barBottomOffset, bottomChromeHeight, sheetChrome.dragging.Peek())
 		})
 
 		// Full-screen Now Playing sheet with artwork backdrop, inline lyric preview, synced lyrics, and queue.
-		NowPlaying(st)
+		NowPlaying(st, sheetChrome)
 	})
 
 	ui.ToastViewport(func(v ui.Element) {

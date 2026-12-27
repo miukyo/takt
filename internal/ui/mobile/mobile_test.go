@@ -114,6 +114,7 @@ func mountMobile(st *state.Store) func() {
 		dialogs.PlaylistCreateDialog(st)
 		dialogs.PlaylistEditDialog(st)
 		dialogs.EqualizerDialog(st)
+		dialogs.UpdateDialog(st)
 	}
 }
 
@@ -310,15 +311,6 @@ func TestMobileMiniPlayerAndNowPlayingSheet(t *testing.T) {
 	st.DurationSec.Set(215)
 	st.PositionSec.Set(42)
 	st.Progress.Set(42.0 / 215.0)
-	st.Lyrics.Set(domain.LyricsData{
-		VideoID: track1.ID,
-		Synced: []domain.LyricLine{
-			{Text: "First line under city lights", StartMs: 0, EndMs: 50000},
-			{Text: "Second line fades into dawn", StartMs: 50000, EndMs: 120000},
-		},
-	})
-	tt.Advance(32 * time.Millisecond)
-
 	// MiniPlayer should be visible above the bottom nav bar.
 	miniRect, ok := tt.Find("Open Now Playing")
 	if !ok {
@@ -340,8 +332,29 @@ func TestMobileMiniPlayerAndNowPlayingSheet(t *testing.T) {
 	if !st.FullViewOpen.Peek() {
 		t.Fatal("expected FullViewOpen = true")
 	}
+	previewBefore, ok := tt.Find("Open Synced Lyrics")
+	if !ok {
+		t.Fatalf("missing reserved inline lyric preview slot, texts=%q", tt.Texts())
+	}
+
+	st.Lyrics.Set(domain.LyricsData{
+		VideoID: track1.ID,
+		Synced: []domain.LyricLine{
+			{Text: "First line under city lights", StartMs: 0, EndMs: 50000},
+			{Text: "Second line fades into dawn", StartMs: 50000, EndMs: 120000},
+		},
+	})
+	tt.Advance(32 * time.Millisecond)
 	if !tt.HasText("First line under city lights") {
 		t.Fatalf("expected inline live lyric preview pill in Now Playing, texts=%q", tt.Texts())
+	}
+	previewAfter, ok := tt.Find("Open Synced Lyrics")
+	if !ok {
+		t.Fatal("inline lyric preview slot disappeared after lyrics loaded")
+	}
+	deltaY := previewAfter.Y - previewBefore.Y
+	if deltaY < -1 || deltaY > 1 || previewAfter.H != previewBefore.H {
+		t.Fatalf("inline lyric preview slot shifted after lyrics loaded: before=%+v after=%+v", previewBefore, previewAfter)
 	}
 
 	// Tap inline lyric preview pill to enter full synced lyrics mode.
@@ -408,6 +421,145 @@ func TestMobileMiniPlayerAndNowPlayingSheet(t *testing.T) {
 	}
 }
 
+func TestMobileNowPlayingBlocksUnderlyingChromeAndDragsToClose(t *testing.T) {
+	st := newMobileTestStore(t, true)
+	st.SetLyricsFetcher(nil)
+	track1 := domain.Track{
+		ID:          "m-flight-track",
+		Title:       "Drag Flight",
+		Artists:     []domain.ArtistRef{{ID: "UC9", Name: "Drag Artist"}},
+		Album:       &domain.AlbumRef{ID: "MPRE9", Name: "Drag Album"},
+		DurationSec: 215,
+	}
+	st.Player.PlayTracks([]domain.Track{track1}, 0, false)
+	tt := ui.NewTester(mountMobile(st), 390, 844)
+	tt.SetInsets(47, 0, 34, 0)
+	tt.SetDark(false)
+	tt.Advance(32 * time.Millisecond)
+
+	st.OpenFullView(0)
+	tt.Advance(120 * time.Millisecond)
+	if !st.FullViewOpen.Peek() {
+		t.Fatal("expected FullViewOpen = true")
+	}
+	if _, ok := tt.Find("Main Navigation"); !ok {
+		t.Fatal("bottom bar disappeared before the open transition finished")
+	}
+	if _, ok := tt.Find("Open Now Playing"); !ok {
+		t.Fatal("MiniPlayer disappeared before the open transition finished")
+	}
+	tt.Advance(420 * time.Millisecond)
+	if _, ok := tt.Find("Main Navigation"); ok {
+		t.Fatal("bottom bar remained after the open transition finished")
+	}
+	if _, ok := tt.Find("Open Now Playing"); ok {
+		t.Fatal("MiniPlayer remained after the open transition finished")
+	}
+
+	settings, ok := tt.Find("Settings")
+	if !ok {
+		t.Fatalf("missing underlying Settings button before click-through check")
+	}
+	tt.ClickAt(settings.Center())
+	tt.Advance(360 * time.Millisecond)
+	if !st.FullViewOpen.Peek() {
+		t.Fatal("click on underlying Settings closed Now Playing (click-through)")
+	}
+	if st.Route.Peek().Kind != domain.RouteHome {
+		t.Fatalf("click on underlying Settings navigated to %v", st.Route.Peek().Kind)
+	}
+
+	closeMid, ok := tt.Find("Close Now Playing")
+	if !ok {
+		t.Fatal("missing Close Now Playing before drag")
+	}
+
+	start := ui.Point{X: 195, Y: 300}
+	tt.FingerDown(start)
+	if _, ok := tt.Find("Main Navigation"); ok {
+		t.Fatal("bottom bar appeared on touch down before dragging")
+	}
+	if _, ok := tt.Find("Open Now Playing"); ok {
+		t.Fatal("MiniPlayer appeared on touch down before dragging")
+	}
+	tt.FingerMove(ui.Point{X: 195, Y: 350})
+	tt.Advance(16 * time.Millisecond)
+	if _, ok := tt.Find("Main Navigation"); !ok {
+		t.Fatal("bottom bar did not appear when drag started")
+	}
+	if _, ok := tt.Find("Open Now Playing"); !ok {
+		t.Fatal("MiniPlayer did not appear when drag started")
+	}
+	tt.FingerMove(ui.Point{X: 195, Y: 390})
+	tt.FingerUp(ui.Point{X: 195, Y: 390})
+	tt.Advance(500 * time.Millisecond)
+	if !st.FullViewOpen.Peek() {
+		t.Fatal("short drag closed Now Playing")
+	}
+	if _, ok := tt.Find("Main Navigation"); ok {
+		t.Fatal("bottom bar remained after short drag snapped back")
+	}
+	if _, ok := tt.Find("Open Now Playing"); ok {
+		t.Fatal("MiniPlayer remained after short drag snapped back")
+	}
+
+	tt.FingerDown(start)
+	tt.FingerMove(ui.Point{X: 195, Y: 360})
+	tt.FingerMove(ui.Point{X: 195, Y: 520})
+	if _, ok := tt.Find("Main Navigation"); !ok {
+		t.Fatal("bottom bar did not appear during long Now Playing drag")
+	}
+	if _, ok := tt.Find("Open Now Playing"); !ok {
+		t.Fatal("MiniPlayer did not appear during long Now Playing drag")
+	}
+	tt.FingerUp(ui.Point{X: 195, Y: 520})
+	if st.FullViewOpen.Peek() {
+		t.Fatal("drag down did not close Now Playing")
+	}
+	if tt.Image().RGBAAt(195, 800).R >= 128 || !tt.FrameRequested() {
+		t.Fatal("Now Playing exited instantly instead of fading and sliding down")
+	}
+
+	tt.Advance(150 * time.Millisecond)
+	if closeMidRect, ok := tt.Find("Close Now Playing"); ok && closeMidRect.Y <= closeMid.Y+300 {
+		t.Fatalf("close transition did not move the sheet down: before=%+v after=%+v", closeMid, closeMidRect)
+	}
+	if _, ok := tt.Find("Open Now Playing"); !ok {
+		t.Fatal("MiniPlayer disappeared during the close transition")
+	}
+	tt.Advance(450 * time.Millisecond)
+	if _, ok := tt.Find("Open Now Playing"); !ok {
+		t.Fatal("MiniPlayer did not remain after close transition")
+	}
+
+	// Closing from the chevron button must animate too, not exit on release.
+	st.OpenFullView(0)
+	tt.Advance(120 * time.Millisecond)
+	if _, ok := tt.Find("Main Navigation"); !ok {
+		t.Fatal("bottom bar missing during reopened Full View transition")
+	}
+	tt.Advance(420 * time.Millisecond)
+	if _, ok := tt.Find("Main Navigation"); ok {
+		t.Fatal("bottom bar remained after reopened Full View finished opening")
+	}
+	if err := tt.Click("Close Now Playing"); err != nil {
+		t.Fatalf("click Close Now Playing: %v", err)
+	}
+	if _, ok := tt.Find("Main Navigation"); !ok {
+		t.Fatal("bottom bar did not return when Close Now Playing started")
+	}
+	if _, ok := tt.Find("Open Now Playing"); !ok {
+		t.Fatal("MiniPlayer did not return when Close Now Playing started")
+	}
+	if tt.Image().RGBAAt(195, 800).R >= 128 || !tt.FrameRequested() {
+		t.Fatal("Close Now Playing exited instantly instead of fading and sliding down")
+	}
+	tt.Advance(520 * time.Millisecond)
+	if st.FullViewOpen.Peek() {
+		t.Fatal("FullViewOpen still set after close transition")
+	}
+}
+
 func TestMobileArtistAndAlbumDetailPages(t *testing.T) {
 	st := newMobileTestStore(t, false)
 	tt := ui.NewTester(mountMobile(st), 390, 844)
@@ -437,10 +589,10 @@ func TestMobileArtistAndAlbumDetailPages(t *testing.T) {
 	}
 
 	st.AlbumData.Set(&domain.AlbumDetail{
-		ID:     "MPRE1",
-		Title:  "After Hours",
-		Type:   "Album",
-		Year:   2026,
+		ID:      "MPRE1",
+		Title:   "After Hours",
+		Type:    "Album",
+		Year:    2026,
 		Artists: []domain.ArtistRef{{ID: "UC1", Name: "Neon Pulse"}},
 		Tracks: []domain.Track{
 			{ID: "t1", Title: "Opening Night", DurationSec: 195},
@@ -564,5 +716,117 @@ func TestMobileHideScrollbarsPolicy(t *testing.T) {
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestMobileAndroidUpdaterDialogAndPermissionFlow(t *testing.T) {
+	st := newMobileTestStore(t, false)
+	tt := ui.NewTester(mountMobile(st), 390, 844)
+	tt.SetInsets(47, 0, 34, 0)
+	tt.SetDark(true)
+	tt.Advance(32 * time.Millisecond)
+
+	rel := &domain.UpdateRelease{
+		Version:        "0.2.0",
+		Tag:            "v0.2.0",
+		ReleaseURL:     "https://github.com/miukyo/takt/releases/tag/v0.2.0",
+		Notes:          "## Highlights\n- Faster playback",
+		APKName:        "takt-0.2.0_arm64-v8a.apk",
+		APKURL:         "https://example.com/takt-0.2.0_arm64-v8a.apk",
+		APKSize:        54 * 1024 * 1024,
+		ExpectedSHA256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		SHASource:      "SHA256SUMS + GitHub",
+	}
+
+	// Available update shows top bar icon and opens frosted dialog with release notes & SHA badge.
+	st.AppUpdate.Set(domain.UpdateState{
+		Supported:          true,
+		Phase:              domain.UpdateAvailable,
+		CurrentVersion:     "0.1.5",
+		Release:            rel,
+		CanInstallPackages: false,
+	})
+	tt.Advance(32 * time.Millisecond)
+	if err := tt.Click("Update available"); err != nil {
+		t.Fatalf("expected Update available top-bar button: %v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	for _, want := range []string{"Software Update", "Download Now", "Remind Me Later", "What's New", "Highlights"} {
+		if !tt.HasText(want) {
+			t.Fatalf("available dialog missing %q, texts=%q", want, tt.Texts())
+		}
+	}
+
+	// Downloading shows top-bar percentage ring and background/cancel actions.
+	st.AppUpdate.Set(domain.UpdateState{
+		Supported:       true,
+		Phase:           domain.UpdateDownloading,
+		CurrentVersion:  "0.1.5",
+		Release:         rel,
+		DownloadedBytes: 27 * 1024 * 1024,
+		TotalBytes:      54 * 1024 * 1024,
+		Progress:        0.5,
+	})
+	tt.Advance(48 * time.Millisecond)
+	for _, want := range []string{"Continue in Background", "Cancel Download", "50"} {
+		if !tt.HasText(want) {
+			t.Fatalf("downloading state missing %q, texts=%q", want, tt.Texts())
+		}
+	}
+
+	// Permission required + denied hint + verified SHA-256 pill.
+	verifiedSHA := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+	st.AppUpdate.Set(domain.UpdateState{
+		Supported:            true,
+		Phase:                domain.UpdatePermissionRequired,
+		CurrentVersion:       "0.1.5",
+		Release:              rel,
+		Progress:             1,
+		VerifiedSHA256:       verifiedSHA,
+		LocalAPKPath:         "/cache/updates/takt-0.2.0.apk",
+		CanInstallPackages:   false,
+		PermissionDeniedHint: true,
+	})
+	tt.Advance(48 * time.Millisecond)
+	for _, want := range []string{"Install Permission", "Allow in Settings", "SHA-256 verified · abcdef01…456789"} {
+		if !tt.HasText(want) {
+			t.Fatalf("permission dialog missing %q, texts=%q", want, tt.Texts())
+		}
+	}
+
+	// Ready to install after permission granted.
+	st.AppUpdate.Set(domain.UpdateState{
+		Supported:          true,
+		Phase:              domain.UpdateReady,
+		CurrentVersion:     "0.1.5",
+		Release:            rel,
+		Progress:           1,
+		VerifiedSHA256:     verifiedSHA,
+		LocalAPKPath:       "/cache/updates/takt-0.2.0.apk",
+		CanInstallPackages: true,
+	})
+	tt.Advance(48 * time.Millisecond)
+	if !tt.HasText("Install Now") {
+		t.Fatalf("ready dialog missing Install Now, texts=%q", tt.Texts())
+	}
+
+	// Close dialog and verify Settings About Takt updater & permission rows.
+	if err := tt.Click("Later"); err != nil {
+		t.Fatalf("click Later: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	st.OpenSettings(0)
+	tt.Advance(100 * time.Millisecond)
+	for _, want := range []string{"About Takt", "Install Unknown Apps", "Allowed", "Install"} {
+		if !tt.HasText(want) {
+			t.Fatalf("settings missing %q, texts=%q", want, tt.Texts())
+		}
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Fatalf("unexpected untracked signal reads: %+v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Fatalf("unexpected static effects: %+v", se)
 	}
 }

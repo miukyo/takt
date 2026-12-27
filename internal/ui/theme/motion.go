@@ -91,12 +91,19 @@ var (
 		ExitDuration: 160 * time.Millisecond,
 		ExitEase:     ui.EaseIn,
 	}
-	MobileSheetTransition = &ui.Transition{
+	MobileSheetCloseDuration      = 450 * time.Millisecond
+	MobileSheetOpenSettleDuration = 420 * time.Millisecond
+	MobileSheetTransition         = &ui.Transition{
 		Animation:    ui.Animation{Spring: ui.SpringOptions{Duration: 320 * time.Millisecond, Bounce: 0.0}},
 		Opacity:      true,
 		Pose:         true,
-		ExitDuration: 200 * time.Millisecond,
-		ExitEase:     ui.EaseIn,
+		ExitDuration: MobileSheetCloseDuration,
+		ExitEase:     ui.Linear,
+	}
+	MobileSheetCloseTransition = &ui.Transition{
+		Animation: ui.Animation{Duration: MobileSheetCloseDuration, Ease: ui.EaseOut},
+		Opacity:   true,
+		Pose:      true,
 	}
 )
 
@@ -118,6 +125,41 @@ var (
 	PopMotion          = s.Of(ui.Animate(PopTransition), s.Enter(s.Opacity(0), s.Scale(0.75)), s.Exit(s.Opacity(0), s.Scale(0.75)))
 	MenuMotion         = s.Of(ui.Animate(MenuTransition), s.Enter(s.Opacity(0), s.Scale(0.96), s.Y(-4)))
 	FullViewMotion     = s.Of(ui.Animate(FullViewTransition), s.Enter(s.Opacity(0), s.Scale(0.97)), s.Exit(s.Opacity(0), s.Scale(0.98)))
-	MobileSheetMotion  = s.Of(ui.Animate(MobileSheetTransition), s.Enter(s.Opacity(0), s.Y(64)), s.Exit(s.Opacity(0), s.Y(64)))
+	MobileSheetMotion  = s.Of(ui.Animate(MobileSheetTransition), s.Enter(s.Opacity(0), s.Y(64)))
 	MobileBarMotion    = s.Of(ui.Animate(PopTransition), s.Enter(s.Opacity(0), s.Y(16)), s.Exit(s.Opacity(0), s.Y(16)))
 )
+
+type SharedElementKind string
+
+const (
+	SharedArtwork SharedElementKind = "artwork"
+	SharedTitle   SharedElementKind = "title"
+	SharedArtist  SharedElementKind = "artist"
+)
+
+type SharedElementMatch struct {
+	Kind    SharedElementKind
+	TrackID string
+}
+
+func SharedElement(kind SharedElementKind, trackID string) s.Attr {
+	return sharedElement(kind, trackID, false)
+}
+
+func SharedGraphicElement(kind SharedElementKind, trackID string) s.Attr {
+	return sharedElement(kind, trackID, true)
+}
+
+func sharedElement(kind SharedElementKind, trackID string, scaleContent bool) s.Attr {
+	if trackID == "" {
+		return s.Of()
+	}
+	return ui.Animate(&ui.Transition{
+		Animation:    ui.Animation{Spring: ui.SpringOptions{Duration: 360 * time.Millisecond, Bounce: 0.0}},
+		Pose:         true,
+		Opacity:      true,
+		Match:        SharedElementMatch{Kind: kind, TrackID: trackID},
+		Fly:          true,
+		ScaleContent: scaleContent,
+	})
+}

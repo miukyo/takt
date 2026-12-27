@@ -255,7 +255,12 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 	).Children(func() {
 		// Large floating cover art that gently breathes back when paused.
 		ui.Box().Style(
-			ui.Animate(theme.CardTransition),
+			s.Dynamic(func() s.Attr {
+				if tr := st.CurrentTrack.Get(); tr != nil {
+					return theme.SharedGraphicElement(theme.SharedArtwork, tr.ID)
+				}
+				return ui.Animate(theme.CardTransition)
+			}),
 			s.Dynamic(func() s.Attr {
 				if st.Playing.Get() {
 					return s.Scale(1.0)
@@ -289,6 +294,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 				s.TextColor(s.RGBA(255, 255, 255, 0.98)),
 				s.TextAlign(s.Center),
 				s.SingleLine(true),
+				s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedTitle, st) }),
 			)
 
 			ui.ButtonBase().
@@ -321,6 +327,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 						s.TextColor(s.RGBA(255, 255, 255, 0.72)),
 						s.TextAlign(s.Center),
 						s.SingleLine(true),
+						s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedArtist, st) }),
 					)
 				})
 		})

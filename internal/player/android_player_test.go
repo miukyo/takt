@@ -108,8 +108,9 @@ type fakeAndroidEngine struct {
 	openCount   int
 	streams     []*fakeAndroidStream
 	onOpen      func(cfg androidaudio.StreamConfig, idx int) *fakeAndroidStream
-	devWatchers []func([]androidaudio.OutputDevice)
-	stWatchers  []func(androidaudio.OutputStatus)
+	devWatchers    []func([]androidaudio.OutputDevice)
+	stWatchers     []func(androidaudio.OutputStatus)
+	taskRmWatchers []func()
 }
 
 func (f *fakeAndroidEngine) ListOutputs() []androidaudio.OutputDevice {
@@ -146,6 +147,22 @@ func (f *fakeAndroidEngine) WatchStatus(cb func(androidaudio.OutputStatus)) io.C
 	f.mu.Unlock()
 	cb(st)
 	return noopCloser{}
+}
+
+func (f *fakeAndroidEngine) WatchTaskRemoved(cb func()) io.Closer {
+	f.mu.Lock()
+	f.taskRmWatchers = append(f.taskRmWatchers, cb)
+	f.mu.Unlock()
+	return noopCloser{}
+}
+
+func (f *fakeAndroidEngine) triggerTaskRemoved() {
+	f.mu.Lock()
+	ws := append([]func(){}, f.taskRmWatchers...)
+	f.mu.Unlock()
+	for _, w := range ws {
+		w()
+	}
 }
 
 func (f *fakeAndroidEngine) OpenStream(cfg androidaudio.StreamConfig) (androidaudio.Stream, error) {
@@ -475,7 +492,7 @@ func TestAndroidPlayerDisconnectReopensAndPrefs(t *testing.T) {
 			return s
 		},
 	}
-	mgr := newAndroidOutputManagerWithEngine(eng, nil)
+	mgr := newAndroidOutputManagerWithEngine(eng, nil, nil)
 	defer mgr.Close()
 
 	dec := &fakePCMDecoder{rate: 48000, ch: 2, total: 4096, sample: 0.2}
@@ -522,4 +539,62 @@ func TestAndroidPlayerDisconnectReopensAndPrefs(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("expected live SetPreferredDevice(7) call")
+}
+
+func TestAndroidTaskRemovedStopsPlayback(t *testing.T) {
+	eng := &fakeAndroidEngine{
+		status: androidaudio.OutputStatus{
+			Active:           true,
+			OutputFormat:     androidaudio.FormatPCM16,
+			OutputSampleRate: 48000,
+			OutputBitDepth:   16,
+		},
+	}
+	e := NewEngine(nil, nil, domain.LibrarySnapshot{})
+	defer e.Close()
+	mgr := newAndroidOutputManagerWithEngine(eng, e.emit, e.StopForAppClose)
+	defer mgr.Close()
+
+	dec := &fakePCMDecoder{rate: 48000, ch: 2, total: 48000 * 10, sample: 0.1}
+	p, err := mgr.OpenPlayer(dec, streamProbe{sampleRateHz: 48000, channels: 2, bitDepth: 16}, false, e.dsp)
+	if err != nil {
+		t.Fatalf("OpenPlayer failed: %v", err)
+	}
+	e.mu.Lock()
+	e.activePlayer = p
+	e.activeTrack = domain.Track{ID: "vid1", Title: "Song"}
+	e.buffering = true
+	e.mu.Unlock()
+
+	p.Play()
+	if !p.Playing() {
+		t.Fatal("expected player to be playing")
+	}
+
+	eng.triggerTaskRemoved()
+
+	if p.Playing() {
+		t.Fatal("expected player to pause on task removal")
+	}
+	e.mu.Lock()
+	buffering := e.buffering
+	npClear := e.npClear
+	e.mu.Unlock()
+	if buffering {
+		t.Fatal("expected buffering to be cancelled on task removal")
+	}
+	if !npClear {
+		t.Fatal("expected npClear to be set on task removal")
+	}
+
+	e.Play()
+	if !p.Playing() {
+		t.Fatal("expected player to resume on Play after reopen")
+	}
+	e.mu.Lock()
+	npClear = e.npClear
+	e.mu.Unlock()
+	if npClear {
+		t.Fatal("expected npClear to reset after Play")
+	}
 }

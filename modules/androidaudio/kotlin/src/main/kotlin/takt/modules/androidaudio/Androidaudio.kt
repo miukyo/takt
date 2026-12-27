@@ -47,6 +47,7 @@ private class AndroidAudioEngine : Engine {
 
     private val deviceListeners = CopyOnWriteArrayList<(List<OutputDevice>) -> Unit>()
     private val statusListeners = CopyOnWriteArrayList<(OutputStatus) -> Unit>()
+    private val taskRemovedListeners = CopyOnWriteArrayList<() -> Unit>()
     private val callbackHandler = Handler(Looper.getMainLooper())
     private val callbackRegistered = AtomicReference(false)
 
@@ -137,7 +138,30 @@ private class AndroidAudioEngine : Engine {
         }
     }
 
+    override fun watchTaskRemoved(onRemoved: () -> Unit): AutoCloseable {
+        taskRemovedListeners.add(onRemoved)
+        TaskRemovalService.setCallback {
+            for (cb in taskRemovedListeners) {
+                try {
+                    cb()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        TaskRemovalService.ensureStarted(Native.context)
+        return NativeCloser {
+            taskRemovedListeners.remove(onRemoved)
+            if (taskRemovedListeners.isEmpty()) {
+                TaskRemovalService.setCallback(null)
+                TaskRemovalService.stop(Native.context)
+            }
+        }
+    }
+
     override fun openStream(cfg: StreamConfig): Stream {
+        if (taskRemovedListeners.isNotEmpty()) {
+            TaskRemovalService.ensureStarted(Native.context)
+        }
         val prefs = prefsRef.get()
         val am = audioManager
         val target = AudioRouting.resolveTarget(am, prefs.preferredDeviceID)

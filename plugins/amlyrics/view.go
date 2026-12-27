@@ -31,6 +31,7 @@ type ViewOptions struct {
 	NoBlur           bool
 	BlurEnabled      func() bool      // Optional reactive override controlling unfocused-line blur.
 	ShowTranslations *ui.Signal[bool] // Optional shared signal for translation/romanization visibility.
+	SidePadding      float32          // Optional horizontal padding around lyrics; zero uses the compact/default value.
 	BottomPad        float32
 	TopMargin        float32
 	BottomMargin     float32
@@ -778,6 +779,9 @@ func View(opts ViewOptions) ui.Element {
 		topPad = 16
 		sidePad = 10
 	}
+	if opts.SidePadding > 0 {
+		sidePad = opts.SidePadding
+	}
 	defaultLineGap, defaultPadX, _, _ := lyricMetricsForFont(defaultFontSize, opts.Compact)
 	var fontSizeMemo ui.Reader[float32]
 	var recenterPending *ui.Signal[bool]
@@ -1015,158 +1019,161 @@ func View(opts ViewOptions) ui.Element {
 			)
 
 		root.Children(func() {
-		ui.Show(initialScrollPending.Get, func() {
-			ui.AfterFrame(func() {
-				if userScrolling.Peek() {
-					return
-				}
-				idx := activeIdxSig.Peek()
-				st := ui.Untrack(opts.State)
-				if idx < 0 || !st.HasSynced() {
-					return
-				}
-				src := st.Active()
-				if src != nil && scrollToLine(idx, c.Preferences().ReduceMotion) {
-					initialScrollPending.Set(false)
-				}
-			})
-		})
-
-		if fontSizeMemo != nil {
-			ui.Show(recenterPending.Get, func() {
+			ui.Show(initialScrollPending.Get, func() {
 				ui.AfterFrame(func() {
-					if !alive.Load() {
+					if userScrolling.Peek() {
 						return
 					}
-					if !userScrolling.Peek() {
-						idx := activeIdxSig.Peek()
-						st := ui.Untrack(opts.State)
-						if idx >= 0 && st.HasSynced() && st.Active() != nil {
-							scrollToLine(idx, true)
-						}
+					idx := activeIdxSig.Peek()
+					st := ui.Untrack(opts.State)
+					if idx < 0 || !st.HasSynced() {
+						return
 					}
-					recenterPending.Set(false)
+					src := st.Active()
+					if src != nil && scrollToLine(idx, c.Preferences().ReduceMotion) {
+						initialScrollPending.Set(false)
+					}
 				})
 			})
-		}
 
-		ui.Dynamic(func() {
-			st := opts.State()
-			pal := resolvePalette(c.Theme(), opts.OnDarkBackdrop)
-
-			switch {
-			case st.Loading:
-				activeLinesMu.Lock()
-				activeSynced = false
-				activeLines = nil
-				activeLinesMu.Unlock()
-				lineHeightsMu.Lock()
-				lineBtns = nil
-				linePaintEls = nil
-				lineTiers = nil
-				gapEls = nil
-				lineHeightsMu.Unlock()
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Margin(topPad+48, 0, bottomPad, 0),
-					s.Padding(0, sidePad),
-					s.Gap(10),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).Children(func() {
-					ui.Spinner().Label("Loading lyrics")
-					ui.Text("Loading lyrics…").Style(s.FontSize(13), s.TextColor(pal.muted))
+			if fontSizeMemo != nil {
+				ui.Show(recenterPending.Get, func() {
+					ui.AfterFrame(func() {
+						if !alive.Load() {
+							return
+						}
+						if !userScrolling.Peek() {
+							idx := activeIdxSig.Peek()
+							st := ui.Untrack(opts.State)
+							if idx >= 0 && st.HasSynced() && st.Active() != nil {
+								scrollToLine(idx, true)
+							}
+						}
+						recenterPending.Set(false)
+					})
 				})
+			}
 
-			case st.Active() == nil:
-				activeLinesMu.Lock()
-				activeSynced = false
-				activeLines = nil
-				activeLinesMu.Unlock()
-				lineHeightsMu.Lock()
-				lineBtns = nil
-				linePaintEls = nil
-				lineTiers = nil
-				gapEls = nil
-				lineHeightsMu.Unlock()
-				msg := st.Err
-				if msg == "" {
-					msg = "Play a song to view synced or plain lyrics."
-				}
-				title := "No Lyrics"
-				if st.Err != "" {
-					title = "Lyrics Unavailable"
-				}
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Margin(topPad+40, 0, bottomPad, 0),
-					s.Padding(0, sidePad+12),
-					s.Gap(10),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).Children(func() {
-					if opts.EmptyIcon != nil {
-						ui.Box().Style(
-							s.Width(48),
-							s.Height(48),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-						).Material(squircleglass.Surface{
-							CornerRadius: 14,
-							Fill:         pal.emptyIconBg,
-							Border:       s.Transparent,
-							BottomGlow:   0,
-						}).Children(func() {
-							ui.Icon(opts.EmptyIcon).Style(s.Width(22), s.Height(22), s.TextColor(pal.muted))
+			ui.Dynamic(func() {
+				st := opts.State()
+				pal := resolvePalette(c.Theme(), opts.OnDarkBackdrop)
+
+				switch {
+				case st.Loading:
+					activeLinesMu.Lock()
+					activeSynced = false
+					activeLines = nil
+					activeLinesMu.Unlock()
+					lineHeightsMu.Lock()
+					lineBtns = nil
+					linePaintEls = nil
+					lineTiers = nil
+					gapEls = nil
+					lineHeightsMu.Unlock()
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Margin(topPad+48, 0, bottomPad, 0),
+						s.Padding(0, sidePad),
+						s.Gap(10),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						ui.Spinner().Label("Loading lyrics")
+						ui.Text("Loading lyrics…").Style(s.FontSize(13), s.TextColor(pal.muted))
+					})
+
+				case st.Active() == nil:
+					activeLinesMu.Lock()
+					activeSynced = false
+					activeLines = nil
+					activeLinesMu.Unlock()
+					lineHeightsMu.Lock()
+					lineBtns = nil
+					linePaintEls = nil
+					lineTiers = nil
+					gapEls = nil
+					lineHeightsMu.Unlock()
+					msg := st.Err
+					if msg == "" {
+						msg = "Play a song to view synced or plain lyrics."
+					}
+					title := "No Lyrics"
+					if st.Err != "" {
+						title = "Lyrics Unavailable"
+					}
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Margin(topPad+40, 0, bottomPad, 0),
+						s.Padding(0, sidePad+12),
+						s.Gap(10),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						if opts.EmptyIcon != nil {
+							ui.Box().Style(
+								s.Width(48),
+								s.Height(48),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).Material(squircleglass.Surface{
+								CornerRadius: 14,
+								Fill:         pal.emptyIconBg,
+								Border:       s.Transparent,
+								BottomGlow:   0,
+							}).Children(func() {
+								ui.Icon(opts.EmptyIcon).Style(s.Width(22), s.Height(22), s.TextColor(pal.muted))
+							})
+						}
+						ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(pal.active))
+						ui.Text(msg).Style(s.FontSize(13), s.TextColor(pal.muted), s.TextAlign(s.Center))
+					})
+
+				default:
+					src := st.Active()
+					lines := src.Lines
+					synced := src.IsWordSynced || src.IsLineSynced
+					gaps := []InstrumentalGap(nil)
+					if synced {
+						gaps = FindInstrumentalGaps(lines)
+					}
+					gapByLine := make(map[int]int, len(gaps))
+					for gi, g := range gaps {
+						gapByLine[g.InsertBeforeIndex] = gi
+					}
+					initAct := activeStateSig.Peek()
+					lineHeightsMu.Lock()
+					lineBtns = make([]ui.Element, len(lines))
+					linePaintEls = make([]ui.Element, len(lines))
+					lineTiers = make([]*ui.Signal[uint8], len(lines))
+					gapEls = make([]ui.Element, len(gaps))
+					lineHeightsMu.Unlock()
+
+					activeLinesMu.Lock()
+					activeSynced = synced
+					activeWordSynced = src.IsWordSynced
+					activeLines = lines
+					lastPostedAct = initAct
+					activeLinesMu.Unlock()
+
+					hasAlt := hasAnyTranslations(lines)
+					trShown := showTranslations.Get()
+
+					colGapAttr := s.Gap(defaultLineGap)
+					if fontSizeMemo != nil {
+						colGapAttr = s.Dynamic(func() s.Attr {
+							lg, _, _, _ := lyricMetricsForFont(fontSizeMemo.Get(), opts.Compact)
+							return s.Gap(lg)
 						})
 					}
-					ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(pal.active))
-					ui.Text(msg).Style(s.FontSize(13), s.TextColor(pal.muted), s.TextAlign(s.Center))
-				})
-
-			default:
-				src := st.Active()
-				lines := src.Lines
-				synced := src.IsWordSynced || src.IsLineSynced
-				gaps := []InstrumentalGap(nil)
-				if synced {
-					gaps = FindInstrumentalGaps(lines)
-				}
-				gapByLine := make(map[int]int, len(gaps))
-				for gi, g := range gaps {
-					gapByLine[g.InsertBeforeIndex] = gi
-				}
-				initAct := activeStateSig.Peek()
-				lineHeightsMu.Lock()
-				lineBtns = make([]ui.Element, len(lines))
-				linePaintEls = make([]ui.Element, len(lines))
-				lineTiers = make([]*ui.Signal[uint8], len(lines))
-				gapEls = make([]ui.Element, len(gaps))
-				lineHeightsMu.Unlock()
-
-				activeLinesMu.Lock()
-				activeSynced = synced
-				activeWordSynced = src.IsWordSynced
-				activeLines = lines
-				lastPostedAct = initAct
-				activeLinesMu.Unlock()
-
-				hasAlt := hasAnyTranslations(lines)
-				trShown := showTranslations.Get()
-
-				colGapAttr := s.Gap(defaultLineGap)
-				if fontSizeMemo != nil {
-					colGapAttr = s.Dynamic(func() s.Attr {
-						lg, _, _, _ := lyricMetricsForFont(fontSizeMemo.Get(), opts.Compact)
-						return s.Gap(lg)
-					})
-				}
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Margin(topPad, 0, bottomPad, 0),
-					s.Padding(0, sidePad),
-					colGapAttr,
-				).Children(func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Margin(topPad, 0, bottomPad, 0),
+						s.Padding(0, sidePad),
+						colGapAttr,
+					).OnScroll(func(_ ui.ScrollEvent) bool {
+						pauseAutoScroll()
+						return false
+					}).Children(func() {
 						for i, ln := range lines {
 							if gi, hasGap := gapByLine[i]; hasGap {
 								var gapEl ui.Element
@@ -1573,8 +1580,8 @@ func View(opts ViewOptions) ui.Element {
 							})
 						})
 					})
-			}
-		})
+				}
+			})
 		})
 	})
 

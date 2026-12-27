@@ -961,6 +961,113 @@ func TestMountedLyricsScrollActiveLineIntoPosition(t *testing.T) {
 	}
 }
 
+func TestManualTouchScrollPausesAutoScroll(t *testing.T) {
+	lines := make([]Line, 30)
+	for i := range lines {
+		lines[i] = Line{
+			Text:    fmt.Sprintf("Touch scroll line %d", i),
+			StartMs: int64(i) * 1000,
+			EndMs:   int64(i+1) * 1000,
+		}
+	}
+	state := ui.NewSignalFunc(State{
+		VideoID: "touch-scroll",
+		Sources: []*SourceResult{{
+			Provider:     "test",
+			IsLineSynced: true,
+			Lines:        lines,
+		}},
+		ActiveIndex: 15,
+	}, nil)
+	position := ui.NewSignal(15.5)
+	view := func() {
+		ui.Box().Style(s.Width(390), s.Height(400)).Children(func() {
+			View(ViewOptions{
+				State:       state.Get,
+				PositionSec: position.Get,
+				Playing:     func() bool { return false },
+				Compact:     true,
+				NoBlur:      true,
+			})
+		})
+	}
+	tt := ui.NewTester(view, 390, 400)
+	for range 4 {
+		tt.Advance(16 * time.Millisecond)
+	}
+
+	active, ok := tt.Find("Touch scroll line 15")
+	if !ok {
+		t.Fatal("active lyric line is missing")
+	}
+	startY := active.Center().Y
+	start := ui.Point{X: active.Center().X, Y: startY}
+	end := ui.Point{X: start.X, Y: start.Y - 100}
+	tt.FingerDown(start)
+	tt.FingerMove(end)
+	tt.FingerUp(end)
+	tt.Advance(1200 * time.Millisecond)
+
+	next, ok := tt.Find("Touch scroll line 16")
+	if !ok {
+		t.Fatal("next lyric line is missing after touch scroll")
+	}
+	manualY := next.Center().Y
+	if manualY >= startY {
+		t.Fatalf("touch did not scroll lyrics upward: line 15 center=%.1f, line 16 center after scroll=%.1f", startY, manualY)
+	}
+
+	position.Set(16.5)
+	tt.Advance(16 * time.Millisecond)
+	next, ok = tt.Find("Touch scroll line 16")
+	if !ok {
+		t.Fatal("next lyric line disappeared after playback advanced")
+	}
+	if moved := next.Center().Y - manualY; moved < -1 || moved > 1 {
+		t.Fatalf("playback auto-scroll moved lyric by %.1f px during manual-scroll pause", moved)
+	}
+}
+
+func TestLyricsViewSidePaddingOption(t *testing.T) {
+	lineRect := func(sidePadding float32) ui.Rect {
+		state := ui.NewSignalFunc(State{
+			VideoID: "side-padding",
+			Sources: []*SourceResult{{
+				Provider:     "test",
+				IsLineSynced: true,
+				Lines:        []Line{{Text: "Side padded lyric", StartMs: 0, EndMs: 1000}},
+			}},
+			ActiveIndex: 0,
+		}, nil)
+		view := func() {
+			ui.Box().Style(s.Width(360), s.Height(500)).Children(func() {
+				View(ViewOptions{
+					State:       state.Get,
+					PositionSec: func() float64 { return 0.5 },
+					Playing:     func() bool { return false },
+					SidePadding: sidePadding,
+					NoBlur:      true,
+				})
+			})
+		}
+		tt := ui.NewTesterWith(view, 360, 500, ui.TesterOptions{ReduceMotion: true})
+		for range 3 {
+			tt.Advance(time.Millisecond)
+		}
+		rect, ok := tt.Find("Side padded lyric")
+		if !ok {
+			t.Fatal("lyric line was not rendered")
+		}
+		return rect
+	}
+
+	defaultRect := lineRect(0)
+	customRect := lineRect(40)
+	if customRect.X-defaultRect.X < 25 {
+		t.Fatalf("custom side padding moved lyric by %.1f px; want at least 25 px", customRect.X-defaultRect.X)
+	}
+}
+
 func TestBlurredLyricMaskAndCentering(t *testing.T) {
 	lines := make([]Line, 28)
 	for i := range lines {

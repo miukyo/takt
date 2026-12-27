@@ -21,10 +21,12 @@ type androidOutputManager struct {
 	active    *androidPlayer
 	offDev    io.Closer
 	offStatus io.Closer
+	offTask   io.Closer
 	onChange  func()
+	onTaskRm  func()
 }
 
-func newAndroidOutputManager(onChange func()) *androidOutputManager {
+func newAndroidOutputManager(onChange func(), onTaskRemoved func()) *androidOutputManager {
 	eng, err := androidaudio.NewEngine()
 	if err != nil {
 		if !errors.Is(err, errors.ErrUnsupported) {
@@ -32,10 +34,10 @@ func newAndroidOutputManager(onChange func()) *androidOutputManager {
 		}
 		return nil
 	}
-	return newAndroidOutputManagerWithEngine(eng, onChange)
+	return newAndroidOutputManagerWithEngine(eng, onChange, onTaskRemoved)
 }
 
-func newAndroidOutputManagerWithEngine(eng androidaudio.Engine, onChange func()) *androidOutputManager {
+func newAndroidOutputManagerWithEngine(eng androidaudio.Engine, onChange func(), onTaskRemoved func()) *androidOutputManager {
 	if eng == nil {
 		return nil
 	}
@@ -43,6 +45,7 @@ func newAndroidOutputManagerWithEngine(eng androidaudio.Engine, onChange func())
 		engine:   eng,
 		prefs:    domain.AudioOutputPrefs{}.Normalized(),
 		onChange: onChange,
+		onTaskRm: onTaskRemoved,
 	}
 	m.devices = convertOutputDevices(eng.ListOutputs())
 	m.status = convertOutputStatus(eng.Status())
@@ -68,6 +71,16 @@ func newAndroidOutputManagerWithEngine(eng androidaudio.Engine, onChange func())
 			cb()
 		}
 	})
+	if m.onTaskRm != nil {
+		m.offTask = eng.WatchTaskRemoved(func() {
+			m.mu.Lock()
+			cb := m.onTaskRm
+			m.mu.Unlock()
+			if cb != nil {
+				cb()
+			}
+		})
+	}
 	return m
 }
 
@@ -76,8 +89,8 @@ func (m *androidOutputManager) Close() {
 		return
 	}
 	m.mu.Lock()
-	offDev, offStatus := m.offDev, m.offStatus
-	m.offDev, m.offStatus = nil, nil
+	offDev, offStatus, offTask := m.offDev, m.offStatus, m.offTask
+	m.offDev, m.offStatus, m.offTask = nil, nil, nil
 	m.active = nil
 	m.mu.Unlock()
 	if offDev != nil {
@@ -85,6 +98,9 @@ func (m *androidOutputManager) Close() {
 	}
 	if offStatus != nil {
 		_ = offStatus.Close()
+	}
+	if offTask != nil {
+		_ = offTask.Close()
 	}
 }
 

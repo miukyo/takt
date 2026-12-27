@@ -169,8 +169,8 @@ func TestCacheShrinksOversizedArtworkOnDisk(t *testing.T) {
 		return buf.Bytes()
 	}
 
-	opaquePNG := makeNoisyPNG(800, 800, false)
-	alphaPNG := makeNoisyPNG(800, 800, true)
+	opaquePNG := makeNoisyPNG(defaultMaxSide+320, defaultMaxSide+320, false)
+	alphaPNG := makeNoisyPNG(defaultMaxSide+320, defaultMaxSide+320, true)
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)

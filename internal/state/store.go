@@ -24,6 +24,7 @@ import (
 	"takt/internal/lossless"
 	"takt/internal/player"
 	"takt/internal/storage"
+	"takt/internal/updater"
 	"takt/internal/ytmusic"
 	"takt/plugins/amlyrics"
 )
@@ -42,9 +43,9 @@ type Store struct {
 	winMu sync.RWMutex
 	win   *mygo.Window
 
-	cancelMu      sync.Mutex
-	navCancel     context.CancelFunc
-	searchCancel  context.CancelFunc
+	cancelMu            sync.Mutex
+	navCancel           context.CancelFunc
+	searchCancel        context.CancelFunc
 	suggestCancel       context.CancelFunc
 	lyricsCancel        context.CancelFunc
 	losslessCheckCancel context.CancelFunc
@@ -53,10 +54,10 @@ type Store struct {
 	suggestGen          atomic.Uint64
 	lyricsGen           atomic.Uint64
 	losslessCheckGen    atomic.Uint64
-	browseCont    *pages.PageContinuation
-	searchCont    *pages.PageContinuation
-	loadedInit    atomic.Bool
-	toastFn       func(string)
+	browseCont          *pages.PageContinuation
+	searchCont          *pages.PageContinuation
+	loadedInit          atomic.Bool
+	toastFn             func(string)
 
 	homeCacheMu    sync.RWMutex
 	homeCache      map[string]cachedBrowse
@@ -145,6 +146,10 @@ type Store struct {
 	losslessAutoCancel  func()
 	losslessAutoTried   bool
 	openExternalFn      func(string) error
+
+	updaterMu             sync.Mutex
+	androidUpdater        *updater.Service
+	updateDialogAutoShown bool
 
 	// Authentication / Account
 	AuthDialog           *ui.Signal[bool]
@@ -278,43 +283,45 @@ type Store struct {
 	AudioOutputDevices      *ui.Signal[[]domain.AudioOutputDevice]
 	AudioOutputStatus       *ui.Signal[domain.AudioOutputStatus]
 	AudioOutputPrefs        *ui.Signal[domain.AudioOutputPrefs]
+	AppUpdate               *ui.Signal[domain.UpdateState]
+	UpdateDialogOpen        *ui.Signal[bool]
 
 	// Integrations & Spotify
-	IntegrationsStatus       *ui.Signal[string]
-	IntegrationsErr          *ui.Signal[string]
-	IntegrationsBusy         *ui.Signal[bool]
-	SpotifyConnected         *ui.Signal[bool]
+	IntegrationsStatus            *ui.Signal[string]
+	IntegrationsErr               *ui.Signal[string]
+	IntegrationsBusy              *ui.Signal[bool]
+	SpotifyConnected              *ui.Signal[bool]
 	LosslessConnected             *ui.Signal[bool]
 	LosslessMode                  *ui.Signal[string]
 	CurrentTrackLosslessAvailable *ui.Signal[bool]
 	LosslessStatus                *ui.Signal[string]
-	SpotifyDisplayName       *ui.Signal[string]
-	SpotifySpDcInput         *ui.Signal[string]
-	SpotifyURLInput          *ui.Signal[string]
-	SpotifyPlaylists         *ui.Signal[[]spotify.PlaylistSummary]
-	SpotifyActivePlaylist    *ui.Signal[*spotify.PlaylistDetail]
-	SpotifyLoading           *ui.Signal[bool]
-	SpotifyErr               *ui.Signal[string]
-	SpotifyImportBusy        *ui.Signal[bool]
-	SpotifyImportProgress    *ui.Signal[string]
-	DiscordEnabled           *ui.Signal[bool]
-	DiscordAppID             *ui.Signal[string]
-	DiscordActivityType      *ui.Signal[int]
-	DiscordStatusDisplayType *ui.Signal[int]
-	DiscordShowWhenPaused    *ui.Signal[bool]
-	DiscordShowListenButton  *ui.Signal[bool]
-	DiscordConnected         *ui.Signal[bool]
-	DiscordLastErr           *ui.Signal[string]
-	LastFMEnabled            *ui.Signal[bool]
-	LastFMAPIKey             *ui.Signal[string]
-	LastFMAPISecret          *ui.Signal[string]
-	LastFMUsername           *ui.Signal[string]
-	LastFMPolling            *ui.Signal[bool]
-	ListenBrainzEnabled      *ui.Signal[bool]
-	ListenBrainzToken        *ui.Signal[string]
-	ListenBrainzUsername     *ui.Signal[string]
-	ListenBrainzBaseURL      *ui.Signal[string]
-	ScrobblePendingCount     *ui.Signal[int]
+	SpotifyDisplayName            *ui.Signal[string]
+	SpotifySpDcInput              *ui.Signal[string]
+	SpotifyURLInput               *ui.Signal[string]
+	SpotifyPlaylists              *ui.Signal[[]spotify.PlaylistSummary]
+	SpotifyActivePlaylist         *ui.Signal[*spotify.PlaylistDetail]
+	SpotifyLoading                *ui.Signal[bool]
+	SpotifyErr                    *ui.Signal[string]
+	SpotifyImportBusy             *ui.Signal[bool]
+	SpotifyImportProgress         *ui.Signal[string]
+	DiscordEnabled                *ui.Signal[bool]
+	DiscordAppID                  *ui.Signal[string]
+	DiscordActivityType           *ui.Signal[int]
+	DiscordStatusDisplayType      *ui.Signal[int]
+	DiscordShowWhenPaused         *ui.Signal[bool]
+	DiscordShowListenButton       *ui.Signal[bool]
+	DiscordConnected              *ui.Signal[bool]
+	DiscordLastErr                *ui.Signal[string]
+	LastFMEnabled                 *ui.Signal[bool]
+	LastFMAPIKey                  *ui.Signal[string]
+	LastFMAPISecret               *ui.Signal[string]
+	LastFMUsername                *ui.Signal[string]
+	LastFMPolling                 *ui.Signal[bool]
+	ListenBrainzEnabled           *ui.Signal[bool]
+	ListenBrainzToken             *ui.Signal[string]
+	ListenBrainzUsername          *ui.Signal[string]
+	ListenBrainzBaseURL           *ui.Signal[string]
+	ScrobblePendingCount          *ui.Signal[int]
 }
 
 type cachedBrowse struct {
@@ -356,7 +363,7 @@ func NewStore(
 			queueIndex = len(queue) - 1
 		}
 		t := queue[queueIndex]
-		currentTrack = &t
+		currentTrack = currentTrackWithHighResArtwork(&t)
 		positionSec = float64(max(initial.PlaybackPositionMs, 0)) / 1000
 		durationSec = float64(max(t.DurationSec, 0))
 		if durationSec > 0 {
@@ -518,42 +525,44 @@ func NewStore(
 		AudioOutputDevices:      ui.NewSignalFunc([]domain.AudioOutputDevice(nil), equalAudioOutputDevices),
 		AudioOutputStatus:       ui.NewSignal(domain.AudioOutputStatus{}),
 		AudioOutputPrefs:        ui.NewSignal(initial.AndroidAudioOutput.Normalized()),
+		AppUpdate:               ui.NewSignalFunc(domain.UpdateState{}, domain.UpdateState.Equal),
+		UpdateDialogOpen:        ui.NewSignal(false),
 
-		IntegrationsStatus:       ui.NewSignal(""),
-		IntegrationsErr:          ui.NewSignal(""),
-		IntegrationsBusy:         ui.NewSignal(false),
-		SpotifyConnected:         ui.NewSignal(false),
+		IntegrationsStatus:            ui.NewSignal(""),
+		IntegrationsErr:               ui.NewSignal(""),
+		IntegrationsBusy:              ui.NewSignal(false),
+		SpotifyConnected:              ui.NewSignal(false),
 		LosslessConnected:             ui.NewSignal(false),
 		LosslessMode:                  ui.NewSignal(domain.LosslessModeManual),
 		CurrentTrackLosslessAvailable: ui.NewSignal(false),
 		LosslessStatus:                ui.NewSignal(""),
-		SpotifyDisplayName:       ui.NewSignal(""),
-		SpotifySpDcInput:         ui.NewSignal(""),
-		SpotifyURLInput:          ui.NewSignal(""),
-		SpotifyPlaylists:         ui.NewSignalFunc([]spotify.PlaylistSummary{}, nil),
-		SpotifyActivePlaylist:    ui.NewSignalFunc[*spotify.PlaylistDetail](nil, nil),
-		SpotifyLoading:           ui.NewSignal(false),
-		SpotifyErr:               ui.NewSignal(""),
-		SpotifyImportBusy:        ui.NewSignal(false),
-		SpotifyImportProgress:    ui.NewSignal(""),
-		DiscordEnabled:           ui.NewSignal(defaultInteg.Discord.Enabled),
-		DiscordAppID:             ui.NewSignal(defaultInteg.Discord.AppID),
-		DiscordActivityType:      ui.NewSignal(defaultInteg.Discord.ActivityType),
-		DiscordStatusDisplayType: ui.NewSignal(defaultInteg.Discord.StatusDisplayType),
-		DiscordShowWhenPaused:    ui.NewSignal(defaultInteg.Discord.ShowWhenPaused),
-		DiscordShowListenButton:  ui.NewSignal(defaultInteg.Discord.ShowListenButton),
-		DiscordConnected:         ui.NewSignal(false),
-		DiscordLastErr:           ui.NewSignal(""),
-		LastFMEnabled:            ui.NewSignal(defaultInteg.LastFM.Enabled),
-		LastFMAPIKey:             ui.NewSignal(defaultInteg.LastFM.APIKey),
-		LastFMAPISecret:          ui.NewSignal(defaultInteg.LastFM.APISecret),
-		LastFMUsername:           ui.NewSignal(defaultInteg.LastFM.Username),
-		LastFMPolling:            ui.NewSignal(false),
-		ListenBrainzEnabled:      ui.NewSignal(defaultInteg.ListenBrainz.Enabled),
-		ListenBrainzToken:        ui.NewSignal(defaultInteg.ListenBrainz.Token),
-		ListenBrainzUsername:     ui.NewSignal(defaultInteg.ListenBrainz.Username),
-		ListenBrainzBaseURL:      ui.NewSignal(defaultInteg.ListenBrainz.BaseURL),
-		ScrobblePendingCount:     ui.NewSignal(0),
+		SpotifyDisplayName:            ui.NewSignal(""),
+		SpotifySpDcInput:              ui.NewSignal(""),
+		SpotifyURLInput:               ui.NewSignal(""),
+		SpotifyPlaylists:              ui.NewSignalFunc([]spotify.PlaylistSummary{}, nil),
+		SpotifyActivePlaylist:         ui.NewSignalFunc[*spotify.PlaylistDetail](nil, nil),
+		SpotifyLoading:                ui.NewSignal(false),
+		SpotifyErr:                    ui.NewSignal(""),
+		SpotifyImportBusy:             ui.NewSignal(false),
+		SpotifyImportProgress:         ui.NewSignal(""),
+		DiscordEnabled:                ui.NewSignal(defaultInteg.Discord.Enabled),
+		DiscordAppID:                  ui.NewSignal(defaultInteg.Discord.AppID),
+		DiscordActivityType:           ui.NewSignal(defaultInteg.Discord.ActivityType),
+		DiscordStatusDisplayType:      ui.NewSignal(defaultInteg.Discord.StatusDisplayType),
+		DiscordShowWhenPaused:         ui.NewSignal(defaultInteg.Discord.ShowWhenPaused),
+		DiscordShowListenButton:       ui.NewSignal(defaultInteg.Discord.ShowListenButton),
+		DiscordConnected:              ui.NewSignal(false),
+		DiscordLastErr:                ui.NewSignal(""),
+		LastFMEnabled:                 ui.NewSignal(defaultInteg.LastFM.Enabled),
+		LastFMAPIKey:                  ui.NewSignal(defaultInteg.LastFM.APIKey),
+		LastFMAPISecret:               ui.NewSignal(defaultInteg.LastFM.APISecret),
+		LastFMUsername:                ui.NewSignal(defaultInteg.LastFM.Username),
+		LastFMPolling:                 ui.NewSignal(false),
+		ListenBrainzEnabled:           ui.NewSignal(defaultInteg.ListenBrainz.Enabled),
+		ListenBrainzToken:             ui.NewSignal(defaultInteg.ListenBrainz.Token),
+		ListenBrainzUsername:          ui.NewSignal(defaultInteg.ListenBrainz.Username),
+		ListenBrainzBaseURL:           ui.NewSignal(defaultInteg.ListenBrainz.BaseURL),
+		ScrobblePendingCount:          ui.NewSignal(0),
 	}
 
 	if st.losslessClient != nil {
@@ -914,7 +923,8 @@ func (s *Store) AnyDialogOpenPeek() bool {
 		s.PlaylistPickerOpen.Peek() ||
 		s.PlaylistCreateOpen.Peek() ||
 		s.PlaylistEditOpen.Peek() ||
-		s.EqualizerDialogOpen.Peek()
+		s.EqualizerDialogOpen.Peek() ||
+		s.UpdateDialogOpen.Peek()
 }
 
 // IsSignedIn reports reactively whether a YouTube Music account is active.
@@ -979,12 +989,25 @@ func sameQueueTracks(a, b []domain.Track) bool {
 	return true
 }
 
+func currentTrackWithHighResArtwork(track *domain.Track) *domain.Track {
+	if track == nil || track.Thumbnail == "" {
+		return track
+	}
+	highRes := domain.HighResThumb(track.Thumbnail, 1080)
+	if highRes == track.Thumbnail {
+		return track
+	}
+	cloned := *track
+	cloned.Thumbnail = highRes
+	return &cloned
+}
+
 func (s *Store) applySnapshot(snap player.Snapshot) {
 	prevTrackID := s.currentTrackIDPeek()
 	queueChanged := s.QueueIndex.Peek() != snap.QueueIndex ||
 		!sameQueueIDs(s.Queue.Peek(), snap.Queue) ||
 		!slices.Equal(s.QueueUIDs.Peek(), snap.QueueUIDs)
-	s.CurrentTrack.Set(snap.Current)
+	s.CurrentTrack.Set(currentTrackWithHighResArtwork(snap.Current))
 	if s.currentTrackIDPeek() != prevTrackID {
 		s.refreshActiveEqualizer()
 	}

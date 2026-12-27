@@ -41,6 +41,10 @@ func main() {
 
 	eng := player.NewEngine(yt, art, saved)
 	st := state.NewStore(yt, eng, art, libStore, saved)
+	if runtime.GOOS == "android" {
+		st.InitAndroidUpdater(nil)
+		defer st.CloseAndroidUpdater()
+	}
 	authStore := auth.NewDefaultStore()
 	st.SetAuthStore(authStore)
 	st.RestoreSavedSession()
@@ -104,6 +108,9 @@ func main() {
 		st.SetWindow(win)
 		st.TryAutoConnectLossless()
 		st.LoadInitial()
+		if runtime.GOOS == "android" {
+			st.StartAndroidUpdateCheck()
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

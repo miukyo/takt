@@ -112,7 +112,9 @@ func View(st *state.Store) {
 		})
 
 		// Floating bottom squircle glass player dock over scrolling content.
-		PlayerBar(st)
+		ui.Show(func() bool { return !st.FullViewOpen.Get() }, func() {
+			PlayerBar(st)
+		})
 
 		// Immersive Full View overlay with cover shader background (above workspace & dock, below dialogs).
 		FullView(st)

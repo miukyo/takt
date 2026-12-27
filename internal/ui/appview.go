@@ -76,6 +76,7 @@ func renderSharedDialogs(st *state.Store) {
 	dialogs.PlaylistCreateDialog(st)
 	dialogs.PlaylistEditDialog(st)
 	dialogs.EqualizerDialog(st)
+	dialogs.UpdateDialog(st)
 }
 
 // DesktopView returns the Desktop UI root view function bound to st.

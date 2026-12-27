@@ -301,19 +301,114 @@ func Settings(st *state.Store, bottomInset ui.Reader[float32]) {
 						if version == "" {
 							version = "Development"
 						}
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-							ui.Column().Style(s.Gap(1)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 								ui.Text("Version").Style(theme.CardTitle)
 								ui.Text(version).Style(theme.Caption)
+								ui.Show(func() bool { return st.AppUpdate.Get().Supported }, func() {
+									ui.Text(func() string {
+										return mobileUpdateStatusCaption(st.AppUpdate.Get())
+									}).Style(s.FontSize(11.5), s.Dynamic(func() s.Attr {
+										up := st.AppUpdate.Get()
+										if up.HasActionableUpdate() {
+											return s.TextColor(theme.AccentLink)
+										}
+										return s.TextColor(s.Palette.TextMuted)
+									}))
+								})
 							})
-							if runtime.GOOS != "android" && runtime.GOOS != "ios" {
-								components.SecondaryButton("Check Updates", icons.Refresh, updater.CheckForUpdates).
+							ui.Show(
+								func() bool { return st.AppUpdate.Get().Supported },
+								func() {
+									components.SecondaryButton(func() string {
+										up := st.AppUpdate.Get()
+										switch up.Phase {
+										case domain.UpdateChecking:
+											return "Checking…"
+										case domain.UpdateReady, domain.UpdateInstalling:
+											return "Install"
+										default:
+											if up.HasActionableUpdate() {
+												return "View Update"
+											}
+											return "Check Updates"
+										}
+									}, icons.Refresh, func() {
+										up := st.AppUpdate.Peek()
+										if up.HasActionableUpdate() {
+											st.OpenUpdateDialog()
+											return
+										}
+										st.CheckForAndroidUpdate(true)
+									}).
+										Style(s.Height(30), s.Padding(0, 12)).
+										Disabled(func() bool { return st.AppUpdate.Get().Phase == domain.UpdateChecking })
+								},
+								func() {
+									if runtime.GOOS != "android" && runtime.GOOS != "ios" {
+										components.SecondaryButton("Check Updates", icons.Refresh, updater.CheckForUpdates).
+											Style(s.Height(30), s.Padding(0, 12))
+									}
+								},
+							)
+						})
+
+						ui.Show(func() bool { return st.AppUpdate.Get().Supported }, func() {
+							mobileHairline()
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(10)).Children(func() {
+								ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+									ui.Text("Install Unknown Apps").Style(theme.CardTitle)
+									ui.Text(func() string {
+										if st.AppUpdate.Get().CanInstallPackages {
+											return "Allowed"
+										}
+										return "Not allowed"
+									}).Style(s.FontSize(12), s.Dynamic(func() s.Attr {
+										if st.AppUpdate.Get().CanInstallPackages {
+											return s.TextColor(s.Palette.Success)
+										}
+										return s.TextColor(s.Palette.TextMuted)
+									}))
+								})
+								components.SecondaryButton("Settings", icons.ShieldCheck, st.RequestAndroidInstallPermission).
 									Style(s.Height(30), s.Padding(0, 12))
-							}
+							})
 						})
 					})
 				})
 		})
+}
+
+func mobileUpdateStatusCaption(up domain.UpdateState) string {
+	switch up.Phase {
+	case domain.UpdateChecking:
+		return "Checking GitHub Releases…"
+	case domain.UpdateUpToDate:
+		return "Up to date"
+	case domain.UpdateAvailable:
+		if up.Release != nil {
+			return "Update available: Takt " + up.Release.Version
+		}
+		return "Update available"
+	case domain.UpdateDownloading:
+		return fmt.Sprintf("Downloading update (%d%%)", int(up.Progress*100))
+	case domain.UpdateVerifying:
+		return "Verifying SHA-256 checksum…"
+	case domain.UpdatePermissionRequired:
+		return "Permission required to install"
+	case domain.UpdateReady, domain.UpdateInstalling:
+		if up.Release != nil {
+			return "Takt " + up.Release.Version + " ready to install"
+		}
+		return "Update ready to install"
+	case domain.UpdateFailed:
+		if up.Error != "" {
+			return up.Error
+		}
+		return "Update check failed"
+	default:
+		return "Checks GitHub Releases with SHA-256 verification"
+	}
 }
 
 func mobileSwitchRow(title, subtitle string, sig *ui.Signal[bool], label string) {

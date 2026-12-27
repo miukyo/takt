@@ -22,19 +22,22 @@ var miniPlayerGlass = squircleglass.Glass{
 	Interactive:   true,
 }
 
-var miniPlayerBtnSurface = squircleglass.Surface{
-	CornerRadius: 20,
-	Fill:         s.Transparent,
-	HoverFill:    theme.ControlHover,
-	PressedFill:  s.Palette.SurfacePressed,
-	Border:       s.Transparent,
-	BottomGlow:   0,
-}
-
 // MiniPlayer renders BitChord's floating frosted pill mini-player above the bottom tab bar.
 // Tap or pull up to open the full Now Playing sheet; swipe left/right to skip Next/Previous.
-func MiniPlayer(st *state.Store) {
+func MiniPlayer(st *state.Store, instantReveal bool) {
 	ui.Show(func() bool { return st.CurrentTrack.Get() != nil }, func() {
+		rowStyle := []s.Attr{
+			s.Width(s.Fill),
+			s.MaxWidth(460),
+			s.Height(theme.MobileMiniPlayerHeight),
+			s.Padding(8, 12),
+			s.Gap(10),
+			s.Align(s.Center),
+			s.Cursor(s.CursorPointer),
+		}
+		if !instantReveal {
+			rowStyle = append(rowStyle, theme.MobileBarMotion)
+		}
 		var (
 			pressed    bool
 			didGesture bool
@@ -51,16 +54,7 @@ func MiniPlayer(st *state.Store) {
 			PassThrough(true).
 			Children(func() {
 				ui.Row().
-					Style(
-						s.Width(s.Fill),
-						s.MaxWidth(460),
-						s.Height(theme.MobileMiniPlayerHeight),
-						s.Padding(8, 12),
-						s.Gap(10),
-						s.Align(s.Center),
-						s.Cursor(s.CursorPointer),
-						theme.MobileBarMotion,
-					).
+					Style(rowStyle...).
 					Material(miniPlayerGlass).
 					Focusable().
 					Role(ui.RoleButton).
@@ -157,13 +151,13 @@ func MiniPlayer(st *state.Store) {
 							Style(
 								s.Width(40),
 								s.Height(40),
+								s.MarginRight(-8),
 								s.Align(s.Center),
 								s.Justify(s.Center),
 								s.NoShrink(true),
 								s.Cursor(s.CursorPointer),
 								theme.PlayerIconMotion,
 							).
-							Material(miniPlayerBtnSurface).
 							Label(func() string {
 								if st.Playing.Get() {
 									return "Pause"
@@ -190,8 +184,6 @@ func MiniPlayer(st *state.Store) {
 								)
 							})
 
-						// Next Track control with 8px gap from Play/Pause (BitChord TRANSPORT_GAP).
-						ui.Box().Style(s.Width(8), s.NoShrink(true))
 						ui.ButtonBase().
 							Style(
 								s.Width(40),
@@ -202,7 +194,6 @@ func MiniPlayer(st *state.Store) {
 								s.Cursor(s.CursorPointer),
 								theme.PlayerIconMotion,
 							).
-							Material(miniPlayerBtnSurface).
 							Label("Next Track").
 							OnClick(func() {
 								if st.Player != nil {

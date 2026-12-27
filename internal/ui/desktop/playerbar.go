@@ -47,6 +47,21 @@ var playerDetailsTransition = &ui.Transition{
 	Opacity:   true,
 }
 
+func playerTrackID(st *state.Store) string {
+	if tr := st.CurrentTrack.Get(); tr != nil {
+		return tr.ID
+	}
+	return ""
+}
+
+func playerSharedElement(kind theme.SharedElementKind, st *state.Store) s.Attr {
+	return theme.SharedElement(kind, playerTrackID(st))
+}
+
+func playerSharedGraphic(kind theme.SharedElementKind, st *state.Store) s.Attr {
+	return theme.SharedGraphicElement(kind, playerTrackID(st))
+}
+
 // PlayerBar renders the floating bottom squircle glass transport and now-playing dock.
 func PlayerBar(st *state.Store) ui.Element {
 	c := ui.Current()
@@ -348,12 +363,15 @@ func PlayerBar(st *state.Store) ui.Element {
 													Tooltip("Open Full View (Ctrl+Shift+F)").
 													OnClick(func() { st.OpenFullView(0) }).
 													Children(func() {
-														components.LiveArtwork(st.Art, func() string {
+														artwork := components.LiveArtwork(st.Art, func() string {
 															if tr := st.CurrentTrack.Get(); tr != nil {
 																return tr.Thumbnail
 															}
 															return ""
 														}, 42, 10)
+														artwork.Style(s.Dynamic(func() s.Attr {
+															return playerSharedGraphic(theme.SharedArtwork, st)
+														}))
 													})
 
 												ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
@@ -362,7 +380,14 @@ func PlayerBar(st *state.Store) ui.Element {
 															return tr.Title
 														}
 														return "Not Playing"
-													}).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text), s.SingleLine(true), s.MinWidth(0))
+													}).Style(
+														s.FontSize(13),
+														s.FontWeight(s.Semibold),
+														s.TextColor(s.Palette.Text),
+														s.SingleLine(true),
+														s.MinWidth(0),
+														s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedTitle, st) }),
+													)
 
 													ui.Text(func() string {
 														if errMsg := st.PlayerErr.Get(); errMsg != "" {
@@ -372,12 +397,19 @@ func PlayerBar(st *state.Store) ui.Element {
 															return domain.JoinArtists(tr.Artists)
 														}
 														return ""
-													}).Style(s.FontSize(11.5), s.SingleLine(true), s.MinWidth(0), ui.Animate(theme.ColorTransition), s.Dynamic(func() s.Attr {
-														if st.PlayerErr.Get() != "" {
-															return s.TextColor(s.Palette.Danger)
-														}
-														return s.TextColor(s.Palette.TextMuted)
-													}))
+													}).Style(
+														s.FontSize(11.5),
+														s.SingleLine(true),
+														s.MinWidth(0),
+														ui.Animate(theme.ColorTransition),
+														s.Dynamic(func() s.Attr {
+															if st.PlayerErr.Get() != "" {
+																return s.TextColor(s.Palette.Danger)
+															}
+															return s.TextColor(s.Palette.TextMuted)
+														}),
+														s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedArtist, st) }),
+													)
 												})
 
 												ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {

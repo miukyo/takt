@@ -8,5 +8,9 @@
     "github": "miukyo/takt"
   },
   "ios": { "minimumSystemVersion": "17.0" },
-  "android": { "minSdk": 26, "disableNavigationBarContrast": true }
+  "android": {
+    "minSdk": 26,
+    "disableNavigationBarContrast": true,
+    "permissions": ["REQUEST_INSTALL_PACKAGES"]
+  }
 }
