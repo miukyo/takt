@@ -123,7 +123,7 @@ func renderMobileArtist(st *state.Store, art *domain.ArtistDetail, c *ui.Context
 			if w <= 0 {
 				w = 390
 			}
-			return s.Height(clamp32(w*0.92, 260, 360))
+			return s.Height(components.Clamp32(w*0.92, 260, 360))
 		}),
 	)
 
@@ -496,7 +496,7 @@ func releaseHeader(st *state.Store, c *ui.Context, eyebrow, title, meta, thumb s
 	if w <= 0 {
 		w = 390
 	}
-	sz := clamp32(w*0.62, 176, 248)
+	sz := components.Clamp32(w*0.62, 176, 248)
 	ui.Column().
 		Style(
 			s.Width(s.Fill),

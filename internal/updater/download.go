@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"takt/internal/cache"
 )
 
 const (
@@ -150,7 +152,7 @@ func DownloadAPK(ctx context.Context, client *http.Client, opts DownloadOptions)
 					return "", "", err
 				}
 			}
-			if err := replaceFile(partialPath, finalPath); err != nil {
+			if err := cache.ReplaceFile(partialPath, finalPath); err != nil {
 				return "", "", fmt.Errorf("save downloaded update: %w", err)
 			}
 			return finalPath, actualSHA, nil
@@ -370,12 +372,4 @@ func sanitizeVersionFilename(version string) string {
 		}
 	}
 	return b.String()
-}
-
-func replaceFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	_ = os.Remove(dst)
-	return os.Rename(src, dst)
 }

@@ -20,3 +20,47 @@ jobs:
         run: go test ./... -count=1
       - name: Vet
         run: go tool mygo vet .
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('go.sum', 'modules/**/build.gradle.kts', 'modules/**/CMakeLists.txt') }}
+          restore-keys: ${{ runner.os }}-gradle-
+      - name: Setup Android SDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          (set +o pipefail; yes | "$SDKMANAGER" --sdk_root="$SDK" --licenses > /dev/null)
+          PKGS=("platforms;android-36" "build-tools;36.0.0" "cmake;3.22.1")
+          if [ -z "${ANDROID_NDK_HOME:-}" ] && { [ ! -d "$SDK/ndk" ] || [ -z "$(ls -A "$SDK/ndk" 2>/dev/null)" ]; }; then
+            PKGS+=("ndk;27.2.12479018")
+          fi
+          "$SDKMANAGER" --sdk_root="$SDK" "${PKGS[@]}"
+      - name: Check Android native modules
+        run: |
+          go tool mygo native check modules/androidaudio
+          go tool mygo native check modules/androidupdater
+          go tool mygo native check modules/androidscreen
+      - name: Build Android APK (arm64)
+        run: go tool mygo build -platform android/arm64
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: takt-android-arm64-apk
+          path: build/android/*.apk
+          retention-days: 7

@@ -17,7 +17,6 @@ import (
 
 // Inspector renders the right-hand Up Next queue and synced Lyrics panel.
 func Inspector(st *state.Store) ui.Element {
-
 	return ui.Column().Style(
 		s.Width(theme.InspectorWidth),
 		s.Height(s.Fill),
@@ -25,7 +24,6 @@ func Inspector(st *state.Store) ui.Element {
 		s.NoShrink(true),
 		s.Cursor(s.CursorDefault),
 	).Children(func() {
-		// Header with custom squircle Tabs (Up Next | Lyrics).
 		ui.DynamicOn(st.InspectorTab.Get, func(tab int) {
 			if tab == 1 {
 				lyricsPanel(st)
@@ -119,8 +117,10 @@ func queuePanel(st *state.Store) {
 						})
 					})
 
-					components.QueueList(st, components.QueueListOptions{
-						BottomPadding: theme.ContentBottomPad,
+					ui.DynamicOn(func() float32 { return c.SafeArea().Get().Bottom }, func(safeBottom float32) {
+						components.QueueList(st, components.QueueListOptions{
+							BottomPadding: theme.ContentBottomPad + safeBottom,
+						})
 					})
 
 					ui.Show(st.QueueLoading.Get, func() {
@@ -143,31 +143,33 @@ func lyricsPanel(st *state.Store) {
 		s.Width(s.Fill),
 		theme.InspectorTabMotion,
 	).Children(func() {
-		tb := c.TitleBar().Peek()
-		padTop := float32(12)
-		if tb.Height > 0 {
-			padTop = max(tb.Height, 12)
-		}
-		amlyrics.View(amlyrics.ViewOptions{
-			State:            st.ResolvedLyricsState,
-			PositionSec:      st.PositionSec.Get,
-			Playing:          st.Playing.Get,
-			DurationSec:      st.DurationSec.Get,
-			Compact:          true,
-			OnDarkBackdrop:   false,
-			BlurEnabled:      st.LyricsBlur.Get,
-			ShowTranslations: st.LyricsShowTranslations,
-			TopMargin:        padTop,
-			BottomMargin:     theme.ContentBottomPad,
-			OnSeek: func(d time.Duration) {
-				if st.Player != nil {
-					st.Player.Seek(d)
-				}
-			},
-			OnSwitchSource:   st.SwitchLyricsSource,
-			SwitchIcon:       icons.ArrowUpDown,
-			TranslationsIcon: icons.Languages,
-			EmptyIcon:        icons.Lyrics,
+		ui.DynamicOn(func() float32 { return c.SafeArea().Get().Bottom }, func(safeBottom float32) {
+			tb := c.TitleBar().Peek()
+			padTop := float32(12)
+			if tb.Height > 0 {
+				padTop = max(tb.Height, 12)
+			}
+			amlyrics.View(amlyrics.ViewOptions{
+				State:            st.ResolvedLyricsState,
+				PositionSec:      st.PositionSec.Get,
+				Playing:          st.Playing.Get,
+				DurationSec:      st.DurationSec.Get,
+				Compact:          true,
+				OnDarkBackdrop:   false,
+				BlurEnabled:      st.LyricsBlur.Get,
+				ShowTranslations: st.LyricsShowTranslations,
+				TopMargin:        padTop,
+				BottomMargin:     theme.ContentBottomPad + safeBottom,
+				OnSeek: func(d time.Duration) {
+					if st.Player != nil {
+						st.Player.Seek(d)
+					}
+				},
+				OnSwitchSource:   st.SwitchLyricsSource,
+				SwitchIcon:       icons.ArrowUpDown,
+				TranslationsIcon: icons.Languages,
+				EmptyIcon:        icons.Lyrics,
+			})
 		})
 	})
 }

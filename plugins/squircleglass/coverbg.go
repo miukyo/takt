@@ -11,8 +11,27 @@ import (
 const coverBlurSize = 64
 
 var (
-	// coverDownShader runs an alias-free 4×4 box-filter downsample from the source cover into 64×64.
-	coverDownShader = shader.MustCompile(`package main
+	coverBlurShadersOnce  sync.Once
+	coverDownShader       *shader.Shader
+	coverBlur1DShader     *shader.Shader
+	cb1DDirection         shader.Uniform
+	coverBlur1DValuesPool sync.Pool
+
+	coverBgShaderOnce sync.Once
+	coverBgShader     *shader.Shader
+	cbgHasCurrent     shader.Uniform
+	cbgHasPrev        shader.Uniform
+	cbgCrossfade      shader.Uniform
+	cbgScrimAlpha     shader.Uniform
+	cbgFallbackA      shader.Uniform
+	cbgFallbackB      shader.Uniform
+	coverBgValuesPool sync.Pool
+)
+
+func ensureCoverBlurShaders() {
+	coverBlurShadersOnce.Do(func() {
+		// coverDownShader runs an alias-free 4×4 box-filter downsample from the source cover into 64×64.
+		coverDownShader = shader.MustCompile(`package main
 
 func Fragment(dst vec4, pos vec2) vec4 {
 	sz := max(rectSize(), vec2(1.0))
@@ -33,8 +52,8 @@ func Fragment(dst vec4, pos vec2) vec4 {
 }
 `)
 
-	// coverBlur1DShader runs a contiguous 33-tap 1D Gaussian blur (sigma = 6.5 texels) at exact 1-texel steps.
-	coverBlur1DShader = shader.MustCompile(`package main
+		// coverBlur1DShader runs a contiguous 33-tap 1D Gaussian blur (sigma = 6.5 texels) at exact 1-texel steps.
+		coverBlur1DShader = shader.MustCompile(`package main
 
 var Direction vec2
 
@@ -54,16 +73,16 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	return vec4(clamp(sum/max(weight, 0.0001), vec3(0.0), vec3(1.0)), 1.0)
 }
 `)
+		cb1DDirection = coverBlur1DShader.Uniform("Direction")
+		coverBlur1DValuesPool.New = func() any { return coverBlur1DShader.NewValues() }
+	})
+}
 
-	cb1DDirection = coverBlur1DShader.Uniform("Direction")
-
-	coverBlur1DValuesPool = sync.Pool{
-		New: func() any { return coverBlur1DShader.NewValues() },
-	}
-
-	// coverBgShader renders a single aspect-filled heavily blurred cover texture with
-	// optional track-change crossfade and a legibility scrim (no per-frame animation/trig lobes).
-	coverBgShader = shader.MustCompile(`package main
+func ensureCoverBgShader() {
+	coverBgShaderOnce.Do(func() {
+		// coverBgShader renders a single aspect-filled heavily blurred cover texture with
+		// optional track-change crossfade and a legibility scrim (no per-frame animation/trig lobes).
+		coverBgShader = shader.MustCompile(`package main
 
 var HasCurrent float
 var HasPrev float
@@ -125,18 +144,15 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	return vec4(clamp(out+vec3(dither), vec3(0.0), vec3(1.0)), 1.0)
 }
 `)
-
-	cbgHasCurrent = coverBgShader.Uniform("HasCurrent")
-	cbgHasPrev    = coverBgShader.Uniform("HasPrev")
-	cbgCrossfade  = coverBgShader.Uniform("Crossfade")
-	cbgScrimAlpha = coverBgShader.Uniform("ScrimAlpha")
-	cbgFallbackA  = coverBgShader.Uniform("FallbackA")
-	cbgFallbackB  = coverBgShader.Uniform("FallbackB")
-
-	coverBgValuesPool = sync.Pool{
-		New: func() any { return coverBgShader.NewValues() },
-	}
-)
+		cbgHasCurrent = coverBgShader.Uniform("HasCurrent")
+		cbgHasPrev = coverBgShader.Uniform("HasPrev")
+		cbgCrossfade = coverBgShader.Uniform("Crossfade")
+		cbgScrimAlpha = coverBgShader.Uniform("ScrimAlpha")
+		cbgFallbackA = coverBgShader.Uniform("FallbackA")
+		cbgFallbackB = coverBgShader.Uniform("FallbackB")
+		coverBgValuesPool.New = func() any { return coverBgShader.NewValues() }
+	})
+}
 
 type coverBlurSlot struct {
 	key   *ui.Bitmap
@@ -203,6 +219,7 @@ func blurredCoverBitmap(p *ui.Painter, src, avoid *ui.Bitmap) *ui.Bitmap {
 	down, blurH, blurV := slot.down, slot.blurH, slot.blurV
 	coverBlurMu.Unlock()
 
+	ensureCoverBlurShaders()
 	dstRect := ui.Rect{W: coverBlurSize, H: coverBlurSize}
 	down.Draw(p, func(cp *ui.Painter) {
 		var imgs [4]*ui.Bitmap
@@ -244,6 +261,7 @@ func PaintCoverBackground(p *ui.Painter, box ui.Rect, cur, prev *ui.Bitmap, cros
 		imgs[1] = blurredCoverBitmap(p, prev, cur)
 	}
 
+	ensureCoverBgShader()
 	vals := coverBgValuesPool.Get().(*shader.Values)
 	defer coverBgValuesPool.Put(vals)
 	vals.

@@ -2,6 +2,7 @@ package ytmusic
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"regexp"
 	"strings"
@@ -25,6 +26,8 @@ var (
 type Client struct {
 	apiHC          *http.Client
 	streamHC       *http.Client
+	sharedTr       *http.Transport
+	addrFamily     *addressFamilyController
 	it             *innertubex.InnerTube
 	playerCfgStore *cipher.RemotePlayerConfigStore
 	cipherSvc      *cipher.Service
@@ -33,6 +36,21 @@ type Client struct {
 	streamMu            sync.Mutex
 	signedInFailures    int
 	signedInPausedUntil time.Time
+	probeEnabled        bool
+	hedgeDelay          time.Duration
+	resolvedCache       map[string]cachedResolvedStream
+	refusedProfiles     map[string]map[string]time.Time
+	inFlightResolves    map[string]*resolveFlight
+
+	scopeMu              sync.Mutex
+	scopeInFlight        bool
+	scopeWait            chan struct{}
+	lastScopeOK          bool
+	lastScopeRefreshAt   time.Time
+	scopeSyncedCookie    string
+	scopeAttemptedCookie string
+	autoScopeEnabled     bool
+	onSessionRefreshed   func(cookie, dataSyncID, delegatedSessionID, authUser string)
 }
 
 // NewClientWithHTTP creates a YouTube Music client using the supplied HTTP client
@@ -43,16 +61,9 @@ func NewClientWithHTTP(hc *http.Client) *Client {
 
 // NewClient creates a new YouTube Music client backed by innertubex.
 func NewClient() *Client {
-	apiHC := &http.Client{Timeout: 30 * time.Second}
-	var tr *http.Transport
-	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr = dt.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
-	tr.ResponseHeaderTimeout = 20 * time.Second
-	tr.TLSHandshakeTimeout = 10 * time.Second
-	tr.IdleConnTimeout = 90 * time.Second
+	af := newAddressFamilyController()
+	tr := newSharedTransport(af)
+	apiHC := &http.Client{Transport: tr, Timeout: 30 * time.Second}
 	streamHC := &http.Client{Transport: tr}
 	it := innertubex.New(apiHC)
 	store := cipher.NewRemotePlayerConfigStore(apiHC, nil)
@@ -65,10 +76,116 @@ func NewClient() *Client {
 	return &Client{
 		apiHC:          apiHC,
 		streamHC:       streamHC,
+		sharedTr:       tr,
+		addrFamily:     af,
 		it:             it,
 		playerCfgStore: store,
 		cipherSvc:      cipherSvc,
 		extractor:      ext,
+		probeEnabled:     true,
+		hedgeDelay:       defaultHedgeDelay,
+		autoScopeEnabled: true,
+	}
+}
+
+// CloseIdleConnections drops idle pooled sockets so stalled HTTP/2 connections redial cleanly.
+func (c *Client) CloseIdleConnections() {
+	if c == nil {
+		return
+	}
+	if c.sharedTr != nil {
+		c.sharedTr.CloseIdleConnections()
+		return
+	}
+	if c.streamHC != nil {
+		if tr, ok := c.streamHC.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
+}
+
+func (c *Client) noteMediaForbiddenChanged() bool {
+	if c == nil || c.addrFamily == nil {
+		return false
+	}
+	if c.addrFamily.noteMediaForbidden(time.Now()) {
+		c.CloseIdleConnections()
+		return true
+	}
+	return false
+}
+
+// NoteMediaForbidden engages a temporary IPv4 preference for YouTube/GoogleVideo
+// hosts after a media HTTP 403 and drops idle sockets so subsequent requests redial.
+func (c *Client) NoteMediaForbidden() {
+	_ = c.noteMediaForbiddenChanged()
+}
+
+// SetSessionRefreshedHandler registers a callback invoked when live session scope
+// recovery updates cookies or account routing IDs.
+func (c *Client) SetSessionRefreshedHandler(fn func(cookie, dataSyncID, delegatedSessionID, authUser string)) {
+	if c == nil {
+		return
+	}
+	c.scopeMu.Lock()
+	c.onSessionRefreshed = fn
+	c.scopeMu.Unlock()
+}
+
+func (c *Client) setAutoScope(enabled bool) {
+	c.scopeMu.Lock()
+	c.autoScopeEnabled = enabled
+	c.scopeMu.Unlock()
+}
+
+func (c *Client) isAutoScopeEnabled() bool {
+	if c == nil {
+		return false
+	}
+	c.scopeMu.Lock()
+	v := c.autoScopeEnabled
+	c.scopeMu.Unlock()
+	return v
+}
+
+func isHTTPAuthStatusError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *innertubex.HTTPStatusError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusUnauthorized || httpErr.StatusCode == http.StatusForbidden
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
+}
+
+func doWithSessionRetry[T any](ctx context.Context, c *Client, fn func() (T, error)) (T, error) {
+	var zero T
+	if c == nil {
+		return fn()
+	}
+	if c.isAutoScopeEnabled() && c.IsAuthenticated() {
+		c.EnsureSessionScope(ctx)
+	}
+	sessionRetries := 0
+	authRefreshed := false
+	for {
+		val, err := fn()
+		if err == nil || ctx.Err() != nil {
+			return val, err
+		}
+		if errors.Is(err, innertubex.ErrSessionChanged) && sessionRetries < 2 {
+			sessionRetries++
+			continue
+		}
+		if !authRefreshed && isHTTPAuthStatusError(err) && c.IsAuthenticated() {
+			authRefreshed = true
+			if c.refreshSessionScope(ctx) {
+				continue
+			}
+		}
+		return zero, err
 	}
 }
 
@@ -99,13 +216,37 @@ func (c *Client) resetExtractor() {
 	c.streamMu.Unlock()
 }
 
-// Prewarm primes player bootstrap configs and cipher state in the background.
+// Prewarm primes player bootstrap configs, cipher state, session scope, and
+// visitorData concurrently in the background.
 func (c *Client) Prewarm(ctx context.Context) {
-	ext := c.currentExtractor()
-	if ext == nil {
+	if c == nil {
 		return
 	}
-	_ = ext.Prewarm(ctx)
+	var wg sync.WaitGroup
+	if ext := c.currentExtractor(); ext != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = ext.Prewarm(ctx)
+		}()
+	}
+	if c.isAutoScopeEnabled() && c.IsAuthenticated() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = c.EnsureSessionScope(ctx)
+		}()
+	}
+	if c.it != nil && strings.TrimSpace(c.it.VisitorData()) == "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			vdCtx, vdCancel := context.WithTimeout(ctx, freshVisitorDataTimeout)
+			_, _ = c.it.FetchFreshVisitorData(vdCtx)
+			vdCancel()
+		}()
+	}
+	wg.Wait()
 }
 
 // Close releases InnerTube and cipher resources.

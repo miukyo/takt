@@ -69,6 +69,35 @@ func NormalizePlaylistID(raw string) string {
 	return strings.TrimPrefix(strings.TrimSpace(raw), "VL")
 }
 
+// FormatBytes renders a byte count in human-readable B/KB/MB/GB units.
+func FormatBytes(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	case n < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	default:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1024*1024*1024))
+	}
+}
+
+// IsValidPermutation reports whether order is a permutation of 0..n-1.
+func IsValidPermutation(order []int, n int) bool {
+	if n <= 0 || len(order) != n {
+		return false
+	}
+	seen := make([]bool, n)
+	for _, idx := range order {
+		if idx < 0 || idx >= n || seen[idx] {
+			return false
+		}
+		seen[idx] = true
+	}
+	return true
+}
+
 // IsSystemPlaylistID reports whether raw identifies a synthetic, radio, or album-backed playlist
 // that cannot be edited, renamed, or deleted as a user playlist.
 func IsSystemPlaylistID(raw string) bool {

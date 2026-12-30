@@ -230,7 +230,9 @@ func (c *Client) History(ctx context.Context) (HistoryPage, error) {
 	if !c.IsAuthenticated() {
 		return HistoryPage{}, ErrNotAuthenticated
 	}
-	page, err := pages.GetBrowsePage(ctx, c.it, historyBrowseID, "", true)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.GetBrowsePage(ctx, c.it, historyBrowseID, "", true)
+	})
 	if err != nil {
 		return HistoryPage{}, err
 	}

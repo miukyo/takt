@@ -1,7 +1,6 @@
 package desktop
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -98,14 +97,20 @@ func Search(st *state.Store) {
 		}
 	})
 
+	scroll := ui.NewScrollState()
+	components.AttachInfiniteScroll(scroll, st.SearchHasMore.Get, st.SearchLoading.Get, st.SearchLoadingMore.Get, st.LoadMoreSearch)
+
 	ui.ScrollView().
+		TrackScroll(scroll).
 		Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
 			theme.ViewMotion,
 		).
 		Children(func() {
-			ui.Column().Style(s.Margin(theme.ContentTopPad, 0, theme.ContentBottomPad, 0), s.Gap(18)).Children(func() {
+			ui.Column().Style(s.Dynamic(func() s.Attr {
+				return s.Margin(contentTopPad(c), 0, contentBottomPad(c), 0)
+			}), s.Gap(18)).Children(func() {
 				// Header row with Search title on the left, squircle SearchBox on the right, and scope tabs below.
 				ui.Column().Style(s.Gap(14), s.Margin(0, theme.ContentInsetX)).Children(func() {
 					var searchAnchor ui.Element
@@ -292,26 +297,26 @@ func Search(st *state.Store) {
 												row.Repaint()
 											})
 											row.Children(func() {
-													ui.Icon(icon).Style(
-														s.Width(13),
-														s.Height(13),
-														s.NoShrink(true),
-														s.Dynamic(func() s.Attr {
-															if activeSuggestion.Get() == it.text {
-																return s.TextColor(theme.AccentLink)
-															}
-															return s.TextColor(s.Palette.TextMuted)
-														}),
-													)
-													ui.Text(it.text).Style(
-														s.FontSize(13),
-														s.FontWeight(s.Medium),
-														s.TextColor(s.Palette.Text),
-														s.SingleLine(true),
-														s.Grow(1),
-														s.MinWidth(0),
-													)
-												})
+												ui.Icon(icon).Style(
+													s.Width(13),
+													s.Height(13),
+													s.NoShrink(true),
+													s.Dynamic(func() s.Attr {
+														if activeSuggestion.Get() == it.text {
+															return s.TextColor(theme.AccentLink)
+														}
+														return s.TextColor(s.Palette.TextMuted)
+													}),
+												)
+												ui.Text(it.text).Style(
+													s.FontSize(13),
+													s.FontWeight(s.Medium),
+													s.TextColor(s.Palette.Text),
+													s.SingleLine(true),
+													s.Grow(1),
+													s.MinWidth(0),
+												)
+											})
 										})
 									})
 								})
@@ -392,15 +397,9 @@ func Search(st *state.Store) {
 						ui.Column().Style(s.Gap(26), s.Width(s.Fill), theme.ContentFadeMotion).Children(func() {
 							ui.For(
 								st.SearchResults,
-								func(sec domain.Section) string {
-									first := ""
-									if len(sec.Items) > 0 {
-										first = sec.Items[0].ID
-									}
-									return fmt.Sprintf("%s|%s|%d", sec.Title, first, len(sec.Items))
-								},
+								components.SectionKey,
 								func(sec domain.Section) {
-									components.HorizontalShelf(st, sec)
+									components.WrapShelf(st, sec)
 								},
 							)
 						})
@@ -416,12 +415,6 @@ func Search(st *state.Store) {
 				ui.Show(st.SearchLoadingMore.Get, func() {
 					ui.Box().Style(s.Margin(0, theme.ContentInsetX)).Children(func() {
 						components.LoadingView("Loading more results…")
-					})
-				})
-
-				ui.Show(func() bool { return st.SearchHasMore.Get() && !st.SearchLoading.Get() && !st.SearchLoadingMore.Get() }, func() {
-					ui.Row().Style(s.Justify(s.Center), s.Padding(8, 0), s.Margin(0, theme.ContentInsetX)).Children(func() {
-						components.SecondaryButton("Load More Results", nil, func() { st.LoadMoreSearch() })
 					})
 				})
 			})

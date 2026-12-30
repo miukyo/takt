@@ -1,7 +1,6 @@
 package mobile
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -63,7 +62,11 @@ func Search(st *state.Store, bottomInset ui.Reader[float32]) {
 		}
 	})
 
+	scroll := ui.NewScrollState()
+	components.AttachInfiniteScroll(scroll, st.SearchHasMore.Get, st.SearchLoading.Get, st.SearchLoadingMore.Get, st.LoadMoreSearch)
+
 	theme.ApplyScrollbars(ui.ScrollView().
+		TrackScroll(scroll).
 		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion)).
 		Children(func() {
 			ui.Column().
@@ -210,33 +213,30 @@ func Search(st *state.Store, bottomInset ui.Reader[float32]) {
 					ui.Show(
 						func() bool { return !st.SearchLoading.Get() && len(st.SearchResults.Get()) > 0 },
 						func() {
-							ui.Column().Style(s.Gap(24), s.Width(s.Fill), theme.ContentFadeMotion).Children(func() {
-								ui.For(
-									st.SearchResults,
-									func(sec domain.Section) string {
-										first := ""
-										if len(sec.Items) > 0 {
-											first = sec.Items[0].ID
-										}
-										return fmt.Sprintf("%s|%s|%d", sec.Title, first, len(sec.Items))
-									},
-									func(sec domain.Section) {
-										mobileSection(st, sec)
-									},
-								)
-							})
+							ui.DynamicOn(
+								func() bool { return st.SearchScope.Get() != 0 },
+								func(listMode bool) {
+									ui.Column().Style(s.Gap(24), s.Width(s.Fill), theme.ContentFadeMotion).Children(func() {
+										ui.For(
+											st.SearchResults,
+											components.SectionKey,
+											func(sec domain.Section) {
+												if listMode {
+													mobileListSection(st, sec, "")
+													return
+												}
+												mobileSection(st, sec)
+											},
+										)
+									})
+								},
+							)
 						},
 					)
 
 					ui.Show(st.SearchLoadingMore.Get, func() {
 						ui.Box().Style(s.Padding(0, theme.MobilePageGutter)).Children(func() {
 							components.LoadingView("Loading more results…")
-						})
-					})
-
-					ui.Show(func() bool { return st.SearchHasMore.Get() && !st.SearchLoading.Get() && !st.SearchLoadingMore.Get() }, func() {
-						ui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
-							components.SecondaryButton("Load More Results", nil, st.LoadMoreSearch)
 						})
 					})
 				})

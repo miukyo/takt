@@ -27,7 +27,9 @@ func (c *Client) UserPlaylists(ctx context.Context, accountName string) ([]domai
 	if !c.IsAuthenticated() {
 		return nil, ErrNotAuthenticated
 	}
-	page, err := pages.GetBrowsePage(ctx, c.it, likedPlaylistsBrowseID, "", true)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.GetBrowsePage(ctx, c.it, likedPlaylistsBrowseID, "", true)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +104,7 @@ func (c *Client) CreatePlaylist(ctx context.Context, title string) (string, erro
 	if trimmed == "" {
 		return "", errors.New("playlist title is required")
 	}
-	raw, err := checkMutationResp("createPlaylist", func() (*http.Response, error) {
+	raw, err := c.checkMutationResp(ctx, "createPlaylist", func() (*http.Response, error) {
 		return c.it.CreatePlaylist(ctx, models.ClientWebRemix, trimmed)
 	})
 	if err != nil {
@@ -137,7 +139,7 @@ func (c *Client) AddSongsToPlaylist(ctx context.Context, playlistID string, vide
 	if len(clean) == 0 {
 		return errors.New("at least one video ID is required")
 	}
-	_, err := checkMutationResp("addSongsToPlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "addSongsToPlaylist", func() (*http.Response, error) {
 		return c.it.AddToPlaylist(ctx, models.ClientWebRemix, plID, clean...)
 	})
 	return err
@@ -153,7 +155,7 @@ func (c *Client) AddPlaylistToPlaylist(ctx context.Context, destPlaylistID, sour
 	if destID == "" || srcID == "" {
 		return errors.New("destination and source playlist IDs are required")
 	}
-	_, err := checkMutationResp("addPlaylistToPlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "addPlaylistToPlaylist", func() (*http.Response, error) {
 		return c.it.AddPlaylistToPlaylist(ctx, models.ClientWebRemix, destID, srcID)
 	})
 	return err
@@ -169,7 +171,7 @@ func (c *Client) RenamePlaylist(ctx context.Context, playlistID, title string) e
 	if plID == "" || trimmed == "" {
 		return errors.New("playlist ID and title are required")
 	}
-	_, err := checkMutationResp("renamePlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "renamePlaylist", func() (*http.Response, error) {
 		return c.it.RenamePlaylist(ctx, models.ClientWebRemix, plID, trimmed)
 	})
 	return err
@@ -184,7 +186,7 @@ func (c *Client) SetPlaylistDescription(ctx context.Context, playlistID, descrip
 	if plID == "" {
 		return errors.New("playlist ID is required")
 	}
-	_, err := checkMutationResp("setPlaylistDescription", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "setPlaylistDescription", func() (*http.Response, error) {
 		return c.it.SetPlaylistDescription(ctx, models.ClientWebRemix, plID, strings.TrimSpace(description))
 	})
 	return err
@@ -201,7 +203,7 @@ func (c *Client) RemoveSongFromPlaylist(ctx context.Context, playlistID, setVide
 	if plID == "" || svID == "" || vID == "" {
 		return errors.New("playlist ID, setVideoId, and video ID are required")
 	}
-	_, err := checkMutationResp("removeSongFromPlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "removeSongFromPlaylist", func() (*http.Response, error) {
 		return c.it.RemovePlaylistSong(ctx, models.ClientWebRemix, plID, svID, vID)
 	})
 	return err
@@ -217,7 +219,7 @@ func (c *Client) MovePlaylistSong(ctx context.Context, playlistID, setVideoID st
 	if plID == "" || svID == "" {
 		return errors.New("playlist ID and setVideoId are required")
 	}
-	_, err := checkMutationResp("movePlaylistSong", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "movePlaylistSong", func() (*http.Response, error) {
 		return c.it.MovePlaylistSong(ctx, models.ClientWebRemix, plID, svID, successorSetVideoID)
 	})
 	return err
@@ -232,7 +234,7 @@ func (c *Client) DeletePlaylist(ctx context.Context, playlistID string) error {
 	if plID == "" || domain.IsSystemPlaylistID(plID) {
 		return errors.New("cannot delete system or empty playlist")
 	}
-	_, err := checkMutationResp("deletePlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "deletePlaylist", func() (*http.Response, error) {
 		return c.it.DeletePlaylist(ctx, models.ClientWebRemix, plID)
 	})
 	return err
@@ -247,7 +249,7 @@ func (c *Client) LikePlaylist(ctx context.Context, playlistID string) error {
 	if plID == "" {
 		return errors.New("playlist ID is required")
 	}
-	_, err := checkMutationResp("likePlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "likePlaylist", func() (*http.Response, error) {
 		return c.it.LikePlaylist(ctx, models.ClientWebRemix, plID)
 	})
 	return err
@@ -262,7 +264,7 @@ func (c *Client) UnlikePlaylist(ctx context.Context, playlistID string) error {
 	if plID == "" {
 		return errors.New("playlist ID is required")
 	}
-	_, err := checkMutationResp("unlikePlaylist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "unlikePlaylist", func() (*http.Response, error) {
 		return c.it.UnlikePlaylist(ctx, models.ClientWebRemix, plID)
 	})
 	return err
@@ -289,7 +291,7 @@ func (c *Client) LikeVideo(ctx context.Context, videoID string) error {
 	if vID == "" {
 		return errors.New("video ID is required")
 	}
-	_, err := checkMutationResp("likeVideo", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "likeVideo", func() (*http.Response, error) {
 		return c.it.LikeVideo(ctx, models.ClientWebRemix, vID)
 	})
 	return err
@@ -304,41 +306,43 @@ func (c *Client) UnlikeVideo(ctx context.Context, videoID string) error {
 	if vID == "" {
 		return errors.New("video ID is required")
 	}
-	_, err := checkMutationResp("unlikeVideo", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "unlikeVideo", func() (*http.Response, error) {
 		return c.it.UnlikeVideo(ctx, models.ClientWebRemix, vID)
 	})
 	return err
 }
 
-func checkMutationResp(op string, call func() (*http.Response, error)) (string, error) {
-	resp, err := call()
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", op, err)
-	}
-	if resp == nil {
-		return "", fmt.Errorf("%s: empty response", op)
-	}
-	body, readErr := innertubex.ReadTextLimited(resp, maxPlaylistRespBytes)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("%s: HTTP %d", op, resp.StatusCode)
-	}
-	if readErr != nil {
-		return "", fmt.Errorf("%s: read response: %w", op, readErr)
-	}
-	if strings.TrimSpace(body) != "" {
-		var envelope struct {
-			Error *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"error"`
+func (c *Client) checkMutationResp(ctx context.Context, op string, call func() (*http.Response, error)) (string, error) {
+	return doWithSessionRetry(ctx, c, func() (string, error) {
+		resp, err := call()
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", op, err)
 		}
-		if json.Unmarshal([]byte(body), &envelope) == nil && envelope.Error != nil {
-			msg := strings.TrimSpace(envelope.Error.Message)
-			if msg == "" {
-				msg = fmt.Sprintf("error code %d", envelope.Error.Code)
+		if resp == nil {
+			return "", fmt.Errorf("%s: empty response", op)
+		}
+		body, readErr := innertubex.ReadTextLimited(resp, maxPlaylistRespBytes)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return "", &innertubex.HTTPStatusError{Operation: op, StatusCode: resp.StatusCode}
+		}
+		if readErr != nil {
+			return "", fmt.Errorf("%s: read response: %w", op, readErr)
+		}
+		if strings.TrimSpace(body) != "" {
+			var envelope struct {
+				Error *struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
 			}
-			return "", fmt.Errorf("%s: %s", op, msg)
+			if json.Unmarshal([]byte(body), &envelope) == nil && envelope.Error != nil {
+				msg := strings.TrimSpace(envelope.Error.Message)
+				if msg == "" {
+					msg = fmt.Sprintf("error code %d", envelope.Error.Code)
+				}
+				return "", fmt.Errorf("%s: %s", op, msg)
+			}
 		}
-	}
-	return body, nil
+		return body, nil
+	})
 }

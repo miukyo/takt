@@ -201,6 +201,9 @@ type fakeAndroidStream struct {
 	blockWrite   chan struct{}
 	disconnectAt int
 	writes       int
+	zeroWrites   int
+	playCalls    atomic.Int32
+	playedBefore atomic.Bool
 	stopped      atomic.Bool
 	paused       atomic.Bool
 }
@@ -243,10 +246,18 @@ func (s *fakeAndroidStream) Write(buf *native.Buffer, byteCount int32) (int32, e
 		return 0, nil
 	}
 	s.mu.Lock()
+	if s.writes == 0 && s.playCalls.Load() > 0 {
+		s.playedBefore.Store(true)
+	}
 	s.writes++
 	if s.disconnectAt >= 0 && s.writes == s.disconnectAt {
 		s.mu.Unlock()
 		return 0, androidaudio.ErrDisconnected
+	}
+	if s.zeroWrites > 0 {
+		s.zeroWrites--
+		s.mu.Unlock()
+		return 0, nil
 	}
 	data := make([]byte, byteCount)
 	copy(data, buf.Bytes()[:byteCount])
@@ -258,6 +269,7 @@ func (s *fakeAndroidStream) Write(buf *native.Buffer, byteCount int32) (int32, e
 }
 
 func (s *fakeAndroidStream) Play() error {
+	s.playCalls.Add(1)
 	s.stopped.Store(false)
 	s.paused.Store(false)
 	return nil
@@ -597,4 +609,180 @@ func TestAndroidTaskRemovedStopsPlayback(t *testing.T) {
 	if npClear {
 		t.Fatal("expected npClear to reset after Play")
 	}
+}
+
+func TestAndroidPlayerWriteZeroDoesNotDropFramesOrSkipToEOF(t *testing.T) {
+	const totalFrames = 4096
+	const frameBytes = 2 * 2 // stereo PCM16
+	eng := &fakeAndroidEngine{
+		onOpen: func(cfg androidaudio.StreamConfig, _ int) *fakeAndroidStream {
+			s := newFakeAndroidStream(cfg, false, androidaudio.FormatPCM16)
+			s.zeroWrites = 4
+			return s
+		},
+	}
+	dec := &fakePCMDecoder{rate: 48000, ch: 2, total: totalFrames, sample: 0.25}
+	p, err := newAndroidPlayer(eng, dec, streamProbe{sampleRateHz: 48000, bitDepth: 16, channels: 2}, false, nil, nil)
+	if err != nil {
+		t.Fatalf("newAndroidPlayer: %v", err)
+	}
+	defer p.Close()
+
+	ended := make(chan struct{}, 1)
+	p.OnEnd(func() { ended <- struct{}{} })
+	p.Play()
+
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for track end after transient zero writes")
+	}
+	if p.Err() != nil {
+		t.Fatalf("unexpected player error: %v", p.Err())
+	}
+	eng.mu.Lock()
+	st := eng.streams[0]
+	eng.mu.Unlock()
+	st.mu.Lock()
+	gotBytes := len(st.writtenBytes)
+	st.mu.Unlock()
+	if !st.playedBefore.Load() {
+		t.Fatal("expected st.Play() to complete before the first st.Write()")
+	}
+	if wantBytes := totalFrames * frameBytes; gotBytes != wantBytes {
+		t.Fatalf("writtenBytes = %d, want %d (frames were dropped on zero write)", gotBytes, wantBytes)
+	}
+}
+
+type stallingPCMDecoder struct {
+	mu          sync.Mutex
+	rate        int
+	ch          int
+	total       int64
+	pos         int64
+	stallAtCall int
+	calls       int
+	stallDelay  time.Duration
+}
+
+func (d *stallingPCMDecoder) SampleRate() int { return d.rate }
+func (d *stallingPCMDecoder) Channels() int   { return d.ch }
+func (d *stallingPCMDecoder) Len() int64      { return d.total }
+func (d *stallingPCMDecoder) Read(buf []float32) (int, error) {
+	d.mu.Lock()
+	d.calls++
+	shouldStall := d.calls == d.stallAtCall
+	delay := d.stallDelay
+	d.mu.Unlock()
+	if shouldStall {
+		time.Sleep(delay)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pos >= d.total {
+		return 0, io.EOF
+	}
+	frames := min(len(buf)/d.ch, int(d.total-d.pos))
+	for i := range frames * d.ch {
+		buf[i] = 0.25
+	}
+	d.pos += int64(frames)
+	if d.pos >= d.total {
+		return frames * d.ch, io.EOF
+	}
+	return frames * d.ch, nil
+}
+func (d *stallingPCMDecoder) SetPosition(frame int64) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pos = max(0, min(frame, d.total))
+	return nil
+}
+func (d *stallingPCMDecoder) Close() error { return nil }
+
+type pacedAndroidStream struct {
+	*fakeAndroidStream
+	writeDelay time.Duration
+	lastWrite  time.Time
+	maxGap     time.Duration
+}
+
+func (s *pacedAndroidStream) Write(buf *native.Buffer, byteCount int32) (int32, error) {
+	now := time.Now()
+	s.mu.Lock()
+	if !s.lastWrite.IsZero() {
+		if gap := now.Sub(s.lastWrite); gap > s.maxGap {
+			s.maxGap = gap
+		}
+	}
+	s.lastWrite = now
+	s.mu.Unlock()
+	time.Sleep(s.writeDelay)
+	return s.fakeAndroidStream.Write(buf, byteCount)
+}
+
+func TestAndroidPlayerDecodeAheadSurvivesBriefDecoderStall(t *testing.T) {
+	const totalChunks = 10
+	const totalFrames = totalChunks * androidChunkFrames
+	var paced *pacedAndroidStream
+	eng := &fakeAndroidEngine{
+		onOpen: func(cfg androidaudio.StreamConfig, _ int) *fakeAndroidStream {
+			base := newFakeAndroidStream(cfg, false, androidaudio.FormatPCM16)
+			paced = &pacedAndroidStream{fakeAndroidStream: base, writeDelay: 25 * time.Millisecond}
+			return base
+		},
+	}
+	// Replace OpenStream via a wrapper so pacedAndroidStream intercepts Write.
+	wrapped := &pacedAndroidEngine{fakeAndroidEngine: eng, writeDelay: 25 * time.Millisecond}
+	dec := &stallingPCMDecoder{
+		rate:        48000,
+		ch:          2,
+		total:       totalFrames,
+		stallAtCall: 9,
+		stallDelay:  120 * time.Millisecond,
+	}
+	p, err := newAndroidPlayer(wrapped, dec, streamProbe{sampleRateHz: 48000, bitDepth: 16, channels: 2}, false, nil, nil)
+	if err != nil {
+		t.Fatalf("newAndroidPlayer: %v", err)
+	}
+	defer p.Close()
+
+	ended := make(chan struct{}, 1)
+	p.OnEnd(func() { ended <- struct{}{} })
+	p.Play()
+	select {
+	case <-ended:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for track end")
+	}
+	if p.Err() != nil {
+		t.Fatalf("unexpected error: %v", p.Err())
+	}
+	if got, want := p.Position(), framesToDuration(totalFrames, 48000); got != want {
+		t.Fatalf("Position() = %v, want %v", got, want)
+	}
+	_ = paced
+	wrapped.mu.Lock()
+	gap := wrapped.stream.maxGap
+	wrapped.mu.Unlock()
+	if gap >= 100*time.Millisecond {
+		t.Fatalf("expected decode-ahead queue to absorb 120ms stall, max write gap was %v", gap)
+	}
+}
+
+type pacedAndroidEngine struct {
+	*fakeAndroidEngine
+	writeDelay time.Duration
+	stream     *pacedAndroidStream
+}
+
+func (e *pacedAndroidEngine) OpenStream(cfg androidaudio.StreamConfig) (androidaudio.Stream, error) {
+	base := newFakeAndroidStream(cfg, false, androidaudio.FormatPCM16)
+	ps := &pacedAndroidStream{fakeAndroidStream: base, writeDelay: e.writeDelay}
+	e.mu.Lock()
+	e.stream = ps
+	e.streams = append(e.streams, base)
+	e.status = base.Status()
+	e.mu.Unlock()
+	return ps, nil
 }

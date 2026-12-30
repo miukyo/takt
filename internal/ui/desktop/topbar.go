@@ -29,7 +29,9 @@ func TopBar(st *state.Store) ui.Element {
 			s.Top(0),
 			s.Left(0),
 			s.Right(0),
-			s.Height(theme.ContentTopPad-4),
+			s.Dynamic(func() s.Attr {
+				return s.Height(theme.ContentTopPad - 4 + c.SafeArea().Get().Top)
+			}),
 		).
 		PassThrough(true).
 		Children(func() {
@@ -40,7 +42,9 @@ func TopBar(st *state.Store) ui.Element {
 					s.Top(0),
 					s.Left(0),
 					s.Right(0),
-					s.Height(theme.ContentTopPad-4),
+					s.Dynamic(func() s.Attr {
+						return s.Height(theme.ContentTopPad - 4 + c.SafeArea().Get().Top)
+					}),
 				).
 				Material(glass.ScrollEdge{}).
 				PassThrough(true)
@@ -49,8 +53,13 @@ func TopBar(st *state.Store) ui.Element {
 			ui.Row().
 				Style(
 					s.Width(s.Fill),
-					s.Height(theme.TopBarHeight),
-					s.Padding(8, 14, 0, 14),
+					s.Dynamic(func() s.Attr {
+						safeTop := c.SafeArea().Get().Top
+						return s.Of(
+							s.Height(theme.TopBarHeight+safeTop),
+							s.Padding(8+safeTop, 14, 0, 14),
+						)
+					}),
 					s.Align(s.Center),
 					s.Gap(8),
 				).
@@ -117,14 +126,6 @@ func TopBar(st *state.Store) ui.Element {
 									st.Navigate(domain.Route{Kind: domain.RouteSearch, Title: "Search"})
 								},
 							})
-							// components.IconButton(icons.Link, "Open URL", components.IconButtonOptions{
-							// 	Size:     26,
-							// 	IconSize: 14,
-							// 	Radius:   13,
-							// 	OnClick: func() {
-							// 		st.OpenURLDialog.Set(true)
-							// 	},
-							// })
 							components.IconButton(icons.Settings, "Settings", components.IconButtonOptions{
 								Size:     26,
 								IconSize: 14,

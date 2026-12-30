@@ -20,17 +20,17 @@ var (
 	}
 	secondaryBtnSurface = squircleglass.Surface{
 		CornerRadius: theme.RadiusControl,
-		Fill:         s.LightDark(s.RGBA(246, 246, 249, 0.96), s.RGBA(38, 38, 46, 0.95)),
-		HoverFill:    s.LightDark(s.RGBA(236, 236, 242, 0.98), s.RGBA(48, 48, 58, 0.98)),
-		PressedFill:  s.LightDark(s.RGBA(225, 225, 233, 1.0), s.RGBA(56, 56, 68, 1.0)),
+		Fill:         theme.ControlFill,
+		HoverFill:    theme.ControlFillHover,
+		PressedFill:  theme.ControlFillPressed,
 		Border:       s.Transparent,
 		BottomGlow:   0,
 	}
 	chipInactiveSurface = squircleglass.Surface{
 		CornerRadius: theme.RadiusPill,
-		Fill:         s.LightDark(s.RGBA(244, 244, 248, 0.94), s.RGBA(33, 33, 40, 0.94)),
-		HoverFill:    s.LightDark(s.RGBA(233, 233, 240, 0.98), s.RGBA(44, 44, 53, 0.98)),
-		PressedFill:  s.LightDark(s.RGBA(222, 222, 231, 1.0), s.RGBA(54, 54, 65, 1.0)),
+		Fill:         theme.ControlFill,
+		HoverFill:    theme.ControlFillHover,
+		PressedFill:  theme.ControlFillPressed,
 		Border:       s.Transparent,
 		BottomGlow:   0,
 	}
@@ -129,8 +129,8 @@ func IconButton(icon *ui.SVG, label string, opts IconButtonOptions) ui.Element {
 			s.Disabled(s.Opacity(0.38)),
 			theme.IconBtnMotion,
 		).
-		Label(label).
-		Tooltip(tip)
+		Label(label)
+	theme.ApplyTooltip(btn, tip)
 	if opts.Disabled != nil {
 		btn.Disabled(opts.Disabled)
 	}
@@ -140,7 +140,7 @@ func IconButton(icon *ui.SVG, label string, opts IconButtonOptions) ui.Element {
 
 	btn.Draw(func(p *ui.Painter, r ui.Rect) {
 		isActive := opts.Active != nil && ui.Untrack(opts.Active)
-		hovered := p.Hovered()
+		hovered := theme.PainterHovered(p)
 		pressed := p.Pressed()
 		if !isActive && !hovered && !pressed {
 			return
@@ -150,8 +150,7 @@ func IconButton(icon *ui.SVG, label string, opts IconButtonOptions) ui.Element {
 		if pressed {
 			fill = s.Palette.SurfacePressed
 		} else if isActive {
-			// fill = theme.ControlActive
-			// border = s.LightDark(s.RGBA(200, 30, 62, 0.22), s.RGBA(255, 92, 119, 0.30))
+			return
 		}
 		squircleglass.PaintSurface(p, r, squircleglass.Surface{
 			CornerRadius: radius,

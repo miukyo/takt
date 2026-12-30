@@ -1,10 +1,6 @@
 package appui
 
 import (
-	"os"
-	"runtime"
-	"strings"
-
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -20,15 +16,17 @@ import (
 // IsMobilePlatform reports whether the app should launch in mobile UI mode
 // (always true on iOS/Android, or when TAKT_UI=mobile is set for desktop preview).
 func IsMobilePlatform() bool {
-	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
-		return true
-	}
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("TAKT_UI")), "mobile")
+	return theme.IsMobilePlatform()
+}
+
+// IsTabletPlatform reports whether TAKT_UI=tablet forces the tablet preview shell.
+func IsTabletPlatform() bool {
+	return theme.IsTabletPlatform()
 }
 
 // IsForcedDesktop reports whether TAKT_UI=desktop disables narrow-window auto-switching.
 func IsForcedDesktop() bool {
-	return strings.EqualFold(strings.TrimSpace(os.Getenv("TAKT_UI")), "desktop")
+	return theme.IsForcedDesktop()
 }
 
 // BuildMenu constructs the native desktop application menu bar.
@@ -98,23 +96,15 @@ func MobileView(st *state.Store) func() {
 }
 
 // AppView returns the root MyGo native UI view function bound to st, selecting
-// Mobile UI on iOS/Android, TAKT_UI=mobile, or narrow viewports (< theme.MobileBreakpoint),
-// and Desktop UI otherwise.
+// Mobile UI on iOS/Android, TAKT_UI=mobile/tablet, or narrow viewports
+// (< theme.MobileBreakpoint), and Desktop UI otherwise.
 func AppView(st *state.Store) func() {
 	return func() {
 		c := setupRoot(st)
-		forceMobile := IsMobilePlatform()
-		forceDesktop := IsForcedDesktop()
 
 		useMobile := ui.NewMemo(func() bool {
-			if forceMobile {
-				return true
-			}
-			if forceDesktop {
-				return false
-			}
 			w := c.Size().Get().Width
-			return w > 0 && w < theme.MobileBreakpoint
+			return theme.IsMobileViewport(w)
 		})
 
 		ui.Show(

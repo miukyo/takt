@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"takt/internal/cache"
 	"takt/internal/domain"
 )
 
@@ -182,7 +183,7 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 		if out.PlaybackPositionMs < 0 {
 			out.PlaybackPositionMs = 0
 		}
-		if !out.Shuffle || !isValidPermutation(out.UnshuffledOrder, len(out.Queue)) {
+		if !out.Shuffle || !domain.IsValidPermutation(out.UnshuffledOrder, len(out.Queue)) {
 			out.UnshuffledOrder = nil
 		}
 	}
@@ -304,50 +305,10 @@ func cloneSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 	return out
 }
 
-func isValidPermutation(order []int, n int) bool {
-	if n <= 0 || len(order) != n {
-		return false
-	}
-	seen := make([]bool, n)
-	for _, idx := range order {
-		if idx < 0 || idx >= n || seen[idx] {
-			return false
-		}
-		seen[idx] = true
-	}
-	return true
-}
-
 func writeAtomic(path string, snap domain.LibrarySnapshot) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".takt-lib-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		// On Windows os.Rename may fail if destination exists on older filesystems; replace safely.
-		_ = os.Remove(path)
-		if err2 := os.Rename(tmpName, path); err2 != nil {
-			_ = os.Remove(tmpName)
-			return err2
-		}
-	}
-	return nil
+	return cache.WriteAtomic(path, data, 0o755, 0o644)
 }

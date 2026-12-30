@@ -43,6 +43,7 @@ func TestIconsValidAndSupported(t *testing.T) {
 		{"Lyrics", Lyrics},
 		{"MusicNote", MusicNote},
 		{"Radio", Radio},
+		{"AudioOutput", AudioOutput},
 		{"Spotify", assets.SpotifyIcon},
 	}
 

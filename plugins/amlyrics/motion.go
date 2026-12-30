@@ -5,6 +5,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/egoist/mygo/ui"
 )
 
 const (
@@ -14,24 +16,185 @@ const (
 	BaseWipeGradientEm = 0.75
 	// CJKWipeGradientEm is the wipe feather width in ems for CJK scripts.
 	CJKWipeGradientEm = 0.30
-	// NormalWordSpringDurationSec is the analytic spring horizon for word rise motion.
-	NormalWordSpringDurationSec = 2.0
 	// UserScrollResumeDelay pauses auto-scroll after manual user scrolling.
 	UserScrollResumeDelay = 3 * time.Second
 
-	gapEntryFadeMs        = 800.0
-	gapDotStaggerMs       = 60.0
-	gapCountdownStartMs   = 1000.0
-	gapBreathSettlePadMs  = 200.0
-	gapCollapseLeadMs     = 500.0
-	gapExitLeadMs         = 1300.0
-	gapExitStage1Ms       = 1000.0
-	gapExitScaleStage2Ms  = 300.0
-	gapExitOpacityStage2  = 500.0
-	gapBreathMinScale     = 0.9
-	gapBreathMaxScale     = 1.2
-	gapExitMinScale       = 0.2
+	// Smooth staggered scroll handover timing and row delay curve.
+	ScrollLeadMinMs         = 380.0
+	ScrollLeadMaxMs         = 580.0
+	LyricSettleMs           = 1450
+	LyricScrollMaxMs        = 1650
+	scrollDistBaseDIP       = 80.0
+	scrollDistExtraMsPerDIP = 0.45
+	StaggerSteps            = 7
+	StaggerFraction         = 0.03
+	maxStaggerRows          = 18
+	maxStaggerLeadAbove     = 4
+	minVisualWipeMs         = 160.0
+
+	gapEntryFadeMs       = 800.0
+	gapDotStaggerMs      = 60.0
+	gapCountdownStartMs  = 1000.0
+	gapBreathSettlePadMs = 200.0
+	gapCollapseLeadMs    = 500.0
+	gapExitLeadMs        = 1300.0
+	gapExitStage1Ms      = 1000.0
+	gapExitScaleStage2Ms = 300.0
+	gapExitOpacityStage2 = 500.0
+	gapBreathMinScale    = 0.9
+	gapBreathMaxScale    = 1.2
+	gapExitMinScale      = 0.2
 )
+
+var lyricScrollSpring = ui.SpringOptions{
+	Duration: 900 * time.Millisecond,
+	Bounce:   0.36,
+}
+
+const lyricSpringHorizon = time.Duration(LyricSettleMs) * time.Millisecond
+
+// LyricEase evaluates the shared damped spring handover curve for t in [0, 1].
+func LyricEase(t float64) float64 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	raw := lyricScrollSpring.Progress(time.Duration(t * float64(lyricSpringHorizon)))
+	if t > 0.85 {
+		fade := 1.0 - smoothstep01((t-0.85)/0.15)
+		return 1.0 + (raw-1.0)*fade
+	}
+	return raw
+}
+
+// LyricEasing is the shared handover curve matching LyricEase for ui.Animation.
+var LyricEasing ui.Easing = func(t float32) float32 {
+	return float32(LyricEase(float64(t)))
+}
+
+// ScrollLeadMs computes how far ahead of the next line the panel starts moving
+// (and how long the handover takes), bounded to [ScrollLeadMinMs, ScrollLeadMaxMs].
+func ScrollLeadMs(lines []Line, posMs float64) float64 {
+	cur := -1
+	for i, ln := range lines {
+		if float64(ln.StartMs) <= posMs {
+			cur = i
+		} else {
+			break
+		}
+	}
+	if cur < 0 || cur+1 >= len(lines) {
+		return ScrollLeadMinMs
+	}
+	_, curEnd := lineTimeBounds(lines[cur])
+	gap := float64(lines[cur+1].StartMs - curEnd)
+	return min(ScrollLeadMaxMs, max(ScrollLeadMinMs, gap))
+}
+
+// ScrollDurationMs returns the scroll handover duration in milliseconds,
+// starting from at least LyricSettleMs and stretching smoothly for longer jumps.
+func ScrollDurationMs(leadMs float64, deltaDIP float32) float32 {
+	base := max(float32(LyricSettleMs), float32(leadMs))
+	dist := float32(math.Abs(float64(deltaDIP)))
+	if dist <= scrollDistBaseDIP {
+		return min(base, float32(LyricScrollMaxMs))
+	}
+	return min(float32(LyricScrollMaxMs), base+(dist-scrollDistBaseDIP)*scrollDistExtraMsPerDIP)
+}
+
+func lineMainEndMs(ln Line) int64 {
+	endMs := ln.EndMs
+	for _, sy := range ln.Syllables {
+		if sy.EndMs > endMs {
+			endMs = sy.EndMs
+		}
+	}
+	return endMs
+}
+
+func forEachMainScrollTrigger(lines []Line, fn func(idx int, trigMs float64)) {
+	var (
+		hasPrev        bool
+		prevStartMs    int64
+		maxPrevMainEnd int64
+		prevTrig       float64
+	)
+	for i, ln := range lines {
+		if ln.IsBackground {
+			continue
+		}
+		var trig float64
+		switch {
+		case !hasPrev:
+			trig = float64(ln.StartMs) - ScrollLeadMinMs
+			maxPrevMainEnd = lineMainEndMs(ln)
+		case ln.StartMs == prevStartMs:
+			trig = prevTrig
+			maxPrevMainEnd = max(maxPrevMainEnd, lineMainEndMs(ln))
+		default:
+			gap := float64(ln.StartMs - maxPrevMainEnd)
+			lead := min(ScrollLeadMaxMs, max(ScrollLeadMinMs, gap))
+			trig = max(prevTrig, float64(ln.StartMs)-lead)
+			maxPrevMainEnd = max(maxPrevMainEnd, lineMainEndMs(ln))
+		}
+		hasPrev = true
+		prevStartMs = ln.StartMs
+		prevTrig = trig
+		fn(i, trig)
+	}
+}
+
+// FindScrollFocusIndex returns the latest active (or lead-in) main lyric line at posMs.
+// Triggers are monotonically non-decreasing so focus never jumps backward when multiple
+// lines overlap, background vocals linger, or inter-line gaps tighten.
+func FindScrollFocusIndex(lines []Line, posMs float64) int {
+	if len(lines) == 0 {
+		return -1
+	}
+	bestMain := -1
+	forEachMainScrollTrigger(lines, func(idx int, trigMs float64) {
+		if posMs >= trigMs {
+			bestMain = idx
+		}
+	})
+	if bestMain >= 0 {
+		return bestMain
+	}
+	bestBG := -1
+	for i, ln := range lines {
+		if float64(ln.StartMs)-ScrollLeadMinMs > posMs {
+			break
+		}
+		if ln.IsBackground {
+			bestBG = i
+		}
+	}
+	return bestBG
+}
+
+// StaggerSpanMs returns how long after a handover starts the furthest staggered row settles.
+func StaggerSpanMs(durationMs float32) float32 {
+	return durationMs * (1.0 + StaggerFraction*StaggerSteps)
+}
+
+// StaggerOffsetY returns the counter-translation applied to a trailing lyric row
+// so rows behind the focus fan out and settle one after another, matching BitChord.
+func StaggerOffsetY(delta, durationMs float32, behind int, elapsedMs float32) float32 {
+	if behind <= 0 || behind > maxStaggerRows || durationMs <= 0 || math.Abs(float64(delta)) < 0.5 {
+		return 0
+	}
+	step := min(behind, StaggerSteps)
+	delay := float32(step) * StaggerFraction * durationMs
+	span := StaggerSpanMs(durationMs)
+	if elapsedMs <= 0 || elapsedMs >= span {
+		return 0
+	}
+	pList := LyricEase(min(1.0, max(0.0, float64(elapsedMs)/float64(durationMs))))
+	pRow := LyricEase(min(1.0, max(0.0, float64(elapsedMs-delay)/float64(durationMs))))
+	return delta * float32(pList-pRow)
+}
 
 // SampleSpring evaluates the exact analytical position of a damped harmonic oscillator
 // ported directly from binimum/am-lyrics/src/LyricMotion.ts.
@@ -96,24 +259,6 @@ func LineChangeLookAheadMs(gapSec float64, wordSynced bool) float64 {
 		}
 	}
 	return min(160, max(0, math.Round(settlingMs*0.24)))
-}
-
-// WordRiseOffset evaluates the vertical lift (negative Y in DIPs) for an active word.
-// Matches am-lyrics whole-word spring: mass 1, stiffness 14, damping 7 (freq=sqrt(14), damp=3.5).
-func WordRiseOffset(elapsedSec float64, maxRisePx float32) float32 {
-	if elapsedSec <= 0 {
-		return 0
-	}
-	if elapsedSec >= NormalWordSpringDurationSec {
-		return -maxRisePx
-	}
-	progress := 1 - SampleSpring(1, 0, elapsedSec, math.Sqrt(14), 3.5)
-	if progress < 0 {
-		progress = 0
-	} else if progress > 1.2 {
-		progress = 1.2
-	}
-	return -maxRisePx * float32(progress)
 }
 
 // IsEmphasisEligible reports whether a word qualifies for Apple Music's sustained emphasis swell.
@@ -222,10 +367,10 @@ func FindInstrumentalGaps(lines []Line) []InstrumentalGap {
 func cubicBezierY(progress, x1, y1, x2, y2 float64) float64 {
 	tClamp := min(1.0, max(0.0, progress))
 	low, high, u := 0.0, 1.0, tClamp
-	for range 10 {
+	for range 24 {
 		inv := 1 - u
 		x := 3*inv*inv*u*x1 + 3*inv*u*u*x2 + u*u*u - tClamp
-		if math.Abs(x) < 1e-4 {
+		if math.Abs(x) < 1e-6 {
 			break
 		}
 		if x < 0 {

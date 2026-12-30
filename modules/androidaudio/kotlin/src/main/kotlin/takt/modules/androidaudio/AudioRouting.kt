@@ -155,7 +155,11 @@ internal object AudioRouting {
     fun listOutputs(audioManager: AudioManager, preferredDeviceID: Int): List<OutputDevice> {
         val list = candidates(audioManager)
         val hasDirectProfile = DirectAudioProbe.hasAnyDirectPcmProfile(audioManager)
-        val activeResolvedId = resolveTarget(audioManager, preferredDeviceID).id
+        val activeResolvedId = (if (preferredDeviceID > 0) {
+            list.firstOrNull { it.first.id == preferredDeviceID }
+        } else {
+            null
+        } ?: list.firstOrNull())?.first?.id ?: 0
         return list.map { (info, kind) ->
             val rates = info.sampleRates.filter { it > 0 }.distinct().sorted()
             val encodings = info.encodings

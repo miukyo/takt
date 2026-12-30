@@ -25,7 +25,25 @@ type MeterStyle struct {
 }
 
 var (
-	meterShader = shader.MustCompile(`package main
+	meterShaderOnce sync.Once
+	meterShader     *shader.Shader
+	muValue         shader.Uniform
+	muTrackH        shader.Uniform
+	muKnobW         shader.Uniform
+	muKnobH         shader.Uniform
+	muShowKnob      shader.Uniform
+	muTrackBg       shader.Uniform
+	muTrackRim      shader.Uniform
+	muFillFrom      shader.Uniform
+	muFillTo        shader.Uniform
+	muKnobFill      shader.Uniform
+	muKnobBorder    shader.Uniform
+	meterValuesPool sync.Pool
+)
+
+func ensureMeterShader() {
+	meterShaderOnce.Do(func() {
+		meterShader = shader.MustCompile(`package main
 
 var Value float
 var TrackH float
@@ -137,29 +155,27 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	return out
 }
 `)
-
-	muValue      = meterShader.Uniform("Value")
-	muTrackH     = meterShader.Uniform("TrackH")
-	muKnobW      = meterShader.Uniform("KnobW")
-	muKnobH      = meterShader.Uniform("KnobH")
-	muShowKnob   = meterShader.Uniform("ShowKnob")
-	muTrackBg    = meterShader.Uniform("TrackBg")
-	muTrackRim   = meterShader.Uniform("TrackRim")
-	muFillFrom   = meterShader.Uniform("FillFrom")
-	muFillTo     = meterShader.Uniform("FillTo")
-	muKnobFill   = meterShader.Uniform("KnobFill")
-	muKnobBorder = meterShader.Uniform("KnobBorder")
-
-	meterValuesPool = sync.Pool{
-		New: func() any { return meterShader.NewValues() },
-	}
-)
+		muValue = meterShader.Uniform("Value")
+		muTrackH = meterShader.Uniform("TrackH")
+		muKnobW = meterShader.Uniform("KnobW")
+		muKnobH = meterShader.Uniform("KnobH")
+		muShowKnob = meterShader.Uniform("ShowKnob")
+		muTrackBg = meterShader.Uniform("TrackBg")
+		muTrackRim = meterShader.Uniform("TrackRim")
+		muFillFrom = meterShader.Uniform("FillFrom")
+		muFillTo = meterShader.Uniform("FillTo")
+		muKnobFill = meterShader.Uniform("KnobFill")
+		muKnobBorder = meterShader.Uniform("KnobBorder")
+		meterValuesPool.New = func() any { return meterShader.NewValues() }
+	})
+}
 
 // PaintMeter draws a squircle track, rim, gradient fill, and tactile knob in one GPU shader pass.
 func PaintMeter(p *ui.Painter, box ui.Rect, m MeterStyle) {
 	if box.W <= 0 || box.H <= 0 {
 		return
 	}
+	ensureMeterShader()
 	t := p.Theme()
 	showKnob := float32(0)
 	if m.ShowKnob {

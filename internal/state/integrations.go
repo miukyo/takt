@@ -3,16 +3,18 @@ package state
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/miukyo/innertubex/pages"
+
 	"takt/internal/cache"
 	"takt/internal/domain"
 	"takt/internal/integrations"
 	"takt/internal/integrations/discord"
-	"takt/internal/integrations/scrobble"
 	"takt/internal/integrations/spotify"
 	"takt/internal/lossless"
 	"takt/internal/player"
@@ -31,11 +33,11 @@ func normalizeAppearance(mode string) string {
 	}
 }
 
-// SetIntegrationsStore attaches the encrypted integrations store and initializes Discord/scrobble workers.
+// SetIntegrationsStore attaches the encrypted integrations store and initializes Discord workers on desktop.
 func (s *Store) SetIntegrationsStore(store *integrations.Store) {
 	s.integMu.Lock()
 	s.integStore = store
-	if s.discordRPC == nil {
+	if s.discordRPC == nil && runtime.GOOS != "android" && runtime.GOOS != "ios" {
 		rpc := discord.NewClient(discord.Config{
 			Enabled:           s.integCfg.Discord.Enabled,
 			AppID:             integrations.DefaultDiscordAppID,
@@ -55,9 +57,6 @@ func (s *Store) SetIntegrationsStore(store *integrations.Store) {
 			})
 		})
 		s.discordRPC = rpc
-	}
-	if s.scrobbler == nil {
-		s.scrobbler = scrobble.NewManager(scrobble.DefaultOutboxPath())
 	}
 	s.integMu.Unlock()
 }
@@ -114,12 +113,13 @@ func (s *Store) RestoreIntegrations() {
 	s.integCfg = cfg
 	s.integMu.Unlock()
 	s.applyLiveIntegrationClients(cfg)
-	s.syncIntegrationSignals(cfg)
+	s.runUI(func() {
+		s.syncIntegrationSignals(cfg)
+	})
 }
 
 // CloseIntegrations stops background polling, clears Discord presence, and closes workers.
 func (s *Store) CloseIntegrations() {
-	s.CancelLastFMAuth()
 	s.cancelLosslessCheck()
 	s.integMu.Lock()
 	if s.spotifyLoginCancel != nil {
@@ -155,26 +155,11 @@ func (s *Store) syncIntegrationSignals(cfg integrations.Config) {
 	s.DiscordStatusDisplayType.Set(cfg.Discord.StatusDisplayType)
 	s.DiscordShowWhenPaused.Set(cfg.Discord.ShowWhenPaused)
 	s.DiscordShowListenButton.Set(cfg.Discord.ShowListenButton)
-	s.LastFMEnabled.Set(cfg.LastFM.Enabled && cfg.LastFM.SessionKey != "")
-	s.LastFMAPIKey.Set(cfg.LastFM.APIKey)
-	s.LastFMAPISecret.Set(cfg.LastFM.APISecret)
-	s.LastFMUsername.Set(cfg.LastFM.Username)
-	s.ListenBrainzEnabled.Set(cfg.ListenBrainz.Enabled && cfg.ListenBrainz.Token != "")
-	s.ListenBrainzToken.Set(cfg.ListenBrainz.Token)
-	s.ListenBrainzUsername.Set(cfg.ListenBrainz.Username)
-	s.ListenBrainzBaseURL.Set(cfg.ListenBrainz.BaseURL)
-	s.integMu.Lock()
-	sc := s.scrobbler
-	s.integMu.Unlock()
-	if sc != nil {
-		s.ScrobblePendingCount.Set(sc.Pending())
-	}
 }
 
 func (s *Store) applyLiveIntegrationClients(cfg integrations.Config) {
 	s.integMu.Lock()
 	rpc := s.discordRPC
-	sc := s.scrobbler
 	s.integMu.Unlock()
 
 	if rpc != nil {
@@ -198,24 +183,6 @@ func (s *Store) applyLiveIntegrationClients(cfg integrations.Config) {
 	if s.Player != nil {
 		s.Player.SetLosslessMode(mode)
 	}
-	if sc != nil {
-		var lfm *scrobble.LastFMClient
-		if cfg.LastFM.APIKey != "" && cfg.LastFM.APISecret != "" && cfg.LastFM.SessionKey != "" {
-			lfm = &scrobble.LastFMClient{
-				APIKey:     cfg.LastFM.APIKey,
-				APISecret:  cfg.LastFM.APISecret,
-				SessionKey: cfg.LastFM.SessionKey,
-			}
-		}
-		var lb *scrobble.ListenBrainzClient
-		if cfg.ListenBrainz.Token != "" {
-			lb = &scrobble.ListenBrainzClient{
-				Token:   cfg.ListenBrainz.Token,
-				BaseURL: cfg.ListenBrainz.BaseURL,
-			}
-		}
-		sc.Configure(cfg.LastFM.Enabled, lfm, cfg.ListenBrainz.Enabled, lb)
-	}
 }
 
 func (s *Store) saveIntegrationsData(cfg integrations.Config) error {
@@ -233,7 +200,6 @@ func (s *Store) saveIntegrationsData(cfg integrations.Config) error {
 func (s *Store) forwardPlaybackToIntegrations(snap player.Snapshot) {
 	s.integMu.Lock()
 	rpc := s.discordRPC
-	sc := s.scrobbler
 	s.integMu.Unlock()
 
 	if rpc != nil {
@@ -241,7 +207,7 @@ func (s *Store) forwardPlaybackToIntegrations(snap player.Snapshot) {
 			rpc.UpdatePlayback(discord.PlaybackState{
 				TrackID:    snap.Current.ID,
 				Title:      snap.Current.Title,
-				Artist:     trackArtistLine(*snap.Current),
+				Artist:     domain.JoinArtists(snap.Current.Artists),
 				Album:      trackAlbumName(*snap.Current),
 				ArtworkURL: snap.Current.Thumbnail,
 				Position:   snap.Position,
@@ -259,28 +225,6 @@ func (s *Store) forwardPlaybackToIntegrations(snap player.Snapshot) {
 			s.DiscordLastErr.Set(st.LastError)
 		}
 	}
-	if sc != nil && snap.Current != nil {
-		sc.UpdatePlayback(scrobble.TrackMeta{
-			TrackID:     snap.Current.ID,
-			Title:       snap.Current.Title,
-			Artist:      trackArtistLine(*snap.Current),
-			Album:       trackAlbumName(*snap.Current),
-			DurationSec: int(snap.Duration.Seconds() + 0.5),
-		}, snap.Position.Seconds(), snap.Duration.Seconds(), snap.Playing)
-		if p := sc.Pending(); p != s.ScrobblePendingCount.Peek() {
-			s.ScrobblePendingCount.Set(p)
-		}
-	}
-}
-
-func trackArtistLine(t domain.Track) string {
-	names := make([]string, 0, len(t.Artists))
-	for _, a := range t.Artists {
-		if n := strings.TrimSpace(a.Name); n != "" {
-			names = append(names, n)
-		}
-	}
-	return strings.Join(names, ", ")
 }
 
 func trackAlbumName(t domain.Track) string {
@@ -302,9 +246,6 @@ func (s *Store) OpenSettings(category int) {
 	s.IntegrationsStatus.Set("")
 	s.SettingsCategory.Set(category)
 	s.RefreshCacheSizes()
-	if category == 2 && !s.BrowserScanned.Peek() {
-		s.ScanBrowsers()
-	}
 	s.Navigate(domain.Route{Kind: domain.RouteSettings, Title: "Settings"})
 }
 
@@ -315,6 +256,15 @@ func (s *Store) SetAppearance(mode string) {
 		return
 	}
 	s.Appearance.Set(norm)
+	s.persistCurrent()
+}
+
+// SetFullCoverArtwork controls whether mobile Now Playing artwork fills the screen.
+func (s *Store) SetFullCoverArtwork(on bool) {
+	if s.FullCoverArtwork.Peek() == on {
+		return
+	}
+	s.FullCoverArtwork.Set(on)
 	s.persistCurrent()
 }
 
@@ -392,20 +342,37 @@ func (s *Store) PruneCaches() {
 	if f := s.lyricsFetcher(); f != nil {
 		f.PruneCache()
 	}
+	s.pages.Prune()
 	s.spotifyMatchCache.Prune()
 	if s.Player != nil {
 		s.Player.PruneAudioCaches()
 	}
 }
 
-// RefreshCacheSizes measures the artwork and lyrics disk cache folders in the background.
+// RefreshCacheSizes measures the artwork, lyrics, and page disk cache folders in the background.
 func (s *Store) RefreshCacheSizes() {
+	pageDir := s.pages.Dir()
 	go func() {
 		artBytes := cache.DirSize(cache.DefaultDir("artwork"))
 		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics"))
+		pageBytes := cache.DirSize(pageDir)
 		s.Post(func() {
 			s.ArtworkCacheBytes.Set(artBytes)
 			s.LyricsCacheBytes.Set(lyrBytes)
+			s.PageCacheBytes.Set(pageBytes)
+		})
+	}()
+}
+
+// ClearPageCache deletes cached browse, detail, library, and Spotify pages from memory and disk.
+func (s *Store) ClearPageCache() {
+	s.pages.Clear()
+	pageDir := s.pages.Dir()
+	go func() {
+		pageBytes := cache.DirSize(pageDir)
+		s.Post(func() {
+			s.PageCacheBytes.Set(pageBytes)
+			s.Toast("Page cache cleared")
 		})
 	}()
 }
@@ -468,187 +435,6 @@ func (s *Store) SaveDiscordSettings() {
 		return
 	}
 	s.IntegrationsErr.Set("")
-}
-
-// StartLastFMAuth requests a Last.fm auth token, opens the approval URL, and polls auth.getSession.
-func (s *Store) StartLastFMAuth() {
-	key := strings.TrimSpace(s.LastFMAPIKey.Peek())
-	secret := strings.TrimSpace(s.LastFMAPISecret.Peek())
-	if key == "" || secret == "" {
-		s.IntegrationsErr.Set("Enter your Last.fm API Key and Shared Secret first.")
-		return
-	}
-	s.CancelLastFMAuth()
-	s.IntegrationsErr.Set("")
-	s.IntegrationsStatus.Set("Requesting Last.fm authorization…")
-	s.LastFMPolling.Set(true)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	s.integMu.Lock()
-	s.lastfmPollCancel = cancel
-	openFn := s.openExternalFn
-	s.integMu.Unlock()
-
-	go func() {
-		lfm := &scrobble.LastFMClient{APIKey: key, APISecret: secret}
-		tok, authURL, err := lfm.RequestToken(ctx)
-		if err != nil {
-			s.Post(func() {
-				s.LastFMPolling.Set(false)
-				s.IntegrationsStatus.Set("")
-				s.IntegrationsErr.Set("Last.fm error: " + err.Error())
-			})
-			return
-		}
-		if openFn != nil {
-			_ = openFn(authURL)
-		}
-		s.Post(func() {
-			s.IntegrationsStatus.Set("Approve Takt in your browser. Waiting for Last.fm…")
-		})
-		ticker := time.NewTicker(2500 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				s.Post(func() {
-					if s.LastFMPolling.Peek() {
-						s.LastFMPolling.Set(false)
-						s.IntegrationsStatus.Set("")
-					}
-				})
-				return
-			case <-ticker.C:
-				sk, user, pending, sErr := lfm.FetchSession(ctx, tok)
-				if pending {
-					continue
-				}
-				if sErr != nil {
-					s.Post(func() {
-						s.LastFMPolling.Set(false)
-						s.IntegrationsStatus.Set("")
-						s.IntegrationsErr.Set("Last.fm error: " + sErr.Error())
-					})
-					return
-				}
-				s.integMu.Lock()
-				cfg := s.integCfg
-				s.integMu.Unlock()
-				cfg.LastFM = integrations.LastFMConfig{
-					Enabled:    true,
-					APIKey:     key,
-					APISecret:  secret,
-					SessionKey: sk,
-					Username:   user,
-				}
-				saveErr := s.saveIntegrationsData(cfg)
-				s.Post(func() {
-					s.syncIntegrationSignals(cfg)
-					s.LastFMPolling.Set(false)
-					if saveErr != nil {
-						s.IntegrationsErr.Set(saveErr.Error())
-						return
-					}
-					s.IntegrationsStatus.Set("Connected to Last.fm as " + user)
-					s.Toast("Connected to Last.fm")
-				})
-				return
-			}
-		}
-	}()
-}
-
-// CancelLastFMAuth aborts an active Last.fm authorization poll.
-func (s *Store) CancelLastFMAuth() {
-	s.integMu.Lock()
-	if s.lastfmPollCancel != nil {
-		s.lastfmPollCancel()
-		s.lastfmPollCancel = nil
-	}
-	s.integMu.Unlock()
-	if s.LastFMPolling.Peek() {
-		s.LastFMPolling.Set(false)
-	}
-}
-
-// DisconnectLastFM clears the stored Last.fm session key and disables scrobbling.
-func (s *Store) DisconnectLastFM() {
-	s.CancelLastFMAuth()
-	s.integMu.Lock()
-	cfg := s.integCfg
-	s.integMu.Unlock()
-	cfg.LastFM.Enabled = false
-	cfg.LastFM.SessionKey = ""
-	cfg.LastFM.Username = ""
-	_ = s.saveIntegrationsData(cfg)
-	s.syncIntegrationSignals(cfg)
-	s.IntegrationsStatus.Set("Disconnected from Last.fm.")
-}
-
-// ConnectListenBrainz validates the user token and enables ListenBrainz scrobbling.
-func (s *Store) ConnectListenBrainz() {
-	tok := strings.TrimSpace(s.ListenBrainzToken.Peek())
-	base := strings.TrimSpace(s.ListenBrainzBaseURL.Peek())
-	if base == "" {
-		base = integrations.DefaultListenBrainz
-	}
-	if tok == "" {
-		s.IntegrationsErr.Set("Enter your ListenBrainz user token.")
-		return
-	}
-	s.IntegrationsErr.Set("")
-	s.IntegrationsBusy.Set(true)
-	s.IntegrationsStatus.Set("Validating ListenBrainz token…")
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		lb := &scrobble.ListenBrainzClient{Token: tok, BaseURL: base}
-		user, valid, err := lb.ValidateToken(ctx)
-		s.Post(func() {
-			s.IntegrationsBusy.Set(false)
-			if err != nil {
-				s.IntegrationsStatus.Set("")
-				s.IntegrationsErr.Set("ListenBrainz error: " + err.Error())
-				return
-			}
-			if !valid {
-				s.IntegrationsStatus.Set("")
-				s.IntegrationsErr.Set("Invalid ListenBrainz token.")
-				return
-			}
-			s.integMu.Lock()
-			cfg := s.integCfg
-			s.integMu.Unlock()
-			cfg.ListenBrainz = integrations.ListenBrainzConfig{
-				Enabled:  true,
-				Token:    tok,
-				Username: user,
-				BaseURL:  base,
-			}
-			if saveErr := s.saveIntegrationsData(cfg); saveErr != nil {
-				s.syncIntegrationSignals(cfg)
-				s.IntegrationsErr.Set(saveErr.Error())
-				return
-			}
-			s.syncIntegrationSignals(cfg)
-			s.IntegrationsStatus.Set("Connected to ListenBrainz as " + user)
-			s.Toast("Connected to ListenBrainz")
-		})
-	}()
-}
-
-// DisconnectListenBrainz clears the ListenBrainz token and disables scrobbling.
-func (s *Store) DisconnectListenBrainz() {
-	s.integMu.Lock()
-	cfg := s.integCfg
-	s.integMu.Unlock()
-	cfg.ListenBrainz.Enabled = false
-	cfg.ListenBrainz.Token = ""
-	cfg.ListenBrainz.Username = ""
-	_ = s.saveIntegrationsData(cfg)
-	s.syncIntegrationSignals(cfg)
-	s.IntegrationsStatus.Set("Disconnected from ListenBrainz.")
 }
 
 func (s *Store) ConnectLossless() {
@@ -730,7 +516,9 @@ func (s *Store) TryAutoConnectLossless() {
 	s.integMu.Lock()
 	client := s.losslessClient
 	mode := domain.NormalizeLosslessMode(s.integCfg.Lossless.Mode)
-	if mode == domain.LosslessModeDisable || client == nil || client.HasSession() || s.losslessAutoTried {
+	skipAuto := mode == domain.LosslessModeDisable ||
+		((runtime.GOOS == "android" || runtime.GOOS == "ios") && mode != domain.LosslessModeEnable)
+	if skipAuto || client == nil || client.HasSession() || s.losslessAutoTried {
 		s.integMu.Unlock()
 		return
 	}
@@ -1099,31 +887,6 @@ func (s *Store) ConnectSpotifyWebView() {
 	s.integMu.Unlock()
 }
 
-// ImportSpotifyBrowserCookies reads Spotify sp_dc cookies from a desktop browser profile via kooky.
-func (s *Store) ImportSpotifyBrowserCookies(p domain.BrowserProfile) {
-	s.IntegrationsErr.Set("")
-	s.IntegrationsBusy.Set(true)
-	s.IntegrationsStatus.Set("Reading Spotify cookies from " + p.Label + "…")
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		s.integMu.Lock()
-		readFn := s.spotifyCookieFn
-		s.integMu.Unlock()
-		spDc, header, _, err := readFn(ctx, p.ID)
-		if err != nil {
-			s.Post(func() {
-				s.IntegrationsBusy.Set(false)
-				s.IntegrationsStatus.Set("")
-				s.IntegrationsErr.Set(err.Error())
-			})
-			return
-		}
-		s.saveSpotifySession(spDc, header)
-	}()
-}
-
 // SaveManualSpotifyCookie saves a user-pasted sp_dc cookie.
 func (s *Store) SaveManualSpotifyCookie() {
 	spDc := strings.TrimSpace(s.SpotifySpDcInput.Peek())
@@ -1175,6 +938,7 @@ func (s *Store) DisconnectSpotify() {
 	_ = s.saveIntegrationsData(cfg)
 	s.syncIntegrationSignals(cfg)
 	s.SpotifyPlaylists.Set([]spotify.PlaylistSummary{})
+	s.pages.Delete(libSpotifyPlaylistsKey)
 	s.SpotifyActivePlaylist.Set(nil)
 	s.IntegrationsStatus.Set("Disconnected from Spotify.")
 }
@@ -1218,6 +982,7 @@ func (s *Store) SyncSpotifyLibrary() {
 	s.SpotifyLoading.Set(true)
 	s.SpotifyErr.Set("")
 
+	epoch := s.pages.Epoch()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 		defer cancel()
@@ -1247,6 +1012,7 @@ func (s *Store) SyncSpotifyLibrary() {
 			_ = s.saveIntegrationsData(cfg)
 			updatedName = true
 		}
+		s.pages.PutEpoch(epoch, libSpotifyPlaylistsKey, lib.Playlists, nil)
 		s.Post(func() {
 			if updatedName {
 				s.syncIntegrationSignals(cfg)
@@ -1286,35 +1052,55 @@ func (s *Store) ImportSpotifyPublicURL(raw string) bool {
 	return true
 }
 
-func (s *Store) loadSpotifyPlaylist(id, title string) {
+func (s *Store) fetchSpotifyPlaylist(ctx context.Context, id string) (*spotify.PlaylistDetail, error) {
+	s.integMu.Lock()
+	cl := s.spotifyClient
+	connected := s.integCfg.Spotify.Enabled && s.integCfg.Spotify.SpDcCookie != ""
+	s.integMu.Unlock()
+
+	if connected {
+		if tok, ct, tErr := s.ensureSpotifyTokens(ctx); tErr == nil {
+			return cl.FetchPlaylist(ctx, tok, ct, id)
+		} else if id == "__liked__" {
+			return nil, tErr
+		}
+		return cl.FetchPublicPlaylist(ctx, id, "", "")
+	}
+	if id == "__liked__" {
+		return nil, fmt.Errorf("Connect Spotify in Settings to view Liked Songs.")
+	}
+	return cl.FetchPublicPlaylist(ctx, id, "", "")
+}
+
+func (s *Store) loadSpotifyPlaylist(id, title string, forceRefresh bool) {
+	key := spotifyPlaylistCacheKey(id)
+	if !forceRefresh {
+		var cached spotify.PlaylistDetail
+		if _, ok := s.pages.Get(key, &cached); ok {
+			s.SpotifyErr.Set("")
+			s.SpotifyActivePlaylist.Set(&cached)
+			s.SpotifyLoading.Set(false)
+			s.pages.Enqueue(key, func(ctx context.Context) (any, *pages.PageContinuation, error) {
+				detail, err := s.fetchSpotifyPlaylist(ctx, id)
+				if err != nil {
+					return nil, nil, err
+				}
+				return detail, nil, nil
+			}, nil)
+			return
+		}
+	}
 	s.SpotifyLoading.Set(true)
 	s.SpotifyErr.Set("")
 	s.SpotifyActivePlaylist.Set(&spotify.PlaylistDetail{ID: id, Name: title})
 
+	epoch := s.pages.Epoch()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 		defer cancel()
-		s.integMu.Lock()
-		cl := s.spotifyClient
-		connected := s.integCfg.Spotify.Enabled && s.integCfg.Spotify.SpDcCookie != ""
-		s.integMu.Unlock()
-
-		var detail *spotify.PlaylistDetail
-		var err error
-		if connected {
-			if tok, ct, tErr := s.ensureSpotifyTokens(ctx); tErr == nil {
-				detail, err = cl.FetchPlaylist(ctx, tok, ct, id)
-			} else if id == "__liked__" {
-				err = tErr
-			} else {
-				detail, err = cl.FetchPublicPlaylist(ctx, id, "", "")
-			}
-		} else {
-			if id == "__liked__" {
-				err = fmt.Errorf("Connect Spotify in Settings to view Liked Songs.")
-			} else {
-				detail, err = cl.FetchPublicPlaylist(ctx, id, "", "")
-			}
+		detail, err := s.fetchSpotifyPlaylist(ctx, id)
+		if err == nil && detail != nil {
+			s.pages.PutEpoch(epoch, key, detail, nil)
 		}
 		s.Post(func() {
 			s.SpotifyLoading.Set(false)
@@ -1475,17 +1261,8 @@ func (s *Store) searchTracksForSpotify(ctx context.Context, query string) ([]dom
 			if it.Kind != domain.KindSong && it.Kind != domain.KindEpisode {
 				continue
 			}
-			if it.Track != nil {
-				tracks = append(tracks, *it.Track)
-			} else if it.ID != "" {
-				tracks = append(tracks, domain.Track{
-					ID:          it.ID,
-					Title:       it.Title,
-					Artists:     it.Artists,
-					Album:       it.Album,
-					Thumbnail:   it.Thumbnail,
-					DurationSec: it.DurationSec,
-				})
+			if it.Track != nil || it.ID != "" {
+				tracks = append(tracks, it.ToTrack())
 			}
 		}
 	}

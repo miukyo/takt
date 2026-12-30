@@ -56,8 +56,6 @@ func TestStoreSaveLoadClearAndTamper(t *testing.T) {
 	in := DefaultConfig()
 	in.Discord.AppID = "1543679166967193620"
 	in.Spotify = SpotifyConfig{Enabled: true, SpDcCookie: "super-secret-spdc", DisplayName: "Ada"}
-	in.LastFM = LastFMConfig{Enabled: true, APIKey: "k", APISecret: "s", SessionKey: "sk", Username: "ada"}
-	in.ListenBrainz = ListenBrainzConfig{Enabled: true, Token: "lb-tok", Username: "ada"}
 	in.Discord.Enabled = true
 	if err := st.Save(in); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -67,7 +65,7 @@ func TestStoreSaveLoadClearAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	if bytes.Contains(raw, []byte("super-secret-spdc")) || bytes.Contains(raw, []byte("lb-tok")) {
+	if bytes.Contains(raw, []byte("super-secret-spdc")) {
 		t.Fatal("encrypted file leaked plaintext secret")
 	}
 
@@ -78,7 +76,7 @@ func TestStoreSaveLoadClearAndTamper(t *testing.T) {
 	if got.Discord.AppID != DefaultDiscordAppID || DefaultDiscordAppID != "1585599375986401323" {
 		t.Fatalf("expected migrated AppID %s, got %q", DefaultDiscordAppID, got.Discord.AppID)
 	}
-	if got.Spotify.SpDcCookie != "super-secret-spdc" || got.LastFM.SessionKey != "sk" || got.ListenBrainz.Token != "lb-tok" {
+	if got.Spotify.SpDcCookie != "super-secret-spdc" {
 		t.Fatalf("Load mismatch: %+v", got)
 	}
 

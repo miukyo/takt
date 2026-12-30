@@ -59,9 +59,6 @@ func newAudioCache(dir, keyPrefix string) *LosslessAudioCache {
 	if dir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil
-	}
 	if keyPrefix == "" {
 		keyPrefix = "v1|lossless|"
 	}
@@ -71,6 +68,22 @@ func newAudioCache(dir, keyPrefix string) *LosslessAudioCache {
 		maxBytes:  defaultLosslessCacheMaxBytes,
 		ttl:       defaultLosslessCacheTTL,
 	}
+}
+
+func (c *LosslessAudioCache) statValid(trackID string) (string, os.FileInfo, bool) {
+	if c == nil || strings.TrimSpace(trackID) == "" {
+		return "", nil, false
+	}
+	p := c.keyPath(trackID)
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return "", nil, false
+	}
+	if c.ttl > 0 && time.Since(info.ModTime()) > c.ttl {
+		_ = os.Remove(p)
+		return "", nil, false
+	}
+	return p, info, true
 }
 
 // Dir returns the cache directory path.
@@ -92,33 +105,14 @@ func (c *LosslessAudioCache) keyPath(trackID string) string {
 
 // Has reports whether an unexpired cached lossless file exists for trackID.
 func (c *LosslessAudioCache) Has(trackID string) bool {
-	if c == nil || strings.TrimSpace(trackID) == "" {
-		return false
-	}
-	p := c.keyPath(trackID)
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() || info.Size() <= 0 {
-		return false
-	}
-	if c.ttl > 0 && time.Since(info.ModTime()) > c.ttl {
-		_ = os.Remove(p)
-		return false
-	}
-	return true
+	_, _, ok := c.statValid(trackID)
+	return ok
 }
 
 // Open opens a cached lossless file for streaming decode without buffering it in RAM.
 func (c *LosslessAudioCache) Open(trackID string) (*cachedAudioFile, bool) {
-	if c == nil || strings.TrimSpace(trackID) == "" {
-		return nil, false
-	}
-	p := c.keyPath(trackID)
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() || info.Size() <= 0 {
-		return nil, false
-	}
-	if c.ttl > 0 && time.Since(info.ModTime()) > c.ttl {
-		_ = os.Remove(p)
+	p, info, ok := c.statValid(trackID)
+	if !ok {
 		return nil, false
 	}
 	f, err := os.Open(p)
@@ -184,13 +178,8 @@ func (c *LosslessAudioCache) PutFromReader(trackID string, r io.Reader, expected
 		_ = os.Remove(tmpName)
 		return err
 	}
-	dst := c.keyPath(trackID)
-	if err := os.Rename(tmpName, dst); err != nil {
-		_ = os.Remove(dst)
-		if err2 := os.Rename(tmpName, dst); err2 != nil {
-			_ = os.Remove(tmpName)
-			return err2
-		}
+	if err := cache.ReplaceFile(tmpName, c.keyPath(trackID)); err != nil {
+		return err
 	}
 	if c.writes.Add(1)%losslessCachePruneInterval == 0 {
 		c.schedulePrune()

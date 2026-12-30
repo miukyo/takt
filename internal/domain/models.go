@@ -63,70 +63,87 @@ const (
 
 // ShelfItem is a unified card or list entry shown in shelves, grids, and search results.
 type ShelfItem struct {
-	Kind         ItemKind
-	ID           string
-	Title        string
-	Subtitle     string
-	Thumbnail    string
-	PlaylistID   string
-	BrowseParams string
-	Color        int64
-	HasColor     bool
-	Explicit     bool
-	DurationSec  int
-	Artists      []ArtistRef
-	Album        *AlbumRef
-	Track        *Track
+	Kind         ItemKind    `json:"kind,omitempty"`
+	ID           string      `json:"id,omitempty"`
+	Title        string      `json:"title,omitempty"`
+	Subtitle     string      `json:"subtitle,omitempty"`
+	Thumbnail    string      `json:"thumbnail,omitempty"`
+	PlaylistID   string      `json:"playlistId,omitempty"`
+	BrowseParams string      `json:"browseParams,omitempty"`
+	Color        int64       `json:"color,omitempty"`
+	HasColor     bool        `json:"hasColor,omitempty"`
+	Explicit     bool        `json:"explicit,omitempty"`
+	DurationSec  int         `json:"durationSec,omitempty"`
+	Artists      []ArtistRef `json:"artists,omitempty"`
+	Album        *AlbumRef   `json:"album,omitempty"`
+	Track        *Track      `json:"track,omitempty"`
+}
+
+// ToTrack converts a song or episode ShelfItem into a playable Track.
+func (it ShelfItem) ToTrack() Track {
+	if it.Track != nil {
+		return *it.Track
+	}
+	return Track{
+		ID:          it.ID,
+		Title:       it.Title,
+		Artists:     it.Artists,
+		Album:       it.Album,
+		Thumbnail:   it.Thumbnail,
+		DurationSec: it.DurationSec,
+		Explicit:    it.Explicit,
+		IsEpisode:   it.Kind == KindEpisode,
+	}
 }
 
 // BrowseLink points to a mood/genre page, home filter chip, or section "See All" target.
 type BrowseLink struct {
-	ID       string
-	Title    string
-	Params   string
-	Color    int64
-	HasColor bool
+	ID       string `json:"id,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Params   string `json:"params,omitempty"`
+	Color    int64  `json:"color,omitempty"`
+	HasColor bool   `json:"hasColor,omitempty"`
 }
 
 // Section groups related shelf items under a heading.
 type Section struct {
-	Title string
-	Items []ShelfItem
-	More  *BrowseLink
+	Title string      `json:"title,omitempty"`
+	Items []ShelfItem `json:"items,omitempty"`
+	More  *BrowseLink `json:"more,omitempty"`
 }
 
 // BrowseData represents a home, charts, moods/genres, or generic browse page.
 type BrowseData struct {
-	Title      string
-	Chips      []BrowseLink
-	ActiveChip string
-	Sections   []Section
-	HasMore    bool
+	Title      string       `json:"title,omitempty"`
+	Chips      []BrowseLink `json:"chips,omitempty"`
+	ActiveChip string       `json:"activeChip,omitempty"`
+	Sections   []Section    `json:"sections,omitempty"`
+	HasMore    bool         `json:"hasMore,omitempty"`
 }
 
 // AlbumDetail holds full metadata and tracks for an album page.
 type AlbumDetail struct {
-	ID          string
-	Title       string
-	Type        string
-	Description string
-	Thumbnail   string
-	PlaylistID  string
-	Year        int
-	Artists     []ArtistRef
-	Explicit    bool
-	Tracks      []Track
-	Related     []Section
+	ID          string      `json:"id,omitempty"`
+	Title       string      `json:"title,omitempty"`
+	Type        string      `json:"type,omitempty"`
+	Description string      `json:"description,omitempty"`
+	Thumbnail   string      `json:"thumbnail,omitempty"`
+	PlaylistID  string      `json:"playlistId,omitempty"`
+	Year        int         `json:"year,omitempty"`
+	Artists     []ArtistRef `json:"artists,omitempty"`
+	Explicit    bool        `json:"explicit,omitempty"`
+	Tracks      []Track     `json:"tracks,omitempty"`
+	Related     []Section   `json:"related,omitempty"`
 }
 
 // ArtistDetail holds full metadata and sections for an artist page.
 type ArtistDetail struct {
-	ID          string
-	Name        string
-	Description string
-	Subscribers string
-	Thumbnail   string
-	Sections    []Section
+	ID          string    `json:"id,omitempty"`
+	Name        string    `json:"name,omitempty"`
+	Description string    `json:"description,omitempty"`
+	Subscribers string    `json:"subscribers,omitempty"`
+	Thumbnail   string    `json:"thumbnail,omitempty"`
+	Sections    []Section `json:"sections,omitempty"`
 }
 
 // PlaylistSummary represents a playlist in the user's synced library or sidebar.
@@ -143,26 +160,26 @@ type PlaylistSummary struct {
 
 // PlaylistDetail holds full metadata and items for a playlist page.
 type PlaylistDetail struct {
-	ID          string
-	PlaylistID  string
-	Title       string
-	Author      string
-	CountText   string
-	Description string
-	Thumbnail   string
-	Tracks      []Track
-	Related     []Section
-	Editable    bool
+	ID          string    `json:"id,omitempty"`
+	PlaylistID  string    `json:"playlistId,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	Author      string    `json:"author,omitempty"`
+	CountText   string    `json:"countText,omitempty"`
+	Description string    `json:"description,omitempty"`
+	Thumbnail   string    `json:"thumbnail,omitempty"`
+	Tracks      []Track   `json:"tracks,omitempty"`
+	Related     []Section `json:"related,omitempty"`
+	Editable    bool      `json:"editable,omitempty"`
 }
 
 // PodcastDetail holds full metadata and episodes for a podcast page.
 type PodcastDetail struct {
-	ID          string
-	Title       string
-	Author      string
-	Description string
-	Thumbnail   string
-	Episodes    []Track
+	ID          string  `json:"id,omitempty"`
+	Title       string  `json:"title,omitempty"`
+	Author      string  `json:"author,omitempty"`
+	Description string  `json:"description,omitempty"`
+	Thumbnail   string  `json:"thumbnail,omitempty"`
+	Episodes    []Track `json:"episodes,omitempty"`
 }
 
 // LyricLine is a single time-synced lyric entry.
@@ -226,13 +243,13 @@ type Route struct {
 
 // LibraryAlbum represents an album saved in the signed-in user's YouTube Music library.
 type LibraryAlbum struct {
-	ID         string
-	PlaylistID string
-	Title      string
-	Subtitle   string
-	Thumbnail  string
-	Artists    []ArtistRef
-	Explicit   bool
+	ID         string      `json:"id,omitempty"`
+	PlaylistID string      `json:"playlistId,omitempty"`
+	Title      string      `json:"title,omitempty"`
+	Subtitle   string      `json:"subtitle,omitempty"`
+	Thumbnail  string      `json:"thumbnail,omitempty"`
+	Artists    []ArtistRef `json:"artists,omitempty"`
+	Explicit   bool        `json:"explicit,omitempty"`
 }
 
 // ShelfItem converts a LibraryAlbum into a ShelfItem for card grids and menus.
@@ -251,11 +268,11 @@ func (a LibraryAlbum) ShelfItem() ShelfItem {
 
 // LibraryArtist represents an artist saved or subscribed in the signed-in user's YouTube Music library.
 type LibraryArtist struct {
-	ID         string
-	Name       string
-	Subtitle   string
-	Thumbnail  string
-	Subscribed bool
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Subtitle   string `json:"subtitle,omitempty"`
+	Thumbnail  string `json:"thumbnail,omitempty"`
+	Subscribed bool   `json:"subscribed,omitempty"`
 }
 
 // ShelfItem converts a LibraryArtist into a ShelfItem for card grids and menus.
@@ -271,20 +288,21 @@ func (a LibraryArtist) ShelfItem() ShelfItem {
 
 // LibrarySnapshot is the JSON-persisted local user library and player preferences.
 type LibrarySnapshot struct {
-	Favorites              []Track    `json:"favorites"`
-	Recent                 []Track    `json:"recent"`
-	RecentSearches         []string   `json:"recentSearches"`
-	Queue                  []Track    `json:"queue,omitempty"`
-	QueueIndex             int        `json:"queueIndex,omitempty"`
-	UnshuffledOrder        []int      `json:"unshuffledOrder,omitempty"`
-	PlaybackPositionMs     int64      `json:"playbackPositionMs,omitempty"`
-	Volume                 float64    `json:"volume"`
-	Shuffle                bool       `json:"shuffle"`
-	Repeat                 RepeatMode `json:"repeat"`
-	Appearance             string     `json:"appearance,omitempty"` // "", "system", "light", "dark"
-	DisableLyricsBlur      bool       `json:"disableLyricsBlur,omitempty"`
-	HideLyricsTranslations bool       `json:"hideLyricsTranslations,omitempty"`
-	LyricsProviderOrder    []string          `json:"lyricsProviderOrder,omitempty"`
+	Favorites              []Track                      `json:"favorites"`
+	Recent                 []Track                      `json:"recent"`
+	RecentSearches         []string                     `json:"recentSearches"`
+	Queue                  []Track                      `json:"queue,omitempty"`
+	QueueIndex             int                          `json:"queueIndex,omitempty"`
+	UnshuffledOrder        []int                        `json:"unshuffledOrder,omitempty"`
+	PlaybackPositionMs     int64                        `json:"playbackPositionMs,omitempty"`
+	Volume                 float64                      `json:"volume"`
+	Shuffle                bool                         `json:"shuffle"`
+	Repeat                 RepeatMode                   `json:"repeat"`
+	Appearance             string                       `json:"appearance,omitempty"` // "", "system", "light", "dark"
+	InsetNowPlayingArtwork bool                         `json:"insetNowPlayingArtwork,omitempty"`
+	DisableLyricsBlur      bool                         `json:"disableLyricsBlur,omitempty"`
+	HideLyricsTranslations bool                         `json:"hideLyricsTranslations,omitempty"`
+	LyricsProviderOrder    []string                     `json:"lyricsProviderOrder,omitempty"`
 	LyricsSources          map[string]string            `json:"lyricsSources,omitempty"`
 	LosslessTracks         []string                     `json:"losslessTracks,omitempty"`
 	Equalizer              EqualizerSettings            `json:"equalizer,omitempty"`
@@ -296,19 +314,10 @@ type LibrarySnapshot struct {
 
 // AccountInfo holds non-sensitive profile metadata for a signed-in YouTube Music account.
 type AccountInfo struct {
+	ID            string `json:"id,omitempty"`
 	Name          string `json:"name"`
 	Email         string `json:"email,omitempty"`
 	ChannelHandle string `json:"channelHandle,omitempty"`
 	AvatarURL     string `json:"avatarURL,omitempty"`
 	Source        string `json:"source,omitempty"`
-}
-
-// BrowserProfile describes a discovered desktop browser cookie store.
-type BrowserProfile struct {
-	ID               string
-	Browser          string
-	Profile          string
-	FilePath         string
-	IsDefaultProfile bool
-	Label            string
 }

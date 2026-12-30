@@ -25,6 +25,7 @@ type Line struct {
 	Transliteration     string
 	Agent               string
 	OppositeTurn        bool
+	IsBackground        bool // True when the entire line is a standalone background vocal.
 	ParagraphBreak      bool
 	IsWordSynced        bool
 	RTL                 bool

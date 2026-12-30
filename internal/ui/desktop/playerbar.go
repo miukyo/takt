@@ -160,7 +160,9 @@ func PlayerBar(st *state.Store) ui.Element {
 			s.Bottom(0),
 			s.Left(0),
 			s.Right(0),
-			s.Height(overlayH),
+			s.Dynamic(func() s.Attr {
+				return s.Height(float32(overlayH) + c.SafeArea().Get().Bottom)
+			}),
 		).
 		PassThrough(true).
 		Children(func() {
@@ -171,7 +173,9 @@ func PlayerBar(st *state.Store) ui.Element {
 					s.Bottom(0),
 					s.Left(0),
 					s.Right(0),
-					s.Height(overlayH-2),
+					s.Dynamic(func() s.Attr {
+						return s.Height(float32(overlayH-2) + c.SafeArea().Get().Bottom)
+					}),
 				).
 				Material(glass.ScrollEdge{Bottom: true}).
 				PassThrough(true)
@@ -180,7 +184,9 @@ func PlayerBar(st *state.Store) ui.Element {
 			ui.Row().
 				Style(
 					s.Position(s.Absolute),
-					s.Bottom(theme.PlayerBarBottomMargin),
+					s.Dynamic(func() s.Attr {
+						return s.Bottom(theme.PlayerBarBottomMargin + c.SafeArea().Get().Bottom)
+					}),
 					s.Left(16),
 					s.Right(16),
 					s.Justify(s.Center),
@@ -387,7 +393,7 @@ func PlayerBar(st *state.Store) ui.Element {
 														s.SingleLine(true),
 														s.MinWidth(0),
 														s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedTitle, st) }),
-													)
+													).ContentTransition(theme.SharedTextMorph)
 
 													ui.Text(func() string {
 														if errMsg := st.PlayerErr.Get(); errMsg != "" {
@@ -409,7 +415,7 @@ func PlayerBar(st *state.Store) ui.Element {
 															return s.TextColor(s.Palette.TextMuted)
 														}),
 														s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedArtist, st) }),
-													)
+													).ContentTransition(theme.SharedTextMorph)
 												})
 
 												ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {

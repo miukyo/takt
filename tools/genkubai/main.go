@@ -52,8 +52,8 @@ var specs = []iconSpec{
 	{Var: "Trash", Kubai: "Trash", Variant: "fill"},
 	{Var: "Play", Kubai: "Play", Variant: "fill"},
 	{Var: "Pause", Kubai: "Pause", Variant: "fill"},
-	{Var: "Next", Kubai: "SkipForward", Variant: "fill"},
-	{Var: "Prev", Kubai: "SkipBack", Variant: "fill"},
+	{Var: "Next", Kubai: "FastForward", Variant: "fill"},
+	{Var: "Prev", Kubai: "Rewind", Variant: "fill"},
 	{Var: "Shuffle", Kubai: "Shuffle", Variant: "fill"},
 	{Var: "Repeat", Kubai: "Repeat", Variant: "fill"},
 	{Var: "RepeatOne", Kubai: "Repeat1", Variant: "fill"},
@@ -93,6 +93,7 @@ var specs = []iconSpec{
 	{Var: "AudioLines", Kubai: "AudioLines", Variant: "fill"},
 	{Var: "GripVertical", Kubai: "GripVertical", Variant: "fill"},
 	{Var: "Sliders", Kubai: "SlidersVertical", Variant: "fill"},
+	{Var: "AudioOutput", Kubai: "AirplayAudio", Variant: "fill"},
 }
 
 type kubaiScene struct {

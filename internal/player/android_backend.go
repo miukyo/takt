@@ -14,9 +14,10 @@ import (
 type androidOutputManager struct {
 	engine androidaudio.Engine
 
-	mu        sync.Mutex
-	prefs     domain.AudioOutputPrefs
-	devices   []domain.AudioOutputDevice
+	mu          sync.Mutex
+	prefs       domain.AudioOutputPrefs
+	prefsSynced bool
+	devices     []domain.AudioOutputDevice
 	status    domain.AudioOutputStatus
 	active    *androidPlayer
 	offDev    io.Closer
@@ -122,7 +123,12 @@ func (m *androidOutputManager) SetPreferences(prefs domain.AudioOutputPrefs) {
 	norm := prefs.Normalized()
 	m.mu.Lock()
 	prev := m.prefs
+	if m.prefsSynced && prev == norm {
+		m.mu.Unlock()
+		return
+	}
 	m.prefs = norm
+	m.prefsSynced = true
 	active := m.active
 	m.mu.Unlock()
 

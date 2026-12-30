@@ -34,16 +34,6 @@ type fullViewMetrics struct {
 	lyricFontSize float32
 }
 
-func clampf32(v, lo, hi float32) float32 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
 func computeFullViewMetrics(win ui.Size) fullViewMetrics {
 	w := win.Width
 	if w <= 0 {
@@ -55,32 +45,32 @@ func computeFullViewMetrics(win ui.Size) fullViewMetrics {
 	}
 	round := func(v float32) float32 { return float32(math.Round(float64(v))) }
 
-	padLeft := round(clampf32((w-600)*0.115+32, 40, 240))
-	padRight := round(clampf32((w-600)*0.048+20, 24, 120))
-	splitGap := round(clampf32((w-600)*0.055+28, 32, 120))
+	padLeft := round(components.Clamp32((w-600)*0.115+32, 40, 240))
+	padRight := round(components.Clamp32((w-600)*0.048+20, 24, 120))
+	splitGap := round(components.Clamp32((w-600)*0.055+28, 32, 120))
 
 	leftTopPad := float32(52)
-	leftBottomPad := round(clampf32(h*0.04, 18, 40))
-	leftGap := round(clampf32((h-500)*0.02+12, 12, 22))
+	leftBottomPad := round(components.Clamp32(h*0.04, 18, 40))
+	leftGap := round(components.Clamp32((h-500)*0.02+12, 12, 22))
 
 	const controlsBaseH = float32(184)
 	maxCoverH := max(h-(leftTopPad+leftBottomPad+controlsBaseH+4*leftGap), 160)
-	coverSize := round(clampf32(min(w*0.29, min(h*0.46, maxCoverH)), 172, 540))
-	coverRadius := round(clampf32(coverSize*0.075, 16, 36))
+	coverSize := round(components.Clamp32(min(w*0.29, min(h*0.46, maxCoverH)), 172, 540))
+	coverRadius := round(components.Clamp32(coverSize*0.075, 16, 36))
 
 	leftColW := max(coverSize, 276)
-	controlsMaxW := clampf32(coverSize, 276, 460)
-	volumeMaxW := round(clampf32(controlsMaxW*0.86, 236, 400))
+	controlsMaxW := components.Clamp32(coverSize, 276, 460)
+	volumeMaxW := round(components.Clamp32(controlsMaxW*0.86, 236, 400))
 
-	titleFont := float32(math.Round(float64(clampf32(18+(coverSize-240)*0.022, 18, 24)*2))) / 2
-	artistFont := float32(math.Round(float64(clampf32(13.5+(coverSize-240)*0.012, 13.5, 17)*2))) / 2
+	titleFont := float32(math.Round(float64(components.Clamp32(18+(coverSize-240)*0.022, 18, 24)*2))) / 2
+	artistFont := float32(math.Round(float64(components.Clamp32(13.5+(coverSize-240)*0.012, 13.5, 17)*2))) / 2
 
 	byW := 22 + (w-720)*0.019
 	byH := 22 + (h-500)*0.034
 	blended := byW*0.6 + byH*0.4
 	maxForW := max(byW*1.18, 22)
 	maxForH := max(byH*1.22, 22)
-	lyricFontSize := round(clampf32(min(blended, min(maxForW, maxForH)), 20, 52))
+	lyricFontSize := round(components.Clamp32(min(blended, min(maxForW, maxForH)), 20, 52))
 
 	return fullViewMetrics{
 		padLeft:       padLeft,
@@ -113,6 +103,10 @@ func FullView(st *state.Store) {
 			m := metrics.Get()
 			return components.ArtworkDims{Size: m.coverSize, Radius: m.coverRadius}
 		})
+		portrait := ui.NewMemo(func() bool {
+			sz := c.Size().Get()
+			return sz.Width > 0 && sz.Height > 0 && sz.Width < 780 && sz.Height > sz.Width
+		})
 
 		ui.Box().
 			Style(
@@ -129,21 +123,47 @@ func FullView(st *state.Store) {
 				// Lightweight blurred GPU mesh-gradient backdrop sampled from the active album cover.
 				components.CoverBackdrop(st)
 
-				// Full-height split content row with zero vertical padding so lyrics/queue scroll edge-to-edge without cutoff.
-				ui.Row().
-					Style(
-						s.Width(s.Fill),
-						s.Height(s.Fill),
-						s.Dynamic(func() s.Attr {
-							m := metrics.Get()
-							return s.Of(s.Padding(0, m.padRight, 0, m.padLeft), s.Gap(m.splitGap))
-						}),
-						s.Align(s.Stretch),
-					).
-					Children(func() {
-						fullViewLeftColumn(st, c, metrics, coverDims)
-						fullViewRightColumn(st, metrics)
-					})
+				// Portrait tablets stack a compact player header above lyrics/queue; landscape keeps the split row.
+				ui.Show(
+					portrait.Get,
+					func() {
+						ui.Column().
+							Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Align(s.Center),
+								s.Gap(16),
+								s.Dynamic(func() s.Attr {
+									in := c.SafeArea().Get()
+									return s.Padding(in.Top+58, 24+in.Right, in.Bottom+8, 24+in.Left)
+								}),
+							).
+							Children(func() {
+								fullViewPortraitHeader(st, c, metrics)
+								ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.MaxWidth(640)).Children(func() {
+									fullViewRightColumnStacked(st, metrics)
+								})
+							})
+					},
+					func() {
+						// Full-height split content row with zero vertical padding so lyrics/queue scroll edge-to-edge without cutoff.
+						ui.Row().
+							Style(
+								s.Width(s.Fill),
+								s.Height(s.Fill),
+								s.Dynamic(func() s.Attr {
+									m := metrics.Get()
+									in := c.SafeArea().Get()
+									return s.Of(s.Padding(0, m.padRight+in.Right, 0, m.padLeft+in.Left), s.Gap(m.splitGap))
+								}),
+								s.Align(s.Stretch),
+							).
+							Children(func() {
+								fullViewLeftColumn(st, c, metrics, coverDims)
+								fullViewRightColumn(st, c, metrics)
+							})
+					},
+				)
 
 				// Keep a draggable title-bar strip above the Full View overlay.
 				ui.Box().
@@ -166,20 +186,22 @@ func FullView(st *state.Store) {
 				ui.Row().
 					Style(s.Dynamic(func() s.Attr {
 						tb := c.TitleBar().Get()
+						in := c.SafeArea().Get()
 						padTop := float32(14)
 						if tb.Height > 0 {
 							padTop = max(tb.Height*0.32, 12)
 						}
-						padLeft := float32(16)
+						padTop += in.Top
+						padLeft := float32(16) + in.Left
 						if tb.Left > 0 {
-							padLeft = tb.Left + 10
+							padLeft = max(tb.Left+10, padLeft)
 						}
 						return s.Of(
 							s.Position(s.Absolute),
 							s.Top(padTop),
 							s.Left(padLeft),
 							s.Align(s.Center),
-							s.Gap(12),
+							s.Gap(4),
 						)
 					})).
 					Children(func() {
@@ -209,13 +231,13 @@ func FullView(st *state.Store) {
 						topBarTabIcon := func(idx int, label string, ic *ui.SVG) {
 							ui.ButtonBase().
 								Style(
-									s.Width(20),
-									s.Height(20),
+									s.Width(32),
+									s.Height(32),
 									s.Align(s.Center),
 									s.Justify(s.Center),
 									s.Cursor(s.CursorPointer),
 									ui.Animate(theme.IconBtnTransition),
-									s.Hover(s.Scale(1.06)),
+									theme.HoverAttr(s.Scale(1.06)),
 									s.Pressed(s.Scale(0.91)),
 								).
 								Label("Full View " + label).
@@ -231,6 +253,30 @@ func FullView(st *state.Store) {
 								})
 						}
 						topBarTabIcon(0, "Lyrics", icons.Lyrics)
+						ui.Show(st.AudioOutputAvailable.Get, func() {
+							ui.ButtonBase().
+								Style(
+									s.Width(32),
+									s.Height(32),
+									s.Align(s.Center),
+									s.Justify(s.Center),
+									s.Cursor(s.CursorPointer),
+									ui.Animate(theme.IconBtnTransition),
+									theme.HoverAttr(s.Scale(1.06)),
+									s.Pressed(s.Scale(0.91)),
+								).
+								Label("Full View Audio Output").
+								Tooltip("Audio Output").
+								OnClick(st.OpenAudioOutputSheet).
+								Children(func() {
+									ui.Icon(icons.AudioOutput).Style(s.Width(16), s.Height(16), s.Dynamic(func() s.Attr {
+										if st.AudioOutputSheetOpen.Get() {
+											return s.TextColor(s.RGBA(255, 255, 255, 0.98))
+										}
+										return s.TextColor(s.RGBA(255, 255, 255, 0.72))
+									}))
+								})
+						})
 						topBarTabIcon(1, "Up Next", icons.Queue)
 
 					})
@@ -242,9 +288,10 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 	ui.Column().Style(
 		s.Dynamic(func() s.Attr {
 			m := metrics.Get()
+			in := c.SafeArea().Get()
 			return s.Of(
 				s.Width(m.leftColW),
-				s.Padding(m.leftTopPad, 0, m.leftBottomPad, 0),
+				s.Padding(m.leftTopPad+in.Top, 0, m.leftBottomPad+in.Bottom, 0),
 				s.Gap(m.leftGap),
 			)
 		}),
@@ -295,7 +342,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 				s.TextAlign(s.Center),
 				s.SingleLine(true),
 				s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedTitle, st) }),
-			)
+			).ContentTransition(theme.SharedTextMorph)
 
 			ui.ButtonBase().
 				Style(
@@ -328,7 +375,7 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 						s.TextAlign(s.Center),
 						s.SingleLine(true),
 						s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedArtist, st) }),
-					)
+					).ContentTransition(theme.SharedTextMorph)
 				})
 		})
 
@@ -565,7 +612,282 @@ func fullViewLeftColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullVi
 	})
 }
 
-func fullViewRightColumn(st *state.Store, metrics ui.Reader[fullViewMetrics]) {
+func fullViewPortraitHeader(st *state.Store, c *ui.Context, metrics ui.Reader[fullViewMetrics]) {
+	coverDims := ui.NewMemo(func() components.ArtworkDims {
+		return components.ArtworkDims{Size: 144, Radius: 18}
+	})
+	ui.Row().
+		Style(
+			s.Width(s.Fill),
+			s.MaxWidth(640),
+			s.Align(s.Center),
+			s.Gap(18),
+			s.NoShrink(true),
+		).
+		Children(func() {
+			ui.Box().Style(
+				s.NoShrink(true),
+				s.Dynamic(func() s.Attr {
+					if tr := st.CurrentTrack.Get(); tr != nil {
+						return theme.SharedGraphicElement(theme.SharedArtwork, tr.ID)
+					}
+					return ui.Animate(theme.CardTransition)
+				}),
+				s.Dynamic(func() s.Attr {
+					if st.Playing.Get() {
+						return s.Scale(1.0)
+					}
+					return s.Scale(0.94)
+				}),
+			).Children(func() {
+				components.LiveArtworkDynamic(st.Art, func() string {
+					if tr := st.CurrentTrack.Get(); tr != nil {
+						return tr.Thumbnail
+					}
+					return ""
+				}, coverDims)
+			})
+
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(8)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					ui.Text(func() string {
+						if tr := st.CurrentTrack.Get(); tr != nil {
+							return tr.Title
+						}
+						return "Not Playing"
+					}).Style(
+						s.FontSize(20),
+						s.FontWeight(s.Bold),
+						s.TextColor(s.RGBA(255, 255, 255, 0.98)),
+						s.SingleLine(true),
+						s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedTitle, st) }),
+					).ContentTransition(theme.SharedTextMorph)
+
+					ui.ButtonBase().
+						Style(s.Align(s.Start), s.Cursor(s.CursorPointer), s.MaxWidth(480)).
+						Label("Open Artist").
+						OnClick(func() {
+							tr := st.CurrentTrack.Peek()
+							if tr == nil || len(tr.Artists) == 0 || tr.Artists[0].ID == "" {
+								return
+							}
+							st.CloseFullView()
+							st.Navigate(domain.Route{Kind: domain.RouteArtist, ID: tr.Artists[0].ID, Title: tr.Artists[0].Name})
+						}).
+						Children(func() {
+							ui.Text(func() string {
+								if errMsg := st.PlayerErr.Get(); errMsg != "" {
+									return errMsg
+								}
+								if tr := st.CurrentTrack.Get(); tr != nil {
+									return domain.JoinArtists(tr.Artists)
+								}
+								return ""
+							}).Style(
+								s.FontSize(14),
+								s.FontWeight(s.Medium),
+								s.TextColor(s.RGBA(255, 255, 255, 0.72)),
+								s.SingleLine(true),
+								s.Dynamic(func() s.Attr { return playerSharedElement(theme.SharedArtist, st) }),
+							).ContentTransition(theme.SharedTextMorph)
+						})
+				})
+
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					components.Meter(st.Progress, components.MeterOptions{
+						Label:       "Full View Playback Position",
+						OnDark:      true,
+						Height:      18,
+						TrackHeight: 4,
+						KnobSize:    -1,
+						Disabled:    func() bool { return st.CurrentTrack.Get() == nil },
+						OnChange: func() {
+							if st.Player != nil {
+								dur := st.DurationSec.Peek()
+								if dur > 0 {
+									target := time.Duration(st.Progress.Peek() * dur * float64(time.Second))
+									st.Player.Seek(target)
+								}
+							}
+						},
+					}).Style(s.Width(s.Fill))
+
+					ui.Row().Style(s.Width(s.Fill), s.MinHeight(20), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+						ui.Text(func() string {
+							return domain.FormatDuration(int(st.PositionSec.Get()))
+						}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Width(48), s.TextAlign(s.Start), s.NoShrink(true))
+						ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Justify(s.Center), s.Align(s.Center)).Children(func() {
+							components.AudioQualityBadge(st, components.AudioQualityBadgeOptions{
+								Compact: false,
+								OnDark:  true,
+								Label:   "Full View Audio Quality",
+							})
+						})
+						ui.Text(func() string {
+							dur := int(st.DurationSec.Get())
+							pos := int(st.PositionSec.Get())
+							if dur <= 0 {
+								return "0:00"
+							}
+							rem := max(dur-pos, 0)
+							return "-" + domain.FormatDuration(rem)
+						}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Width(48), s.TextAlign(s.End), s.NoShrink(true))
+					})
+				})
+
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+					fullViewIconButton(fullViewBtnOpts{
+						Size:     28,
+						IconSize: 16,
+						IconFn: func() *ui.SVG {
+							if tr := st.CurrentTrack.Get(); tr != nil && st.IsFavorite(tr.ID) {
+								return icons.HeartFill
+							}
+							return icons.Heart
+						},
+						LabelFn: func() string {
+							if tr := st.CurrentTrack.Get(); tr != nil && st.IsFavorite(tr.ID) {
+								return "Remove from Liked Music"
+							}
+							return "Add to Liked Music"
+						},
+						ActiveFn: func() bool {
+							tr := st.CurrentTrack.Get()
+							return tr != nil && st.IsFavorite(tr.ID)
+						},
+						DisabledFn: func() bool { return st.CurrentTrack.Get() == nil },
+						OnClick: func() {
+							if tr := st.CurrentTrack.Peek(); tr != nil {
+								st.ToggleFavorite(*tr)
+							}
+						},
+					})
+
+					fullViewIconButton(fullViewBtnOpts{
+						Size:     26,
+						IconSize: 15,
+						Icon:     icons.Shuffle,
+						Label:    "Full View Shuffle",
+						ActiveFn: st.Shuffle.Get,
+						OnClick: func() {
+							if st.Player != nil {
+								st.Player.ToggleShuffle()
+							}
+						},
+					})
+
+					fullViewIconButton(fullViewBtnOpts{
+						Size:       32,
+						IconSize:   20,
+						Icon:       icons.Prev,
+						Label:      "Full View Previous Track",
+						DisabledFn: func() bool { return st.CurrentTrack.Get() == nil },
+						OnClick: func() {
+							if st.Player != nil {
+								st.Player.Prev()
+							}
+						},
+					})
+
+					ui.ButtonBase().
+						Style(s.Width(46), s.Height(46), s.Cursor(s.CursorPointer), theme.PlayerIconMotion).
+						Label(func() string {
+							if st.Playing.Get() {
+								return "Full View Pause"
+							}
+							return "Full View Play"
+						}).
+						OnClick(func() {
+							if st.Player != nil {
+								st.Player.TogglePlayPause()
+							}
+						}).
+						Children(func() {
+							ui.Show(
+								st.Buffering.Get,
+								func() { ui.Spinner().Label("Buffering") },
+								func() {
+									ui.Icon(func() *ui.SVG {
+										if st.Playing.Get() {
+											return icons.Pause
+										}
+										return icons.Play
+									}).Style(s.Width(32), s.Height(32), s.TextColor(s.RGBA(255, 255, 255, 0.98)))
+								},
+							)
+						})
+
+					fullViewIconButton(fullViewBtnOpts{
+						Size:       32,
+						IconSize:   20,
+						Icon:       icons.Next,
+						Label:      "Full View Next Track",
+						DisabledFn: func() bool { return st.CurrentTrack.Get() == nil },
+						OnClick: func() {
+							if st.Player != nil {
+								st.Player.Next()
+							}
+						},
+					})
+
+					fullViewIconButton(fullViewBtnOpts{
+						Size:     26,
+						IconSize: 15,
+						IconFn: func() *ui.SVG {
+							if st.Repeat.Get() == domain.RepeatOne {
+								return icons.RepeatOne
+							}
+							return icons.Repeat
+						},
+						Label:    "Full View Repeat",
+						ActiveFn: func() bool { return st.Repeat.Get() != domain.RepeatOff },
+						OnClick: func() {
+							if st.Player != nil {
+								st.Player.CycleRepeat()
+							}
+						},
+					})
+
+					moreBtn := ui.ButtonBase().
+						Style(
+							s.Width(28),
+							s.Height(28),
+							s.NoShrink(true),
+							s.Cursor(s.CursorPointer),
+							s.Disabled(s.Opacity(0.35)),
+							theme.PlayerIconMotion,
+						).
+						Label("Full View More Options").
+						Tooltip("More Options").
+						Disabled(func() bool { return st.CurrentTrack.Get() == nil }).
+						Children(func() {
+							ui.Icon(icons.MoreHoriz).Style(s.Width(16), s.Height(16), s.TextColor(s.RGBA(255, 255, 255, 0.88)))
+						})
+					components.AttachMenuButton(st, moreBtn, mygo.PlacementTopEnd, 8, func() []components.MenuEntry {
+						if tr := st.CurrentTrack.Peek(); tr != nil {
+							return components.NowPlayingMenuEntries(st, *tr, c)
+						}
+						return nil
+					})
+				})
+			})
+		})
+}
+
+func fullViewRightColumn(st *state.Store, c *ui.Context, metrics ui.Reader[fullViewMetrics]) {
+	ui.DynamicOn(func() [2]float32 {
+		in := c.SafeArea().Get()
+		return [2]float32{in.Top, in.Bottom}
+	}, func(tb [2]float32) {
+		fullViewRightPane(st, metrics, 68+tb[0], 64+tb[1])
+	})
+}
+
+func fullViewRightColumnStacked(st *state.Store, metrics ui.Reader[fullViewMetrics]) {
+	fullViewRightPane(st, metrics, 8, 28)
+}
+
+func fullViewRightPane(st *state.Store, metrics ui.Reader[fullViewMetrics], topMargin, bottomMargin float32) {
 	ui.Column().Style(
 		s.Grow(1),
 		s.MinWidth(0),
@@ -573,7 +895,7 @@ func fullViewRightColumn(st *state.Store, metrics ui.Reader[fullViewMetrics]) {
 	).Children(func() {
 		ui.DynamicOn(st.FullViewTab.Get, func(tab int) {
 			if tab == 1 {
-				fullViewQueue(st)
+				fullViewQueueWithMargin(st, topMargin, bottomMargin)
 				return
 			}
 			ui.Column().Style(
@@ -592,8 +914,8 @@ func fullViewRightColumn(st *state.Store, metrics ui.Reader[fullViewMetrics]) {
 					OnDarkBackdrop:   true,
 					BlurEnabled:      st.LyricsBlur.Get,
 					ShowTranslations: st.LyricsShowTranslations,
-					TopMargin:        68,
-					BottomMargin:     64,
+					TopMargin:        topMargin,
+					BottomMargin:     bottomMargin,
 					OnSeek: func(d time.Duration) {
 						if st.Player != nil {
 							st.Player.Seek(d)
@@ -609,13 +931,13 @@ func fullViewRightColumn(st *state.Store, metrics ui.Reader[fullViewMetrics]) {
 	})
 }
 
-func fullViewQueue(st *state.Store) {
+func fullViewQueueWithMargin(st *state.Store, topMargin, bottomMargin float32) {
 	ui.Column().
 		Style(
 			s.Grow(1),
 			s.MinHeight(0),
 			s.Width(s.Fill),
-			s.Padding(68, 4, 0, 4),
+			s.Padding(topMargin, 4, 0, 4),
 			s.Gap(6),
 			theme.InspectorTabMotion,
 		).
@@ -691,7 +1013,7 @@ func fullViewQueue(st *state.Store) {
 
 						components.QueueList(st, components.QueueListOptions{
 							OnDarkBackdrop: true,
-							BottomPadding:  64,
+							BottomPadding:  bottomMargin,
 							HideScrollbars: true,
 						})
 

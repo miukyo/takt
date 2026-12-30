@@ -16,28 +16,12 @@ import (
 
 // PlaylistPickerDialog renders the floating squircle-glass dialog for adding a song
 // or another user's playlist into one of the user's own playlists (or creating a new one inline).
+// Renders as a bottom sheet on mobile.
 func PlaylistPickerDialog(st *state.Store) {
-	c := ui.Current()
-	ui.DialogBase(st.PlaylistPickerOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(s.RGBA(0, 0, 0, 0.34)))
-		panel.Style(
-			s.Dynamic(func() s.Attr {
-				w := c.Size().Get().Width
-				if w <= 0 {
-					return s.Width(456)
-				}
-				return s.Width(min(max(w-28, 280), 456))
-			}),
-			s.Padding(24),
-			s.Gap(14),
-			s.Cursor(s.CursorDefault),
-			theme.DialogPanelMotion,
-		).Material(squircleglass.Glass{
-			CornerRadius:  theme.RadiusDialog,
-			BlurRadius:    20,
-			BottomGlow:    0.80,
-			BorderOpacity: 1.0,
-		})
+	presentModal(st.PlaylistPickerOpen, modalOptions{
+		desktopWidth: 456,
+		sheet:        components.SheetOptions{Label: "Add to Playlist Sheet"},
+	}, func(isSheet bool) {
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
@@ -55,12 +39,14 @@ func PlaylistPickerDialog(st *state.Store) {
 					return "Choose a playlist"
 				}).Style(theme.Callout, s.SingleLine(true))
 			})
-			components.IconButton(icons.Close, "Close Add to Playlist", components.IconButtonOptions{
-				Size:     28,
-				IconSize: 14,
-				Radius:   14,
-				OnClick:  func() { st.PlaylistPickerOpen.Set(false) },
-			})
+			if !isSheet {
+				components.IconButton(icons.Close, "Close Add to Playlist", components.IconButtonOptions{
+					Size:     28,
+					IconSize: 14,
+					Radius:   14,
+					OnClick:  func() { st.PlaylistPickerOpen.Set(false) },
+				})
+			}
 		})
 
 		ui.Show(
@@ -122,7 +108,7 @@ func PlaylistPickerDialog(st *state.Store) {
 							Border:       s.Transparent,
 							BottomGlow:   0,
 						}).Children(func() {
-							ui.Text("No playlists yet. Enter a name above to create one.").Style(theme.Callout)
+							ui.Text("No playlists yet.").Style(theme.Callout)
 						})
 					})
 
@@ -168,7 +154,7 @@ func PlaylistPickerDialog(st *state.Store) {
 				renderPlaylistManageFeedback(st)
 			},
 			func() {
-				ui.Text("Sign in to your YouTube Music account to create playlists and save songs.").Style(theme.Callout)
+				ui.Text("Sign in to save to playlists.").Style(theme.Callout)
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(10)).Children(func() {
 					components.SecondaryButton("Cancel", nil, func() { st.PlaylistPickerOpen.Set(false) })
 					components.PrimaryButton("Sign In", icons.LogIn, func() {
@@ -181,38 +167,24 @@ func PlaylistPickerDialog(st *state.Store) {
 	})
 }
 
-// PlaylistCreateDialog renders the floating squircle-glass dialog for creating a new YouTube Music playlist.
+// PlaylistCreateDialog renders the floating squircle-glass dialog for creating a new YouTube Music playlist
+// (or a bottom sheet on mobile).
 func PlaylistCreateDialog(st *state.Store) {
-	c := ui.Current()
-	ui.DialogBase(st.PlaylistCreateOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(s.RGBA(0, 0, 0, 0.34)))
-		panel.Style(
-			s.Dynamic(func() s.Attr {
-				w := c.Size().Get().Width
-				if w <= 0 {
-					return s.Width(440)
-				}
-				return s.Width(min(max(w-28, 280), 440))
-			}),
-			s.Padding(24),
-			s.Gap(14),
-			s.Cursor(s.CursorDefault),
-			theme.DialogPanelMotion,
-		).Material(squircleglass.Glass{
-			CornerRadius:  theme.RadiusDialog,
-			BlurRadius:    20,
-			BottomGlow:    0.80,
-			BorderOpacity: 1.0,
-		})
+	presentModal(st.PlaylistCreateOpen, modalOptions{
+		desktopWidth: 440,
+		sheet:        components.SheetOptions{Label: "New Playlist Sheet"},
+	}, func(isSheet bool) {
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 			ui.Text("New Playlist").Style(theme.SectionTitle, s.Grow(1), s.MinWidth(0))
-			components.IconButton(icons.Close, "Close New Playlist", components.IconButtonOptions{
-				Size:     28,
-				IconSize: 14,
-				Radius:   14,
-				OnClick:  func() { st.PlaylistCreateOpen.Set(false) },
-			})
+			if !isSheet {
+				components.IconButton(icons.Close, "Close New Playlist", components.IconButtonOptions{
+					Size:     28,
+					IconSize: 14,
+					Radius:   14,
+					OnClick:  func() { st.PlaylistCreateOpen.Set(false) },
+				})
+			}
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -253,38 +225,23 @@ func PlaylistCreateDialog(st *state.Store) {
 }
 
 // PlaylistEditDialog renders the floating squircle-glass dialog for renaming, editing the description,
-// or permanently deleting a user-owned YouTube Music playlist.
+// or permanently deleting a user-owned YouTube Music playlist (or a bottom sheet on mobile).
 func PlaylistEditDialog(st *state.Store) {
-	c := ui.Current()
-	ui.DialogBase(st.PlaylistEditOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(s.RGBA(0, 0, 0, 0.34)))
-		panel.Style(
-			s.Dynamic(func() s.Attr {
-				w := c.Size().Get().Width
-				if w <= 0 {
-					return s.Width(452)
-				}
-				return s.Width(min(max(w-28, 280), 452))
-			}),
-			s.Padding(24),
-			s.Gap(14),
-			s.Cursor(s.CursorDefault),
-			theme.DialogPanelMotion,
-		).Material(squircleglass.Glass{
-			CornerRadius:  theme.RadiusDialog,
-			BlurRadius:    20,
-			BottomGlow:    0.80,
-			BorderOpacity: 1.0,
-		})
+	presentModal(st.PlaylistEditOpen, modalOptions{
+		desktopWidth: 452,
+		sheet:        components.SheetOptions{Label: "Edit Playlist Sheet"},
+	}, func(isSheet bool) {
 
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 			ui.Text("Edit Playlist").Style(theme.SectionTitle, s.Grow(1), s.MinWidth(0))
-			components.IconButton(icons.Close, "Close Edit Playlist", components.IconButtonOptions{
-				Size:     28,
-				IconSize: 14,
-				Radius:   14,
-				OnClick:  func() { st.PlaylistEditOpen.Set(false) },
-			})
+			if !isSheet {
+				components.IconButton(icons.Close, "Close Edit Playlist", components.IconButtonOptions{
+					Size:     28,
+					IconSize: 14,
+					Radius:   14,
+					OnClick:  func() { st.PlaylistEditOpen.Set(false) },
+				})
+			}
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -311,55 +268,58 @@ func PlaylistEditDialog(st *state.Store) {
 
 		renderPlaylistManageFeedback(st)
 
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
-			ui.Show(
-				st.PlaylistEditConfirmDelete.Get,
-				func() {
-					ui.ButtonBase().
-						Style(
-							s.Height(36),
-							s.Padding(0, 14),
-							s.Gap(6),
-							s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorDefault)),
-							s.Cursor(s.CursorPointer),
-							theme.ButtonMotion,
-						).
-						Material(squircleglass.Surface{
-							CornerRadius: theme.RadiusControl,
-							Fill:         s.Palette.Danger,
-							HoverFill:    s.Palette.Danger.Alpha(0.92),
-							PressedFill:  s.Palette.Danger.Alpha(0.84),
-							Border:       s.Transparent,
-							BottomGlow:   0.16,
-							Shadow:       true,
-						}).
-						Label("Confirm Delete").
-						Disabled(st.PlaylistManageBusy.Get).
-						OnClick(func() {
-							st.DeletePlaylistByID(st.PlaylistEditID.Peek())
-						}).
-						Children(func() {
-							ui.Icon(icons.Trash).Style(s.Width(14), s.Height(14), s.TextColor(s.Hex("#ffffff")))
-							ui.Text("Confirm Delete").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")), s.NoWrap(true))
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Wrap(true), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Show(
+					st.PlaylistEditConfirmDelete.Get,
+					func() {
+						ui.ButtonBase().
+							Style(
+								s.Height(36),
+								s.Padding(0, 14),
+								s.Gap(6),
+								s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorDefault)),
+								s.Cursor(s.CursorPointer),
+								theme.ButtonMotion,
+							).
+							Material(squircleglass.Surface{
+								CornerRadius: theme.RadiusControl,
+								Fill:         s.Palette.Danger,
+								HoverFill:    s.Palette.Danger.Alpha(0.92),
+								PressedFill:  s.Palette.Danger.Alpha(0.84),
+								Border:       s.Transparent,
+								BottomGlow:   0.16,
+								Shadow:       true,
+							}).
+							Label("Confirm Delete").
+							Disabled(st.PlaylistManageBusy.Get).
+							OnClick(func() {
+								st.DeletePlaylistByID(st.PlaylistEditID.Peek())
+							}).
+							Children(func() {
+								ui.Icon(icons.Trash).Style(s.Width(14), s.Height(14), s.TextColor(s.Hex("#ffffff")))
+								ui.Text("Confirm Delete").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")), s.NoWrap(true))
+							})
+						components.SecondaryButton("Keep", nil, func() {
+							st.PlaylistEditConfirmDelete.Set(false)
 						})
-					components.SecondaryButton("Keep", nil, func() {
-						st.PlaylistEditConfirmDelete.Set(false)
-					})
-				},
-				func() {
-					components.SecondaryButton("Delete Playlist", icons.Trash, func() {
-						st.PlaylistEditConfirmDelete.Set(true)
-					}).Disabled(st.PlaylistManageBusy.Get)
-				},
-			)
-			ui.Spacer()
-			components.SecondaryButton("Cancel", nil, func() {
-				st.PlaylistEditOpen.Set(false)
+					},
+					func() {
+						components.SecondaryButton("Delete Playlist", icons.Trash, func() {
+							st.PlaylistEditConfirmDelete.Set(true)
+						}).Disabled(st.PlaylistManageBusy.Get)
+					},
+				)
 			})
-			components.PrimaryButton("Save", icons.Check, func() {
-				st.SavePlaylistEdit(st.PlaylistEditID.Peek(), st.PlaylistEditTitle.Peek(), st.PlaylistEditDesc.Peek())
-			}).Disabled(func() bool {
-				return strings.TrimSpace(st.PlaylistEditTitle.Get()) == "" || st.PlaylistManageBusy.Get()
+			ui.Row().Style(s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(func() {
+				components.SecondaryButton("Cancel", nil, func() {
+					st.PlaylistEditOpen.Set(false)
+				})
+				components.PrimaryButton("Save", icons.Check, func() {
+					st.SavePlaylistEdit(st.PlaylistEditID.Peek(), st.PlaylistEditTitle.Peek(), st.PlaylistEditDesc.Peek())
+				}).Disabled(func() bool {
+					return strings.TrimSpace(st.PlaylistEditTitle.Get()) == "" || st.PlaylistManageBusy.Get()
+				})
 			})
 		})
 	})
@@ -380,7 +340,7 @@ func renderPlaylistManageFeedback(st *state.Store) {
 			BottomGlow:   0,
 		}).Children(func() {
 			ui.Spinner().Label("Saving playlist")
-			ui.Text("Updating YouTube Music…").Style(theme.Callout)
+			ui.Text("Saving…").Style(theme.Callout)
 		})
 	})
 

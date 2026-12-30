@@ -26,7 +26,7 @@ type AudioQualityBadgeOptions struct {
 var (
 	qualityBadgeLosslessLightDark = s.LightDark(s.Hex("#b01835"), s.Hex("#ff8095"))
 	qualityBadgeLossyBgLightDark  = s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.085))
-	qualityPopoverDarkBg          = s.RGBA(24, 24, 30, 0.95)
+	qualityPopoverDarkBg          = s.RGBA(11, 11, 13, 0.96)
 	qualityPopoverDarkBorder      = s.RGBA(255, 255, 255, 0.14)
 	qualityPopoverDarkDivider     = s.RGBA(255, 255, 255, 0.10)
 	qualityPopoverLightDivider    = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
@@ -89,14 +89,16 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 					}
 					return s.Opacity(1)
 				}),
-				s.Dynamic(func() s.Attr {
+			)
+			if !theme.DisableHover {
+				btnAttrs = append(btnAttrs, s.Dynamic(func() s.Attr {
 					q := st.AudioQuality.Get()
 					if !q.Lossless && canUpgrade() {
 						return s.Hover(s.Opacity(0.95))
 					}
 					return s.Hover(s.Opacity(1))
-				}),
-			)
+				}))
+			}
 		} else {
 			btnAttrs = append(btnAttrs,
 				s.Height(22),
@@ -111,16 +113,16 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 		btn := ui.ButtonBase().
 			Style(btnAttrs...).
 			Label(label).
-			Tooltip(func() string {
-				q := st.AudioQuality.Get()
-				if !q.Lossless && canUpgrade() {
-					return "Lossless available — click to upgrade"
-				}
-				return q.Tooltip()
-			}).
 			OnClick(func() {
 				open.Set(!open.Peek())
 			})
+		theme.ApplyTooltip(btn, func() string {
+			q := st.AudioQuality.Get()
+			if !q.Lossless && canUpgrade() {
+				return "Lossless available — click to upgrade"
+			}
+			return q.Tooltip()
+		})
 		if !opts.Compact {
 			hoverBg := theme.ControlHover
 			if opts.OnDark {

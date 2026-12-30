@@ -28,19 +28,7 @@ func Library(st *state.Store, kind domain.RouteKind, bottomInset ui.Reader[float
 		return
 	}
 
-	title := "Favorites"
-	switch kind {
-	case domain.RouteRecent:
-		title = "Recently Played"
-	case domain.RouteLibraryAlbums:
-		title = "Albums"
-	case domain.RouteLibraryArtists:
-		title = "Artists"
-	case domain.RouteLibrarySongs:
-		title = "Songs"
-	case domain.RouteLibraryPlaylists:
-		title = "Playlists"
-	}
+	title := components.LibraryRouteTitle(kind)
 
 	theme.ApplyScrollbars(ui.ScrollView().
 		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion)).
@@ -129,53 +117,101 @@ func renderLibraryHub(st *state.Store, safe ui.Reader[ui.Insets], bottomInset ui
 							}
 						})
 
-					// BitChord plain iOS-style link rows with accent icons & inset hairlines.
-					ui.Column().Style(s.Width(s.Fill)).Children(func() {
-						for i, lk := range links {
-							item := lk
-							if i > 0 {
-								ui.Box().Style(
-									s.Height(1),
-									s.Margin(0, 0, 0, theme.MobilePageGutter+38),
-									s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))),
-								)
-							}
-							ui.ButtonBase().
-								Style(
-									s.Width(s.Fill),
-									s.Height(54),
-									s.Padding(0, theme.MobilePageGutter),
-									s.Gap(14),
-									s.Align(s.Center),
-									s.Pressed(s.Background(s.Palette.SurfacePressed.Alpha(0.55))),
-									s.Cursor(s.CursorPointer),
-								).
-								Label(item.title).
-								OnClick(func() { st.Navigate(item.route) }).
-								Children(func() {
-									iconColor := theme.AccentLink
-									if item.title == "Spotify" {
-										iconColor = s.Palette.Text
-									}
-									ui.Icon(item.icon).Style(s.Width(22), s.Height(22), s.TextColor(iconColor), s.NoShrink(true))
-									ui.Text(item.title).Style(
-										s.FontSize(16),
-										s.FontWeight(s.Medium),
-										s.TextColor(s.Palette.Text),
-										s.Grow(1),
-										s.SingleLine(true),
-									)
-									if item.count != nil {
-										countFn := item.count
-										ui.Show(func() bool { return countFn() > 0 }, func() {
-											ui.Text(func() string {
-												return fmt.Sprintf("%d", countFn())
-											}).Style(s.FontSize(13.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-										})
-									}
-									ui.Icon(icons.ChevronRight).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-								})
+					// BitChord plain iOS-style link rows on phones; 2-column compact surface tiles on wider screens.
+					c := ui.Current()
+					linkCols := ui.NewMemo(func() int {
+						return mobileListColumns(mobileContentWidth(c))
+					})
+					renderLinkContent := func(item struct {
+						icon  *ui.SVG
+						title string
+						route domain.Route
+						count func() int
+					}) {
+						iconColor := theme.AccentLink
+						if item.title == "Spotify" {
+							iconColor = s.Palette.Text
 						}
+						ui.Icon(item.icon).Style(s.Width(22), s.Height(22), s.TextColor(iconColor), s.NoShrink(true))
+						ui.Text(item.title).Style(
+							s.FontSize(16),
+							s.FontWeight(s.Medium),
+							s.TextColor(s.Palette.Text),
+							s.Grow(1),
+							s.SingleLine(true),
+						)
+						if item.count != nil {
+							countFn := item.count
+							ui.Show(func() bool { return countFn() > 0 }, func() {
+								ui.Text(func() string {
+									return fmt.Sprintf("%d", countFn())
+								}).Style(s.FontSize(13.5), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+							})
+						}
+						ui.Icon(icons.ChevronRight).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+					}
+					ui.DynamicOn(linkCols.Get, func(cols int) {
+						if cols <= 1 {
+							ui.Column().Style(s.Width(s.Fill)).Children(func() {
+								for i, lk := range links {
+									item := lk
+									if i > 0 {
+										ui.Box().Style(
+											s.Height(1),
+											s.Margin(0, 0, 0, theme.MobilePageGutter+38),
+											s.Background(s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(255, 255, 255, 0.08))),
+										)
+									}
+									ui.ButtonBase().
+										Style(
+											s.Width(s.Fill),
+											s.Height(54),
+											s.Padding(0, theme.MobilePageGutter),
+											s.Gap(14),
+											s.Align(s.Center),
+											s.Pressed(s.Background(s.Palette.SurfacePressed.Alpha(0.55))),
+											s.Cursor(s.CursorPointer),
+										).
+										Label(item.title).
+										OnClick(func() { st.Navigate(item.route) }).
+										Children(func() { renderLinkContent(item) })
+								}
+							})
+							return
+						}
+						ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(10)).Children(func() {
+							for i := 0; i < len(links); i += 2 {
+								end := min(i+2, len(links))
+								ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+									for _, lk := range links[i:end] {
+										item := lk
+										ui.ButtonBase().
+											Style(
+												s.Width(0),
+												s.Grow(1),
+												s.Height(54),
+												s.Padding(0, 14),
+												s.Gap(14),
+												s.Align(s.Center),
+												s.Cursor(s.CursorPointer),
+											).
+											Material(squircleglass.Surface{
+												CornerRadius: 14,
+												Fill:         s.Palette.Surface,
+												PressedFill:  s.Palette.SurfacePressed,
+												Border:       s.Transparent,
+												BottomGlow:   0,
+											}).
+											Label(item.title).
+											OnClick(func() { st.Navigate(item.route) }).
+											Children(func() { renderLinkContent(item) })
+									}
+									if end-i < 2 {
+										ui.Box().Style(s.Width(0), s.Grow(1))
+									}
+								})
+							}
+						})
 					})
 
 					// Playlists preview shelf with + New Playlist card (BitChord PlaylistShelf).
@@ -196,7 +232,7 @@ func renderLibraryHub(st *state.Store, safe ui.Reader[ui.Insets], bottomInset ui
 						})
 
 						theme.ApplyScrollbars(ui.Row().
-							Style(s.Overflow(s.ScrollX), s.Gap(12), s.Padding(2, theme.MobilePageGutter, 6, theme.MobilePageGutter), s.Width(s.Fill))).
+							Style(s.Overflow(s.ScrollX), s.Align(s.Start), s.Gap(12), s.Padding(2, theme.MobilePageGutter, 6, theme.MobilePageGutter), s.Width(s.Fill))).
 							Children(func() {
 								ui.Show(func() bool { return len(st.SidebarPlaylists()) == 0 }, func() {
 									newPlaylistTile(st, 152)
@@ -305,25 +341,8 @@ func mobileLibraryTracks(
 	emptyIcon *ui.SVG,
 	emptyTitle, emptySub string,
 ) {
-	filterTracks := func(list []domain.Track, q string) []domain.Track {
-		q = strings.ToLower(strings.TrimSpace(q))
-		if q == "" {
-			return list
-		}
-		var out []domain.Track
-		for _, tr := range list {
-			hay := strings.ToLower(tr.Title + " " + domain.JoinArtists(tr.Artists))
-			if tr.Album != nil {
-				hay += " " + strings.ToLower(tr.Album.Name)
-			}
-			if strings.Contains(hay, q) {
-				out = append(out, tr)
-			}
-		}
-		return out
-	}
 	filtered := func() []domain.Track {
-		return filterTracks(source(), st.LibraryFilter.Get())
+		return components.FilterTracks(source(), st.LibraryFilter.Get())
 	}
 
 	ui.Show(
@@ -336,32 +355,61 @@ func mobileLibraryTracks(
 		func() {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center)).Children(func() {
 				components.PrimaryButton("Play All", icons.Play, func() {
-					list := filterTracks(peekSource(), st.LibraryFilter.Peek())
+					list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 					if st.Player != nil && len(list) > 0 {
 						st.Player.PlayTracks(list, 0, false)
 					}
 				})
 				components.SecondaryButton("Shuffle", icons.Shuffle, func() {
-					list := filterTracks(peekSource(), st.LibraryFilter.Peek())
+					list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 					if st.Player != nil && len(list) > 0 {
 						st.Player.PlayTracks(list, 0, true)
 					}
 				})
 			})
 
-			ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
-				ui.For(filtered, func(tr domain.Track) string { return tr.ID }, func(tr domain.Track) {
-					mobileTrackRow(st, tr, 0, func() {
-						list := filterTracks(peekSource(), st.LibraryFilter.Peek())
-						idx := 0
-						for i, item := range list {
-							if item.ID == tr.ID {
-								idx = i
-								break
-							}
-						}
-						if st.Player != nil {
-							st.Player.PlayTracks(list, idx, false)
+			c := ui.Current()
+			cols := ui.NewMemo(func() int {
+				return mobileListColumns(mobileContentWidth(c))
+			})
+			playTrack := func(tr domain.Track) {
+				list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
+				idx := 0
+				for i, item := range list {
+					if item.ID == tr.ID {
+						idx = i
+						break
+					}
+				}
+				if st.Player != nil {
+					st.Player.PlayTracks(list, idx, false)
+				}
+			}
+			ui.DynamicOn(cols.Get, func(n int) {
+				if n <= 1 {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+						ui.For(filtered, func(tr domain.Track) string { return tr.ID }, func(tr domain.Track) {
+							mobileTrackRow(st, tr, 0, func() { playTrack(tr) })
+						})
+					})
+					return
+				}
+				ui.Dynamic(func() {
+					list := filtered()
+					ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+						for i := 0; i < len(list); i += n {
+							end := min(i+n, len(list))
+							ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
+								for _, tr := range list[i:end] {
+									track := tr
+									ui.Box().Style(s.Width(0), s.Grow(1), s.MinWidth(0)).Children(func() {
+										mobileTrackRow(st, track, 0, func() { playTrack(track) })
+									})
+								}
+								for k := end - i; k < n; k++ {
+									ui.Box().Style(s.Width(0), s.Grow(1))
+								}
+							})
 						}
 					})
 				})
@@ -371,26 +419,20 @@ func mobileLibraryTracks(
 }
 
 func mobileCardGrid(st *state.Store, c *ui.Context, items []domain.ShelfItem) {
-	winW := c.Size().Get().Width
-	if winW <= 0 {
-		winW = 390
-	}
-	cardSize := max((winW-2*theme.MobilePageGutter-12)/2, 120)
-	ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
-		for i := 0; i < len(items); i += 2 {
-			left := items[i]
-			var right *domain.ShelfItem
-			if i+1 < len(items) {
-				it := items[i+1]
-				right = &it
+	ui.Dynamic(func() {
+		winW := mobileContentWidth(c)
+		cols := mobileCardGridColumns(winW)
+		cardSize := mobileCardGridSize(winW, cols, 12)
+		ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
+			for i := 0; i < len(items); i += cols {
+				end := min(i+cols, len(items))
+				ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
+					for _, it := range items[i:end] {
+						mobileCard(st, it, cardSize)
+					}
+				})
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
-				mobileCard(st, left, cardSize)
-				if right != nil {
-					mobileCard(st, *right, cardSize)
-				}
-			})
-		}
+		})
 	})
 }
 
@@ -564,23 +606,15 @@ func renderMobileSpotifyHub(st *state.Store, c *ui.Context) {
 				if len(pls) == 0 {
 					return
 				}
-				winW := c.Size().Get().Width
-				if winW <= 0 {
-					winW = 390
-				}
-				cardSize := max((winW-2*theme.MobilePageGutter-12)/2, 120)
-				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-					for i := 0; i < len(pls); i += 2 {
-						left := pls[i]
-						var right *spotify.PlaylistSummary
-						if i+1 < len(pls) {
-							it := pls[i+1]
-							right = &it
-						}
-						ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-							mobileSpotifyCard(st, left, cardSize)
-							if right != nil {
-								mobileSpotifyCard(st, *right, cardSize)
+				winW := mobileContentWidth(c)
+				cols := mobileCardGridColumns(winW)
+				cardSize := mobileCardGridSize(winW, cols, 12)
+				ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
+					for i := 0; i < len(pls); i += cols {
+						end := min(i+cols, len(pls))
+						ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
+							for _, pl := range pls[i:end] {
+								mobileSpotifyCard(st, pl, cardSize)
 							}
 						})
 					}

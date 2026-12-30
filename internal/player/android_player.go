@@ -15,9 +15,15 @@ import (
 )
 
 const (
-	androidChunkFrames = 2048
-	androidBufBytes    = 64 * 1024
+	androidChunkFrames       = 2048
+	androidBufBytes          = 64 * 1024
+	androidDecodeQueueChunks = 64
 )
+
+type decodedPCMChunk struct {
+	samples []float32
+	err     error
+}
 
 type androidEndListener struct {
 	id uint64
@@ -37,6 +43,8 @@ type androidPlayer struct {
 	decLen   int64
 	onStatus func(androidaudio.OutputStatus)
 
+	ctrlMu sync.Mutex
+
 	mu            sync.Mutex
 	cond          *sync.Cond
 	playing       bool
@@ -51,6 +59,12 @@ type androidPlayer struct {
 	prefDeviceID  int32
 	atEOF         bool
 	decErr        error
+	decQueue      []decodedPCMChunk
+	decEOF        bool
+	decGen        uint64
+	decSeekPending bool
+	decSeekFrame   int64
+	decSeekDone    chan error
 	nextEnd       uint64
 	onEnd         []androidEndListener
 
@@ -58,7 +72,9 @@ type androidPlayer struct {
 	stream   androidaudio.Stream
 	status   androidaudio.OutputStatus
 
-	done chan struct{}
+	closeCh chan struct{}
+	done    chan struct{}
+	decDone chan struct{}
 }
 
 func newAndroidPlayer(
@@ -123,14 +139,20 @@ func newAndroidPlayer(
 		volume:   1.0,
 		stream:   st,
 		status:   status,
+		closeCh:  make(chan struct{}),
 		done:     make(chan struct{}),
+		decDone:  make(chan struct{}),
 	}
 	p.cond = sync.NewCond(&p.mu)
+	go p.decodeLoop()
 	go p.runLoop()
 	return p, nil
 }
 
 func (p *androidPlayer) Play() {
+	p.ctrlMu.Lock()
+	defer p.ctrlMu.Unlock()
+
 	p.mu.Lock()
 	if p.closed || p.playing {
 		p.mu.Unlock()
@@ -143,9 +165,10 @@ func (p *androidPlayer) Play() {
 		p.seekFrame = 0
 		p.baseFrame = 0
 		p.decodedFrames = 0
+		p.decGen++
+		p.decQueue = p.decQueue[:0]
+		p.decEOF = false
 	}
-	p.playing = true
-	p.cond.Broadcast()
 	p.mu.Unlock()
 
 	p.streamMu.RLock()
@@ -154,9 +177,19 @@ func (p *androidPlayer) Play() {
 		_ = st.Play()
 	}
 	p.streamMu.RUnlock()
+
+	p.mu.Lock()
+	if !p.closed {
+		p.playing = true
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
 }
 
 func (p *androidPlayer) Pause() {
+	p.ctrlMu.Lock()
+	defer p.ctrlMu.Unlock()
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -175,6 +208,9 @@ func (p *androidPlayer) Pause() {
 }
 
 func (p *androidPlayer) Stop() {
+	p.ctrlMu.Lock()
+	defer p.ctrlMu.Unlock()
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -187,6 +223,9 @@ func (p *androidPlayer) Stop() {
 	p.seekFrame = 0
 	p.baseFrame = 0
 	p.decodedFrames = 0
+	p.decGen++
+	p.decQueue = p.decQueue[:0]
+	p.decEOF = false
 	p.cond.Broadcast()
 	p.mu.Unlock()
 
@@ -220,6 +259,9 @@ func (p *androidPlayer) Seek(t time.Duration) {
 	p.decodedFrames = 0
 	p.atEOF = false
 	p.decErr = nil
+	p.decGen++
+	p.decQueue = p.decQueue[:0]
+	p.decEOF = false
 	p.cond.Broadcast()
 	p.mu.Unlock()
 
@@ -324,6 +366,9 @@ func (p *androidPlayer) RequestReopen() {
 		return
 	}
 	p.reopenNeeded = true
+	p.decGen++
+	p.decQueue = p.decQueue[:0]
+	p.decEOF = false
 	p.cond.Broadcast()
 	p.mu.Unlock()
 
@@ -353,10 +398,12 @@ func (p *androidPlayer) Close() {
 	if p.closed {
 		p.mu.Unlock()
 		<-p.done
+		<-p.decDone
 		return
 	}
 	p.closed = true
 	p.playing = false
+	close(p.closeCh)
 	p.cond.Broadcast()
 	p.mu.Unlock()
 
@@ -369,6 +416,7 @@ func (p *androidPlayer) Close() {
 	p.streamMu.RUnlock()
 
 	<-p.done
+	<-p.decDone
 
 	p.streamMu.Lock()
 	old := p.stream
@@ -413,6 +461,86 @@ func (p *androidPlayer) currentPlayedLocked() int64 {
 	return p.baseFrame + played
 }
 
+func (p *androidPlayer) seekDecoder(frame int64) (error, bool) {
+	doneCh := make(chan error, 1)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, false
+	}
+	p.decGen++
+	p.decQueue = p.decQueue[:0]
+	p.decEOF = false
+	p.decSeekPending = true
+	p.decSeekFrame = frame
+	p.decSeekDone = doneCh
+	p.cond.Broadcast()
+	p.mu.Unlock()
+
+	select {
+	case err := <-doneCh:
+		return err, true
+	case <-p.closeCh:
+		return nil, false
+	}
+}
+
+func (p *androidPlayer) decodeLoop() {
+	defer close(p.decDone)
+	for {
+		p.mu.Lock()
+		for !p.closed && !p.decSeekPending && (!p.playing || p.decEOF || len(p.decQueue) >= androidDecodeQueueChunks) {
+			p.cond.Wait()
+		}
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		if p.decSeekPending {
+			frame := p.decSeekFrame
+			doneCh := p.decSeekDone
+			p.decSeekPending = false
+			p.decSeekDone = nil
+			p.decQueue = p.decQueue[:0]
+			p.decEOF = false
+			p.mu.Unlock()
+			err := p.dec.SetPosition(frame)
+			if doneCh != nil {
+				doneCh <- err
+				close(doneCh)
+			}
+			p.mu.Lock()
+			p.cond.Broadcast()
+			p.mu.Unlock()
+			continue
+		}
+		gen := p.decGen
+		p.mu.Unlock()
+
+		buf := make([]float32, androidChunkFrames*p.srcCh)
+		n, err := p.dec.Read(buf)
+		if n > 0 {
+			n -= n % p.srcCh
+		}
+
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			return
+		}
+		if gen == p.decGen && !p.decSeekPending {
+			if n > 0 || err != nil {
+				p.decQueue = append(p.decQueue, decodedPCMChunk{samples: buf[:n], err: err})
+			}
+			if err != nil {
+				p.decEOF = true
+			}
+			p.cond.Broadcast()
+		}
+		p.mu.Unlock()
+	}
+}
+
 func (p *androidPlayer) reopenStream(resumeFrame int64, resumePlaying bool) bool {
 	p.streamMu.Lock()
 	old := p.stream
@@ -447,8 +575,16 @@ func (p *androidPlayer) reopenStream(resumeFrame int64, resumePlaying bool) bool
 	if !status.DSPBypassed {
 		_ = st.SetVolume(float32(vol))
 	}
-	if err := p.dec.SetPosition(resumeFrame); err != nil && resumeFrame > 0 {
-		_ = p.dec.SetPosition(0)
+	seekErr, ok := p.seekDecoder(resumeFrame)
+	if !ok {
+		_ = st.Close()
+		return false
+	}
+	if seekErr != nil && resumeFrame > 0 {
+		if _, ok := p.seekDecoder(0); !ok {
+			_ = st.Close()
+			return false
+		}
 		p.mu.Lock()
 		p.baseFrame = 0
 		p.mu.Unlock()
@@ -469,8 +605,12 @@ func (p *androidPlayer) reopenStream(resumeFrame int64, resumePlaying bool) bool
 func (p *androidPlayer) runLoop() {
 	defer close(p.done)
 	natBuf := native.NewBuffer(androidBufBytes)
-	pcmFloat := make([]float32, androidChunkFrames*p.srcCh)
-	var disconnectRetries int
+	var (
+		disconnectRetries int
+		pendingBytes      []byte
+		pendingFmt        androidaudio.SampleFormat
+		pendingReadErr    error
+	)
 
 	for {
 		p.mu.Lock()
@@ -514,6 +654,8 @@ func (p *androidPlayer) runLoop() {
 		}
 
 		if doReopen {
+			pendingBytes = nil
+			pendingReadErr = nil
 			p.mu.Lock()
 			resumeFrame := p.currentPlayedLocked()
 			resumePlay := p.playing
@@ -531,9 +673,15 @@ func (p *androidPlayer) runLoop() {
 		}
 
 		if doSeek {
-			if err := p.dec.SetPosition(seekFrame); err != nil {
+			pendingBytes = nil
+			pendingReadErr = nil
+			seekErr, ok := p.seekDecoder(seekFrame)
+			if !ok {
+				continue
+			}
+			if seekErr != nil {
 				p.mu.Lock()
-				p.decErr = err
+				p.decErr = seekErr
 				p.playing = false
 				p.mu.Unlock()
 				p.fireEnd()
@@ -563,86 +711,150 @@ func (p *androidPlayer) runLoop() {
 			continue
 		}
 
-		n, readErr := p.dec.Read(pcmFloat)
-		if n > 0 {
-			n -= n % p.srcCh
+		var (
+			writtenBytes int
+			readErr      error
+		)
+		if len(pendingBytes) > 0 && pendingFmt == format {
+			writtenBytes = copy(natBuf.Bytes(), pendingBytes)
+			readErr = pendingReadErr
+			pendingBytes = nil
+			pendingReadErr = nil
+		} else {
+			pendingBytes = nil
+			pendingReadErr = nil
+			p.mu.Lock()
+			for !p.closed && p.playing && !p.pendingSeek && !p.reopenNeeded && !p.prefPending && len(p.decQueue) == 0 {
+				p.cond.Wait()
+			}
+			if p.closed || !p.playing || p.pendingSeek || p.reopenNeeded || p.prefPending || len(p.decQueue) == 0 {
+				p.mu.Unlock()
+				continue
+			}
+			item := p.decQueue[0]
+			copy(p.decQueue, p.decQueue[1:])
+			p.decQueue[len(p.decQueue)-1] = decodedPCMChunk{}
+			p.decQueue = p.decQueue[:len(p.decQueue)-1]
+			p.cond.Broadcast()
+			p.mu.Unlock()
+			readErr = item.err
+			if len(item.samples) > 0 {
+				writtenBytes = packFloat32ToPCM(natBuf.Bytes(), item.samples, format, p.srcCh, p.outCh)
+			}
 		}
-		if n > 0 {
-			writtenBytes := packFloat32ToPCM(natBuf.Bytes(), pcmFloat[:n], format, p.srcCh, p.outCh)
-			if writtenBytes > 0 {
-				frameBytes := p.outCh * bytesPerSampleForFormat(format)
-				offset := 0
-				disconnected := false
-				for offset < writtenBytes {
+		if writtenBytes > 0 {
+			frameBytes := p.outCh * bytesPerSampleForFormat(format)
+			offset := 0
+			disconnected := false
+			writeFailed := false
+			pausedWithPending := false
+			zeroWrites := 0
+			for offset < writtenBytes {
+				p.mu.Lock()
+				abort := p.closed || !p.playing || p.pendingSeek || p.reopenNeeded
+				keepPending := !p.closed && !p.pendingSeek && !p.reopenNeeded
+				p.mu.Unlock()
+				if abort {
+					if keepPending && offset < writtenBytes {
+						pendingBytes = append(pendingBytes[:0], natBuf.Bytes()[offset:writtenBytes]...)
+						pendingFmt = format
+						pendingReadErr = readErr
+						pausedWithPending = true
+					}
+					break
+				}
+				var chunkBuf *native.Buffer
+				var chunkLen int32
+				if offset == 0 {
+					chunkBuf = natBuf
+					chunkLen = int32(writtenBytes)
+				} else {
+					// Partial write fallback: copy remainder to start of buffer.
+					rem := writtenBytes - offset
+					copy(natBuf.Bytes()[:rem], natBuf.Bytes()[offset:writtenBytes])
+					chunkBuf = natBuf
+					chunkLen = int32(rem)
+				}
+				w, wErr := st.Write(chunkBuf, chunkLen)
+				if w > 0 {
+					offset += int(w)
+					writtenFrames := int64(w) / int64(frameBytes)
+					p.mu.Lock()
+					if !p.pendingSeek {
+						p.decodedFrames += writtenFrames
+					}
+					p.mu.Unlock()
+					disconnectRetries = 0
+					zeroWrites = 0
+				}
+				if wErr != nil {
+					if errors.Is(wErr, androidaudio.ErrDisconnected) {
+						disconnected = true
+						break
+					}
 					p.mu.Lock()
 					abort := p.closed || !p.playing || p.pendingSeek || p.reopenNeeded
+					if !abort {
+						p.decErr = wErr
+						p.playing = false
+					}
+					p.mu.Unlock()
+					if !abort {
+						p.fireEnd()
+					}
+					writeFailed = true
+					break
+				}
+				if w < 0 {
+					disconnected = true
+					break
+				}
+				if w == 0 {
+					p.mu.Lock()
+					abort := p.closed || !p.playing || p.pendingSeek || p.reopenNeeded
+					keepPending := !p.closed && !p.pendingSeek && !p.reopenNeeded
 					p.mu.Unlock()
 					if abort {
-						break
-					}
-					var chunkBuf *native.Buffer
-					var chunkLen int32
-					if offset == 0 {
-						chunkBuf = natBuf
-						chunkLen = int32(writtenBytes)
-					} else {
-						// Partial write fallback: copy remainder to start of buffer.
-						rem := writtenBytes - offset
-						copy(natBuf.Bytes()[:rem], natBuf.Bytes()[offset:writtenBytes])
-						chunkBuf = natBuf
-						chunkLen = int32(rem)
-					}
-					w, wErr := st.Write(chunkBuf, chunkLen)
-					if w > 0 {
-						offset += int(w)
-						writtenFrames := int64(w) / int64(frameBytes)
-						p.mu.Lock()
-						if !p.pendingSeek {
-							p.decodedFrames += writtenFrames
-						}
-						p.mu.Unlock()
-						disconnectRetries = 0
-					}
-					if wErr != nil {
-						if errors.Is(wErr, androidaudio.ErrDisconnected) {
-							disconnected = true
-							break
-						}
-						p.mu.Lock()
-						abort := p.closed || !p.playing || p.pendingSeek || p.reopenNeeded
-						if !abort {
-							p.decErr = wErr
-							p.playing = false
-						}
-						p.mu.Unlock()
-						if !abort {
-							p.fireEnd()
+						if keepPending && offset < writtenBytes {
+							pendingBytes = append(pendingBytes[:0], natBuf.Bytes()[offset:writtenBytes]...)
+							pendingFmt = format
+							pendingReadErr = readErr
+							pausedWithPending = true
 						}
 						break
 					}
-					if w <= 0 {
+					zeroWrites++
+					if zeroWrites == 1 || zeroWrites%20 == 0 {
+						_ = st.Play()
+					}
+					if zeroWrites >= 200 {
+						disconnected = true
 						break
 					}
+					time.Sleep(15 * time.Millisecond)
 				}
-				if disconnected {
-					if disconnectRetries < 3 {
-						disconnectRetries++
-						time.Sleep(150 * time.Millisecond)
-						p.mu.Lock()
-						resumeFrame := p.currentPlayedLocked()
-						resumePlay := p.playing
-						p.mu.Unlock()
-						if p.reopenStream(resumeFrame, resumePlay) {
-							continue
-						}
-					}
+			}
+			if pausedWithPending || writeFailed {
+				continue
+			}
+			if disconnected {
+				if disconnectRetries < 3 {
+					disconnectRetries++
+					time.Sleep(150 * time.Millisecond)
 					p.mu.Lock()
-					p.decErr = androidaudio.ErrDisconnected
-					p.playing = false
+					resumeFrame := p.currentPlayedLocked()
+					resumePlay := p.playing
 					p.mu.Unlock()
-					p.fireEnd()
-					continue
+					if p.reopenStream(resumeFrame, resumePlay) {
+						continue
+					}
 				}
+				p.mu.Lock()
+				p.decErr = androidaudio.ErrDisconnected
+				p.playing = false
+				p.mu.Unlock()
+				p.fireEnd()
+				continue
 			}
 		}
 

@@ -3,6 +3,7 @@ package mobile
 import (
 	"fmt"
 	"hash/fnv"
+	"strings"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -16,13 +17,32 @@ import (
 	"takt/plugins/squircleglass"
 )
 
+func browsePageTitle(st *state.Store, route domain.Route) string {
+	if route.Kind == domain.RouteHome {
+		return "Home"
+	}
+	if !st.BrowseLoading.Get() {
+		if t := strings.TrimSpace(st.BrowseData.Get().Title); t != "" && !strings.EqualFold(t, "Home") {
+			return t
+		}
+	}
+	if t := strings.TrimSpace(route.Title); t != "" {
+		return t
+	}
+	return "Browse"
+}
+
 // Home renders BitChord's mobile Home screen (and generic pushed Browse screens)
 // with wordmark header, pill mood chips, 4-row horizontal track pagers, and card shelves.
 func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 	c := ui.Current()
 	safe := c.SafeArea()
 
+	scroll := ui.NewScrollState()
+	components.AttachInfiniteScroll(scroll, st.BrowseHasMore.Get, st.BrowseLoading.Get, st.BrowseLoadingMore.Get, st.LoadMoreBrowse)
+
 	theme.ApplyScrollbars(ui.ScrollView().
+		TrackScroll(scroll).
 		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion)).
 		Children(func() {
 			ui.Column().
@@ -34,20 +54,8 @@ func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 					}),
 				).
 				Children(func() {
-					// Home uses the top-bar wordmark; pushed Browse screens keep their title here.
-					ui.Show(func() bool { return route.Kind != domain.RouteHome }, func() {
-						ui.Row().Style(s.Align(s.Center), s.Padding(0, theme.MobilePageGutter)).Children(func() {
-							ui.Text(func() string {
-								if t := st.BrowseData.Get().Title; t != "" {
-									return t
-								}
-								if route.Title != "" {
-									return route.Title
-								}
-								return "Browse"
-							}).Style(theme.MobileDisplayTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						})
-					})
+					ui.Text(func() string { return browsePageTitle(st, route) }).
+						Style(theme.MobileDisplayTitle, s.Padding(0, theme.MobilePageGutter), s.SingleLine(true))
 
 					ui.Show(
 						func() bool { return st.BrowseErr.Get() != "" && !st.BrowseLoading.Get() },
@@ -96,14 +104,16 @@ func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 										ui.Column().Style(s.Gap(26), s.Width(s.Fill)).Children(func() {
 											ui.For(
 												func() []domain.Section { return st.BrowseData.Get().Sections },
-												func(sec domain.Section) string {
-													first := ""
-													if len(sec.Items) > 0 {
-														first = sec.Items[0].ID
-													}
-													return fmt.Sprintf("%s|%s|%d", sec.Title, first, len(sec.Items))
-												},
+												components.SectionKey,
 												func(sec domain.Section) {
+													if route.Kind == domain.RouteBrowse {
+														suppress := ""
+														if len(st.BrowseData.Peek().Sections) == 1 {
+															suppress = ui.Untrack(func() string { return browsePageTitle(st, route) })
+														}
+														mobileListSection(st, sec, suppress)
+														return
+													}
 													mobileSection(st, sec)
 												},
 											)
@@ -114,12 +124,6 @@ func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 								ui.Show(st.BrowseLoadingMore.Get, func() {
 									ui.Box().Style(s.Padding(0, theme.MobilePageGutter)).Children(func() {
 										components.LoadingView("Loading more…")
-									})
-								})
-
-								ui.Show(func() bool { return st.BrowseHasMore.Get() && !st.BrowseLoadingMore.Get() }, func() {
-									ui.Row().Style(s.Justify(s.Center), s.Padding(6, 0)).Children(func() {
-										components.SecondaryButton("Load More", nil, st.LoadMoreBrowse)
 									})
 								})
 							})
@@ -200,66 +204,58 @@ func mobilePillChip(label string, active func() bool, onClick func()) {
 	})
 }
 
-func mobileSection(st *state.Store, sec domain.Section) {
-	allLinks := len(sec.Items) > 0
-	var trackItems []domain.ShelfItem
-	var otherItems []domain.ShelfItem
-	for _, it := range sec.Items {
-		if it.Kind != domain.KindBrowseLink {
-			allLinks = false
-		}
-		if it.Kind == domain.KindSong || it.Kind == domain.KindEpisode {
-			trackItems = append(trackItems, it)
+func mobileSectionHeader(st *state.Store, sec domain.Section) {
+	ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Padding(0, theme.MobilePageGutter)).Children(func() {
+		if sec.Title != "" {
+			ui.Text(sec.Title).Style(theme.MobileSectionTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 		} else {
-			otherItems = append(otherItems, it)
+			ui.Spacer()
 		}
-	}
+		if sec.More != nil {
+			more := *sec.More
+			ui.ButtonBase().
+				Style(s.Height(28), s.Padding(0, 8), s.Cursor(s.CursorPointer)).
+				Material(squircleglass.Surface{
+					CornerRadius: 14,
+					Fill:         s.Transparent,
+					HoverFill:    theme.ControlHover,
+					PressedFill:  s.Palette.SurfacePressed,
+					Border:       s.Transparent,
+					BottomGlow:   0,
+				}).
+				Label("See All " + sec.Title).
+				OnClick(func() {
+					st.Navigate(domain.Route{
+						Kind:   domain.RouteBrowse,
+						ID:     more.ID,
+						Params: more.Params,
+						Title:  sec.Title,
+					})
+				}).
+				Children(func() {
+					ui.Text("See All").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(theme.AccentLink))
+				})
+		}
+	})
+}
+
+func mobileSection(st *state.Store, sec domain.Section) {
+	allLinks, trackItems, otherItems := components.ClassifySectionItems(sec.Items)
 
 	ui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
 		if sec.Title != "" || sec.More != nil {
-			ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Padding(0, theme.MobilePageGutter)).Children(func() {
-				if sec.Title != "" {
-					ui.Text(sec.Title).Style(theme.MobileSectionTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-				} else {
-					ui.Spacer()
-				}
-				if sec.More != nil {
-					more := *sec.More
-					ui.ButtonBase().
-						Style(s.Height(28), s.Padding(0, 8), s.Cursor(s.CursorPointer)).
-						Material(squircleglass.Surface{
-							CornerRadius: 14,
-							Fill:         s.Transparent,
-							HoverFill:    theme.ControlHover,
-							PressedFill:  s.Palette.SurfacePressed,
-							Border:       s.Transparent,
-							BottomGlow:   0,
-						}).
-						Label("See All " + sec.Title).
-						OnClick(func() {
-							st.Navigate(domain.Route{
-								Kind:   domain.RouteBrowse,
-								ID:     more.ID,
-								Params: more.Params,
-								Title:  sec.Title,
-							})
-						}).
-						Children(func() {
-							ui.Text("See All").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(theme.AccentLink))
-						})
-				}
-			})
+			mobileSectionHeader(st, sec)
 		}
 
 		switch {
 		case allLinks:
 			mobileMoodGrid(st, sec.Items)
 		case len(trackItems) > 0 && len(otherItems) == 0:
-			mobileTrackColumnPager(st, shelfItemsToTracks(trackItems))
+			mobileTrackColumnPager(st, components.ShelfItemsToTracks(trackItems))
 		case len(trackItems) > 0 && len(otherItems) > 0:
 			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
 				mobileCardShelf(st, otherItems)
-				mobileTrackColumnPager(st, shelfItemsToTracks(trackItems))
+				mobileTrackColumnPager(st, components.ShelfItemsToTracks(trackItems))
 			})
 		default:
 			mobileCardShelf(st, sec.Items)
@@ -267,30 +263,172 @@ func mobileSection(st *state.Store, sec domain.Section) {
 	})
 }
 
-func shelfItemsToTracks(items []domain.ShelfItem) []domain.Track {
-	tracks := make([]domain.Track, 0, len(items))
-	for _, it := range items {
-		if it.Track != nil {
-			tracks = append(tracks, *it.Track)
-		} else {
-			tracks = append(tracks, domain.Track{
-				ID:          it.ID,
-				Title:       it.Title,
-				Artists:     it.Artists,
-				Album:       it.Album,
-				Thumbnail:   it.Thumbnail,
-				DurationSec: it.DurationSec,
-				Explicit:    it.Explicit,
-				IsEpisode:   it.Kind == domain.KindEpisode,
+func mobileListSection(st *state.Store, sec domain.Section, suppressTitle string) {
+	c := ui.Current()
+	allLinks, trackItems, otherItems := components.ClassifySectionItems(sec.Items)
+	hideHeader := sec.More == nil && (sec.Title == "" || (suppressTitle != "" && strings.EqualFold(strings.TrimSpace(sec.Title), strings.TrimSpace(suppressTitle))))
+
+	ui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
+		if !hideHeader {
+			mobileSectionHeader(st, sec)
+		}
+
+		switch {
+		case allLinks:
+			mobileMoodGrid(st, sec.Items)
+		case len(trackItems) > 0 && len(otherItems) == 0:
+			mobileTrackList(st, components.ShelfItemsToTracks(trackItems))
+		case len(trackItems) == 0 && len(otherItems) > 0:
+			wide := ui.NewMemo(func() bool {
+				return isTabletWidth(mobileContentWidth(c))
+			})
+			ui.Show(
+				wide.Get,
+				func() {
+					ui.Box().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter)).Children(func() {
+						mobileCardGrid(st, c, otherItems)
+					})
+				},
+				func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(2)).Children(func() {
+						for _, item := range otherItems {
+							mobileShelfItemRow(st, item)
+						}
+					})
+				},
+			)
+		default:
+			tracks := components.ShelfItemsToTracks(trackItems)
+			type mixedEntry struct {
+				item     domain.ShelfItem
+				track    domain.Track
+				trackIdx int
+				isTrack  bool
+			}
+			entries := make([]mixedEntry, 0, len(sec.Items))
+			trackIdx := 0
+			for _, item := range sec.Items {
+				if item.Kind == domain.KindSong || item.Kind == domain.KindEpisode {
+					entries = append(entries, mixedEntry{item: item, track: tracks[trackIdx], trackIdx: trackIdx, isTrack: true})
+					trackIdx++
+					continue
+				}
+				entries = append(entries, mixedEntry{item: item})
+			}
+			renderEntry := func(e mixedEntry) {
+				if e.isTrack {
+					idx := e.trackIdx
+					mobileTrackRow(st, e.track, 0, func() {
+						if st.Player != nil {
+							st.Player.PlayTracks(tracks, idx, false)
+						}
+					})
+					return
+				}
+				mobileShelfItemRow(st, e.item)
+			}
+			cols := ui.NewMemo(func() int {
+				return mobileListColumns(mobileContentWidth(c))
+			})
+			ui.DynamicOn(cols.Get, func(n int) {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(2)).Children(func() {
+					if n <= 1 {
+						for _, e := range entries {
+							renderEntry(e)
+						}
+						return
+					}
+					for i := 0; i < len(entries); i += n {
+						end := min(i+n, len(entries))
+						ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
+							for _, e := range entries[i:end] {
+								ui.Box().Style(s.Width(0), s.Grow(1), s.MinWidth(0)).Children(func() {
+									renderEntry(e)
+								})
+							}
+							for k := end - i; k < n; k++ {
+								ui.Box().Style(s.Width(0), s.Grow(1))
+							}
+						})
+					}
+				})
 			})
 		}
+	})
+}
+
+func mobileShelfItemRow(st *state.Store, item domain.ShelfItem) {
+	c := ui.Current()
+	circular := item.Kind == domain.KindArtist
+	row := ui.Row().
+		Style(
+			s.Width(s.Fill),
+			s.Height(58),
+			s.Gap(12),
+			s.Align(s.Center),
+			s.Padding(0, 4),
+			s.Cursor(s.CursorPointer),
+			theme.RowMotion,
+		).
+		Material(mobileTrackRowSurface).
+		Focusable().
+		Role(ui.RoleButton).
+		Label(item.Title).
+		OnClick(func() { st.OpenShelfItem(item) })
+
+	hasMenu := item.Kind == domain.KindSong || item.Kind == domain.KindEpisode || item.Kind == domain.KindAlbum || item.Kind == domain.KindPlaylist
+	if hasMenu {
+		components.AttachContextMenu(st, row, func() []components.MenuEntry {
+			return components.ShelfMenuEntries(st, item, c)
+		})
 	}
-	return tracks
+
+	row.Children(func() {
+		components.Artwork(st.Art, item.Thumbnail, 46, 8, circular)
+
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+			ui.Text(item.Title).Style(
+				s.FontSize(14.5),
+				s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.Text),
+				s.SingleLine(true),
+			)
+			if item.Subtitle != "" {
+				ui.Text(item.Subtitle).Style(
+					s.FontSize(12.5),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+				)
+			}
+		})
+
+		if hasMenu {
+			moreBtn := ui.ButtonBase().
+				Style(
+					s.Width(34),
+					s.Height(34),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+				).
+				Material(mobileMoreBtnSurface).
+				Label("More " + item.Title).
+				Children(func() {
+					ui.Icon(icons.MoreHoriz).Style(s.Width(17), s.Height(17), s.TextColor(s.Palette.TextMuted))
+				})
+			components.AttachMenuButton(st, moreBtn, mygo.PlacementBottomEnd, 6, func() []components.MenuEntry {
+				return components.ShelfMenuEntries(st, item, c)
+			})
+		} else {
+			ui.Icon(icons.ChevronRight).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		}
+	})
 }
 
 func mobileCardShelf(st *state.Store, items []domain.ShelfItem) {
 	theme.ApplyScrollbars(ui.Row().
-		Style(s.Overflow(s.ScrollX), s.Gap(12), s.Padding(2, theme.MobilePageGutter, 6, theme.MobilePageGutter), s.Width(s.Fill))).
+		Style(s.Overflow(s.ScrollX), s.Align(s.Start), s.Gap(12), s.Padding(2, theme.MobilePageGutter, 6, theme.MobilePageGutter), s.Width(s.Fill))).
 		Children(func() {
 			ui.For(items, func(it domain.ShelfItem) string { return string(it.Kind) + "|" + it.ID + "|" + it.Title }, func(it domain.ShelfItem) {
 				mobileCard(st, it, 152)
@@ -339,25 +477,57 @@ func mobileCard(st *state.Store, item domain.ShelfItem, size float32) {
 	})
 }
 
-// mobileTrackColumnPager renders BitChord's 4-tracks-per-column horizontal scroll pager.
-func mobileTrackColumnPager(st *state.Store, tracks []domain.Track) {
+func mobileTrackList(st *state.Store, tracks []domain.Track) {
 	c := ui.Current()
-	if len(tracks) <= 4 {
+	cols := ui.NewMemo(func() int {
+		return mobileListColumns(mobileContentWidth(c))
+	})
+	ui.DynamicOn(cols.Get, func(n int) {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(2)).Children(func() {
-			for i, tr := range tracks {
-				idx := i
-				mobileTrackRow(st, tr, 0, func() {
-					if st.Player != nil {
-						st.Player.PlayTracks(tracks, idx, false)
+			if n <= 1 {
+				for i, tr := range tracks {
+					idx := i
+					mobileTrackRow(st, tr, 0, func() {
+						if st.Player != nil {
+							st.Player.PlayTracks(tracks, idx, false)
+						}
+					})
+				}
+				return
+			}
+			for i := 0; i < len(tracks); i += n {
+				end := min(i+n, len(tracks))
+				ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
+					for j := i; j < end; j++ {
+						idx := j
+						tr := tracks[idx]
+						ui.Box().Style(s.Width(0), s.Grow(1), s.MinWidth(0)).Children(func() {
+							mobileTrackRow(st, tr, 0, func() {
+								if st.Player != nil {
+									st.Player.PlayTracks(tracks, idx, false)
+								}
+							})
+						})
+					}
+					for k := end - i; k < n; k++ {
+						ui.Box().Style(s.Width(0), s.Grow(1))
 					}
 				})
 			}
 		})
+	})
+}
+
+// mobileTrackColumnPager renders BitChord's 4-tracks-per-column horizontal scroll pager.
+func mobileTrackColumnPager(st *state.Store, tracks []domain.Track) {
+	c := ui.Current()
+	if len(tracks) <= 4 {
+		mobileTrackList(st, tracks)
 		return
 	}
 
 	theme.ApplyScrollbars(ui.Row().
-		Style(s.Overflow(s.ScrollX), s.Gap(12), s.Padding(0, theme.MobilePageGutter), s.Width(s.Fill))).
+		Style(s.Overflow(s.ScrollX), s.Align(s.Start), s.Gap(12), s.Padding(0, theme.MobilePageGutter), s.Width(s.Fill))).
 		Children(func() {
 			for start := 0; start < len(tracks); start += 4 {
 				end := min(start+4, len(tracks))
@@ -368,10 +538,7 @@ func mobileTrackColumnPager(st *state.Store, tracks []domain.Track) {
 						s.NoShrink(true),
 						s.Gap(2),
 						s.Dynamic(func() s.Attr {
-							w := c.Size().Get().Width
-							if w <= 0 {
-								w = 390
-							}
+							w := mobileContentWidth(c)
 							return s.Width(min(max(w-56, 260), 332))
 						}),
 					).
@@ -525,25 +692,27 @@ func moodBaseColor(item domain.ShelfItem) s.Color {
 	return fallbackMoodColors[h.Sum32()%uint32(len(fallbackMoodColors))]
 }
 
-// mobileMoodGrid renders BitChord's 2-column vibrant tinted mood/genre card grid.
+// mobileMoodGrid renders BitChord's responsive vibrant tinted mood/genre card grid.
 func mobileMoodGrid(st *state.Store, items []domain.ShelfItem) {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(10)).Children(func() {
-		for i := 0; i < len(items); i += 2 {
-			left := items[i]
-			var right *domain.ShelfItem
-			if i+1 < len(items) {
-				it := items[i+1]
-				right = &it
+	c := ui.Current()
+	cols := ui.NewMemo(func() int {
+		return mobileMoodColumns(mobileContentWidth(c))
+	})
+	ui.DynamicOn(cols.Get, func(n int) {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(10)).Children(func() {
+			for i := 0; i < len(items); i += n {
+				end := min(i+n, len(items))
+				rowItems := items[i:end]
+				ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					for _, it := range rowItems {
+						mobileMoodCard(st, it)
+					}
+					for k := len(rowItems); k < n; k++ {
+						ui.Box().Style(s.Width(0), s.Grow(1))
+					}
+				})
 			}
-			ui.Row().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-				mobileMoodCard(st, left)
-				if right != nil {
-					mobileMoodCard(st, *right)
-				} else {
-					ui.Box().Style(s.Width(0), s.Grow(1))
-				}
-			})
-		}
+		})
 	})
 }
 

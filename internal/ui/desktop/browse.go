@@ -1,8 +1,6 @@
 package desktop
 
 import (
-	"fmt"
-
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -15,14 +13,21 @@ import (
 
 // Browse renders Home, Charts, Moods & Genres, and generic browse pages.
 func Browse(st *state.Store, route domain.Route) {
+	c := ui.Current()
+	scroll := ui.NewScrollState()
+	components.AttachInfiniteScroll(scroll, st.BrowseHasMore.Get, st.BrowseLoading.Get, st.BrowseLoadingMore.Get, st.LoadMoreBrowse)
+
 	ui.ScrollView().
+		TrackScroll(scroll).
 		Style(
 			s.Width(s.Fill),
 			s.Height(s.Fill),
 			theme.ViewMotion,
 		).
 		Children(func() {
-			ui.Column().Style(s.Margin(theme.ContentTopPad, 0, theme.ContentBottomPad, 0), s.Gap(24)).Children(func() {
+			ui.Column().Style(s.Dynamic(func() s.Attr {
+				return s.Margin(contentTopPad(c), 0, contentBottomPad(c), 0)
+			}), s.Gap(24)).Children(func() {
 				// Page header row.
 				ui.Row().Style(s.Align(s.Center), s.Gap(12), s.Margin(0, theme.ContentInsetX)).Children(func() {
 					ui.Text(func() string {
@@ -95,13 +100,7 @@ func Browse(st *state.Store, route domain.Route) {
 									ui.Column().Style(s.Gap(28), s.Width(s.Fill)).Children(func() {
 										ui.For(
 											func() []domain.Section { return st.BrowseData.Get().Sections },
-											func(sec domain.Section) string {
-												first := ""
-												if len(sec.Items) > 0 {
-													first = sec.Items[0].ID
-												}
-												return fmt.Sprintf("%s|%s|%d", sec.Title, first, len(sec.Items))
-											},
+											components.SectionKey,
 											func(sec domain.Section) {
 												components.HorizontalShelf(st, sec)
 											},
@@ -113,12 +112,6 @@ func Browse(st *state.Store, route domain.Route) {
 							ui.Show(st.BrowseLoadingMore.Get, func() {
 								ui.Box().Style(s.Margin(0, theme.ContentInsetX)).Children(func() {
 									components.LoadingView("Loading more…")
-								})
-							})
-
-							ui.Show(func() bool { return st.BrowseHasMore.Get() && !st.BrowseLoadingMore.Get() }, func() {
-								ui.Row().Style(s.Justify(s.Center), s.Padding(8, 0), s.Margin(0, theme.ContentInsetX)).Children(func() {
-									components.SecondaryButton("Load More", nil, func() { st.LoadMoreBrowse() })
 								})
 							})
 						})

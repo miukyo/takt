@@ -358,7 +358,7 @@ func renderMenuList(st *state.Store, entries []MenuEntry, onClose func(), fillHe
 		s.Overflow(s.Scroll),
 	}
 	if fillHeight {
-		glassTint := s.LightDark(s.RGBA(252, 252, 254, 0.35), s.RGBA(28, 28, 34, 0.42))
+		glassTint := s.LightDark(s.RGBA(252, 252, 254, 0.35), s.RGBA(11, 11, 13, 0.48))
 		panelAttrs = append(panelAttrs,
 			s.Height(s.Fill),
 			s.Padding(6),
@@ -460,7 +460,7 @@ func renderMenuList(st *state.Store, entries []MenuEntry, onClose func(), fillHe
 					sel.Is(idx)
 					row.Repaint()
 				})
-				row.OnHover(func(in bool) {
+				theme.OnHoverIfEnabled(row, func(in bool) {
 					if in {
 						hi.Set(idx)
 					} else if hi.Peek() == idx {

@@ -11,6 +11,7 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
+	"takt/internal/ui/theme"
 )
 
 func TestSearchBoxTypingSpaceClearAndSubmit(t *testing.T) {
@@ -392,6 +393,274 @@ func TestPopoverMenuButtonSquircleGlassKeyboardAndDismiss(t *testing.T) {
 	}
 	if tt.HasText("First Option") {
 		t.Fatalf("expected popover dismissed after Enter, texts=%q", tt.Texts())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestDisableHoverThemeAndComponents(t *testing.T) {
+	prev := theme.DisableHover
+	theme.DisableHover = true
+	defer func() { theme.DisableHover = prev }()
+
+	light := theme.Light()
+	if light.SurfaceHover != s.Transparent || light.AccentHover != light.Accent {
+		t.Fatalf("Light hover tokens not neutralized: SurfaceHover=%v AccentHover=%v Accent=%v",
+			light.SurfaceHover, light.AccentHover, light.Accent)
+	}
+	dark := theme.Dark()
+	if dark.SurfaceHover != s.Transparent || dark.AccentHover != dark.Accent {
+		t.Fatalf("Dark hover tokens not neutralized: SurfaceHover=%v AccentHover=%v Accent=%v",
+			dark.SurfaceHover, dark.AccentHover, dark.Accent)
+	}
+
+	hoverCalls := 0
+	var paintedHover bool
+	view := func() {
+		ui.Box().Style(s.Width(300), s.Height(200), s.Padding(12), s.Gap(8)).Children(func() {
+			b := ui.ButtonBase().Style(
+				s.Width(160),
+				s.Height(36),
+				s.Background(s.RGB(30, 30, 36)),
+				theme.HoverAttr(s.Background(s.RGB(220, 40, 60))),
+			).Label("TestBtn")
+			theme.OnHoverIfEnabled(b, func(bool) { hoverCalls++ })
+			theme.ApplyTooltip(b, "Hidden tooltip")
+			b.Draw(func(p *ui.Painter, _ ui.Rect) {
+				if theme.PainterHovered(p) {
+					paintedHover = true
+				}
+			})
+
+			st := state.NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+			TrackRow(st, domain.Track{ID: "t1", Title: "Row Track"}, TrackRowOptions{})
+		})
+	}
+	tt := ui.NewTester(view, 300, 200)
+	tt.SetDark(true)
+	tt.Advance(16 * time.Millisecond)
+
+	before := tt.Image()
+	rBtn, ok := tt.Find("TestBtn")
+	if !ok {
+		t.Fatal("missing TestBtn")
+	}
+	tt.MoveTo(rBtn.Center())
+	tt.Advance(16 * time.Millisecond)
+	afterBtn := tt.Image()
+	if hoverCalls != 0 || paintedHover {
+		t.Fatalf("expected hover disabled on TestBtn: hoverCalls=%d paintedHover=%v", hoverCalls, paintedHover)
+	}
+	if before.RGBAAt(int(rBtn.Center().X), int(rBtn.Center().Y)) != afterBtn.RGBAAt(int(rBtn.Center().X), int(rBtn.Center().Y)) {
+		t.Fatal("expected HoverAttr to apply no background change when DisableHover=true")
+	}
+
+	rRow, ok := tt.Find("Row Track")
+	if !ok {
+		t.Fatal("missing Row Track")
+	}
+	beforeRow := tt.Image()
+	tt.MoveTo(rRow.Center())
+	tt.Advance(16 * time.Millisecond)
+	afterRow := tt.Image()
+	if beforeRow.RGBAAt(int(rRow.X+20), int(rRow.Center().Y)) != afterRow.RGBAAt(int(rRow.X+20), int(rRow.Center().Y)) {
+		t.Fatal("expected TrackRow hover fill disabled when DisableHover=true")
+	}
+
+	// Verify FlyoutMenuView ignores pointer hover when DisableHover=true.
+	menuEntries := []MenuEntry{
+		{Label: "Menu Alpha", OnClick: func() {}},
+	}
+	mtt := ui.NewTester(FlyoutMenuView(nil, menuEntries, func() {}), 220, 120)
+	mtt.SetDark(true)
+	mtt.Advance(16 * time.Millisecond)
+	rItem, ok := mtt.Find("Menu Alpha")
+	if !ok {
+		t.Fatal("missing Menu Alpha")
+	}
+	mBefore := mtt.Image()
+	mtt.MoveTo(rItem.Center())
+	mtt.Advance(16 * time.Millisecond)
+	mAfter := mtt.Image()
+	if mBefore.RGBAAt(int(rItem.X+12), int(rItem.Center().Y)) != mAfter.RGBAAt(int(rItem.X+12), int(rItem.Center().Y)) {
+		t.Fatal("expected FlyoutMenuView hover highlight disabled when DisableHover=true")
+	}
+}
+
+func TestSheetOpenDismissDragAndKeyboard(t *testing.T) {
+	open := ui.NewSignal(true)
+	view := func() {
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGB(20, 20, 24))).Children(func() {
+			ui.Text("Background Content")
+		})
+		Sheet(open, SheetOptions{Label: "Test Sheet"}, func() {
+			ui.Text("Sheet Header").Style(s.FontSize(18), s.FontWeight(s.Bold))
+			ui.ButtonBase().
+				Style(s.Width(s.Fill), s.Height(44)).
+				Label("Inside Action").
+				Children(func() { ui.Text("Inside Action") })
+		})
+	}
+	tt := ui.NewTester(view, 390, 844)
+	tt.SetDark(true)
+	tt.SetInsets(47, 0, 34, 0)
+	tt.Advance(360 * time.Millisecond)
+
+	panel, ok := tt.Find("Test Sheet")
+	if !ok {
+		t.Fatalf("missing Test Sheet, texts=%q", tt.Texts())
+	}
+	if panel.W < 389 || panel.W > 391 || panel.Y+panel.H < 843 || panel.Y+panel.H > 845 {
+		t.Fatalf("expected bottom-docked full-width sheet, got %+v", panel)
+	}
+	btn, ok := tt.Find("Inside Action")
+	if !ok || btn.Y+btn.H > 844-34+1 {
+		t.Fatalf("expected sheet content above 34dp bottom inset, btn=%+v ok=%v", btn, ok)
+	}
+
+	// Soft keyboard inset keeps content above keyboard while panel stays docked.
+	tt.SetInsets(47, 0, 300, 0)
+	tt.Advance(64 * time.Millisecond)
+	panelKB, ok := tt.Find("Test Sheet")
+	btnKB, okBtn := tt.Find("Inside Action")
+	if !ok || !okBtn || panelKB.Y+panelKB.H < 843 || btnKB.Y+btnKB.H > 844-300+1 {
+		t.Fatalf("keyboard inset layout wrong: panel=%+v btn=%+v", panelKB, btnKB)
+	}
+
+	// Restore normal gesture inset for drag/dismiss checks.
+	tt.SetInsets(47, 0, 34, 0)
+	tt.Advance(64 * time.Millisecond)
+	panel, _ = tt.Find("Test Sheet")
+	start := ui.Point{X: panel.Center().X, Y: panel.Y + 24}
+
+	// Slow short drag snaps back without dismissing.
+	tt.FingerDown(start)
+	tt.Advance(100 * time.Millisecond)
+	tt.FingerMove(ui.Point{X: start.X, Y: start.Y + 15})
+	tt.Advance(100 * time.Millisecond)
+	tt.FingerMove(ui.Point{X: start.X, Y: start.Y + 30})
+	tt.Advance(100 * time.Millisecond)
+	tt.FingerUp(ui.Point{X: start.X, Y: start.Y + 30})
+	tt.Advance(320 * time.Millisecond)
+	if !open.Peek() {
+		t.Fatal("short drag unexpectedly dismissed Sheet")
+	}
+	afterSnap, ok := tt.Find("Test Sheet")
+	if !ok || afterSnap.Y < panel.Y-2 || afterSnap.Y > panel.Y+2 {
+		t.Fatalf("sheet did not snap back after short drag: before=%+v after=%+v", panel, afterSnap)
+	}
+
+	// Long swipe-down dismisses Sheet.
+	tt.FingerDown(start)
+	tt.FingerMove(ui.Point{X: start.X, Y: start.Y + 30})
+	tt.Advance(50 * time.Millisecond)
+	tt.FingerMove(ui.Point{X: start.X, Y: start.Y + 140})
+	tt.Advance(50 * time.Millisecond)
+	tt.FingerUp(ui.Point{X: start.X, Y: start.Y + 140})
+	tt.Advance(240 * time.Millisecond)
+	if open.Peek() {
+		t.Fatal("long swipe-down did not dismiss Sheet")
+	}
+
+	// Backdrop tap dismisses Sheet.
+	open.Set(true)
+	tt.Advance(360 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: 195, Y: 60})
+	tt.Advance(240 * time.Millisecond)
+	if open.Peek() {
+		t.Fatal("backdrop tap did not dismiss Sheet")
+	}
+
+	// Escape dismisses Sheet.
+	open.Set(true)
+	tt.Advance(360 * time.Millisecond)
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(240 * time.Millisecond)
+	if open.Peek() {
+		t.Fatal("Escape did not dismiss Sheet")
+	}
+
+	// Back dismisses Sheet.
+	open.Set(true)
+	tt.Advance(360 * time.Millisecond)
+	tt.Key(0, ui.KeyBack)
+	tt.Advance(240 * time.Millisecond)
+	if open.Peek() {
+		t.Fatal("KeyBack did not dismiss Sheet")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestAttachInfiniteScroll(t *testing.T) {
+	hasMore := ui.NewSignal(true)
+	loading := ui.NewSignal(false)
+	loadingMore := ui.NewSignal(false)
+	contentH := ui.NewSignal(float32(1600))
+	loads := 0
+
+	scroll := ui.NewScrollState()
+	view := func() {
+		AttachInfiniteScroll(scroll, hasMore.Get, loading.Get, loadingMore.Get, func() {
+			loads++
+		})
+		ui.ScrollView().
+			TrackScroll(scroll).
+			Style(s.Width(300), s.Height(400)).
+			Children(func() {
+				ui.Box().Style(s.Width(300), s.Dynamic(func() s.Attr {
+					return s.Height(contentH.Get())
+				}))
+			})
+	}
+	tt := ui.NewTester(view, 300, 400)
+	tt.Advance(32 * time.Millisecond)
+	if loads != 0 {
+		t.Fatalf("expected 0 initial loads, got %d", loads)
+	}
+
+	// Scroll near the bottom to trigger infinite loading.
+	scroll.ScrollTo(0, 1000)
+	tt.Advance(64 * time.Millisecond)
+	if loads != 1 {
+		t.Fatalf("expected 1 load near bottom, got %d (y=%.1f maxY=%.1f)", loads, scroll.Y(), scroll.MaxY())
+	}
+
+	// Failed load (contentH unchanged, loadingMore toggled true->false) must NOT spin-loop.
+	loadingMore.Set(true)
+	tt.Advance(32 * time.Millisecond)
+	loadingMore.Set(false)
+	tt.Advance(64 * time.Millisecond)
+	if loads != 1 {
+		t.Fatalf("expected no spin-loop after unchanged maxY, got %d", loads)
+	}
+
+	// Content growth re-arms for the next page.
+	contentH.Set(2600)
+	tt.Advance(64 * time.Millisecond)
+	scroll.ScrollTo(0, 2000)
+	tt.Advance(64 * time.Millisecond)
+	if loads != 2 {
+		t.Fatalf("expected 2nd load after content growth, got %d (y=%.1f maxY=%.1f)", loads, scroll.Y(), scroll.MaxY())
+	}
+
+	// Scrolling back up past threshold+rearmGap re-arms after a failed load.
+	scroll.ScrollTo(0, 0)
+	tt.Advance(64 * time.Millisecond)
+	scroll.ScrollTo(0, 2000)
+	tt.Advance(64 * time.Millisecond)
+	if loads != 3 {
+		t.Fatalf("expected 3rd load after scrolling back up, got %d (y=%.1f maxY=%.1f)", loads, scroll.Y(), scroll.MaxY())
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {

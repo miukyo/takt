@@ -16,19 +16,8 @@ import (
 
 // Library renders Favorites, Recently Played, and synced YouTube Music Library sections.
 func Library(st *state.Store, kind domain.RouteKind) {
-	title := "Favorites"
-	switch kind {
-	case domain.RouteRecent:
-		title = "Recently Played"
-	case domain.RouteLibraryAlbums:
-		title = "Albums"
-	case domain.RouteLibraryArtists:
-		title = "Artists"
-	case domain.RouteLibrarySongs:
-		title = "Songs"
-	case domain.RouteLibraryPlaylists:
-		title = "Playlists"
-	}
+	c := ui.Current()
+	title := components.LibraryRouteTitle(kind)
 
 	ui.ScrollView().
 		Style(
@@ -37,7 +26,9 @@ func Library(st *state.Store, kind domain.RouteKind) {
 			theme.ViewMotion,
 		).
 		Children(func() {
-			ui.Column().Style(s.Margin(theme.ContentTopPad, theme.ContentInsetX, theme.ContentBottomPad, theme.ContentInsetX), s.Gap(18)).Children(func() {
+			ui.Column().Style(s.Dynamic(func() s.Attr {
+				return s.Margin(contentTopPad(c), theme.ContentInsetX, contentBottomPad(c), theme.ContentInsetX)
+			}), s.Gap(18)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(16), s.Wrap(true), s.Width(s.Fill)).Children(func() {
 					ui.Text(title).Style(theme.LargeTitle, s.Grow(1), s.MinWidth(0))
 					components.SearchBox(st.LibraryFilter, components.InputOptions{
@@ -49,10 +40,14 @@ func Library(st *state.Store, kind domain.RouteKind) {
 
 				switch kind {
 				case domain.RouteFavorites:
-					favoritesSyncControls(st)
+					ui.Show(st.IsSignedIn, func() {
+						syncControls(nil, "Sync Liked Music", "Syncing Liked Music", "Syncing Liked Music…", st.FavoritesSyncing.Get, st.FavoritesSyncedAt.Get, st.FavoritesSyncErr.Get, st.SyncFavorites)
+					})
 					libraryTracks(st, st.Favorites.Get, st.Favorites.Peek, icons.Heart, "No Favorites Yet", "Tap the heart on any song to save it here.")
 				case domain.RouteRecent:
-					recentSyncControls(st)
+					ui.Show(st.IsSignedIn, func() {
+						syncControls(nil, "Sync History", "Syncing history", "Syncing YouTube Music history…", st.HistorySyncing.Get, st.HistorySyncedAt.Get, st.HistorySyncErr.Get, st.SyncHistory)
+					})
 					libraryTracks(st, st.Recent.Get, st.Recent.Peek, icons.Clock, "Nothing Played Yet", "Songs you listen to will appear here.")
 				case domain.RouteLibraryAlbums:
 					libraryAlbums(st)
@@ -67,106 +62,49 @@ func Library(st *state.Store, kind domain.RouteKind) {
 		})
 }
 
-func favoritesSyncControls(st *state.Store) {
-	ui.Show(st.IsSignedIn, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-				components.SecondaryButton("Sync Liked Music", icons.Refresh, st.SyncFavorites).
-					Style(s.Height(30), s.Padding(0, 12)).
-					Disabled(st.FavoritesSyncing.Get)
-				ui.Show(st.FavoritesSyncing.Get, func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Spinner().Label("Syncing Liked Music")
-						ui.Text("Syncing Liked Music…").Style(theme.Callout)
-					})
-				})
-				ui.Show(func() bool {
-					return !st.FavoritesSyncing.Get() && st.FavoritesSyncedAt.Get() > 0 && st.FavoritesSyncErr.Get() == ""
-				}, func() {
-					ui.Text("Synced with YouTube Music").Style(theme.Callout)
+func syncControls(
+	leading func(),
+	buttonLabel, spinnerLabel, syncingText string,
+	syncing func() bool,
+	syncedAt func() int64,
+	syncErr func() string,
+	onSync func(),
+) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+			if leading != nil {
+				leading()
+			}
+			components.SecondaryButton(buttonLabel, icons.Refresh, onSync).
+				Style(s.Height(30), s.Padding(0, 12)).
+				Disabled(syncing)
+			ui.Show(syncing, func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Spinner().Label(spinnerLabel)
+					ui.Text(syncingText).Style(theme.Callout)
 				})
 			})
-			ui.Show(func() bool { return st.FavoritesSyncErr.Get() != "" }, func() {
-				components.ErrorBanner(st.FavoritesSyncErr.Get, st.SyncFavorites)
+			ui.Show(func() bool {
+				return !syncing() && syncedAt() > 0 && syncErr() == ""
+			}, func() {
+				ui.Text("Synced with YouTube Music").Style(theme.Callout)
 			})
 		})
-	})
-}
-
-func recentSyncControls(st *state.Store) {
-	ui.Show(st.IsSignedIn, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-				components.SecondaryButton("Sync History", icons.Refresh, st.SyncHistory).
-					Style(s.Height(30), s.Padding(0, 12)).
-					Disabled(st.HistorySyncing.Get)
-				ui.Show(st.HistorySyncing.Get, func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-						ui.Spinner().Label("Syncing history")
-						ui.Text("Syncing YouTube Music history…").Style(theme.Callout)
-					})
-				})
-				ui.Show(func() bool {
-					return !st.HistorySyncing.Get() && st.HistorySyncedAt.Get() > 0 && st.HistorySyncErr.Get() == ""
-				}, func() {
-					ui.Text("Synced with YouTube Music").Style(theme.Callout)
-				})
-			})
-			ui.Show(func() bool { return st.HistorySyncErr.Get() != "" }, func() {
-				components.ErrorBanner(st.HistorySyncErr.Get, st.SyncHistory)
-			})
+		ui.Show(func() bool { return syncErr() != "" }, func() {
+			components.ErrorBanner(syncErr, onSync)
 		})
 	})
 }
 
 func librarySyncControls(st *state.Store) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-			components.SecondaryButton("Sync Library", icons.Refresh, st.SyncLibrary).
-				Style(s.Height(30), s.Padding(0, 12)).
-				Disabled(st.LibrarySyncing.Get)
-			ui.Show(st.LibrarySyncing.Get, func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Spinner().Label("Syncing library")
-					ui.Text("Syncing YouTube Music library…").Style(theme.Callout)
-				})
-			})
-			ui.Show(func() bool {
-				return !st.LibrarySyncing.Get() && st.LibrarySyncedAt.Get() > 0 && st.LibrarySyncErr.Get() == ""
-			}, func() {
-				ui.Text("Synced with YouTube Music").Style(theme.Callout)
-			})
-		})
-		ui.Show(func() bool { return st.LibrarySyncErr.Get() != "" }, func() {
-			components.ErrorBanner(st.LibrarySyncErr.Get, st.SyncLibrary)
-		})
-	})
+	syncControls(nil, "Sync Library", "Syncing library", "Syncing YouTube Music library…", st.LibrarySyncing.Get, st.LibrarySyncedAt.Get, st.LibrarySyncErr.Get, st.SyncLibrary)
 }
 
 func playlistsSyncControls(st *state.Store) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-			components.PrimaryButton("New Playlist", icons.Plus, st.OpenCreatePlaylistDialog).
-				Style(s.Height(30), s.Padding(0, 12))
-			components.SecondaryButton("Sync Playlists", icons.Refresh, st.SyncPlaylists).
-				Style(s.Height(30), s.Padding(0, 12)).
-				Disabled(st.PlaylistsSyncing.Get)
-			ui.Show(st.PlaylistsSyncing.Get, func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Spinner().Label("Syncing playlists")
-					ui.Text("Syncing playlists…").Style(theme.Callout)
-				})
-			})
-			ui.Show(func() bool {
-				return !st.PlaylistsSyncing.Get() && st.PlaylistsSyncedAt.Get() > 0 && st.PlaylistsSyncErr.Get() == ""
-			}, func() {
-				ui.Text("Synced with YouTube Music").Style(theme.Callout)
-			})
-		})
-		ui.Show(func() bool { return st.PlaylistsSyncErr.Get() != "" }, func() {
-			components.ErrorBanner(st.PlaylistsSyncErr.Get, st.SyncPlaylists)
-		})
-	})
+	syncControls(func() {
+		components.PrimaryButton("New Playlist", icons.Plus, st.OpenCreatePlaylistDialog).
+			Style(s.Height(30), s.Padding(0, 12))
+	}, "Sync Playlists", "Syncing playlists", "Syncing playlists…", st.PlaylistsSyncing.Get, st.PlaylistsSyncedAt.Get, st.PlaylistsSyncErr.Get, st.SyncPlaylists)
 }
 
 func librarySignInState(st *state.Store, icon *ui.SVG, title, subtitle string) {
@@ -180,25 +118,8 @@ func libraryTracks(
 	emptyIcon *ui.SVG,
 	emptyTitle, emptySub string,
 ) {
-	filterTracks := func(list []domain.Track, q string) []domain.Track {
-		q = strings.ToLower(strings.TrimSpace(q))
-		if q == "" {
-			return list
-		}
-		var out []domain.Track
-		for _, tr := range list {
-			hay := strings.ToLower(tr.Title + " " + domain.JoinArtists(tr.Artists))
-			if tr.Album != nil {
-				hay += " " + strings.ToLower(tr.Album.Name)
-			}
-			if strings.Contains(hay, q) {
-				out = append(out, tr)
-			}
-		}
-		return out
-	}
 	filtered := func() []domain.Track {
-		return filterTracks(source(), st.LibraryFilter.Get())
+		return components.FilterTracks(source(), st.LibraryFilter.Get())
 	}
 
 	ui.Show(
@@ -211,13 +132,13 @@ func libraryTracks(
 		func() {
 			ui.Row().Style(s.Gap(10), s.Align(s.Center)).Children(func() {
 				components.PrimaryButton("Play All", icons.Play, func() {
-					list := filterTracks(peekSource(), st.LibraryFilter.Peek())
+					list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 					if st.Player != nil && len(list) > 0 {
 						st.Player.PlayTracks(list, 0, false)
 					}
 				})
 				components.SecondaryButton("Shuffle", icons.Shuffle, func() {
-					list := filterTracks(peekSource(), st.LibraryFilter.Peek())
+					list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 					if st.Player != nil && len(list) > 0 {
 						st.Player.PlayTracks(list, 0, true)
 					}
@@ -232,7 +153,7 @@ func libraryTracks(
 					components.TrackRow(st, tr, components.TrackRowOptions{
 						ShowAlbum: true,
 						OnPlay: func() {
-							list := filterTracks(peekSource(), st.LibraryFilter.Peek())
+							list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 							idx := 0
 							for i, item := range list {
 								if item.ID == tr.ID {

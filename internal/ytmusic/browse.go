@@ -15,7 +15,9 @@ const homeExtraPages = 2
 
 // Home fetches the YouTube Music Home feed, following up to two continuation pages for richer content.
 func (c *Client) Home(ctx context.Context, params string) (domain.BrowseData, *pages.PageContinuation, error) {
-	page, err := pages.Home(ctx, c.it, params)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.Home(ctx, c.it, params)
+	})
 	if err != nil {
 		return domain.BrowseData{}, nil, err
 	}
@@ -43,7 +45,9 @@ func (c *Client) Home(ctx context.Context, params string) (domain.BrowseData, *p
 
 // Charts fetches YouTube Music Charts.
 func (c *Client) Charts(ctx context.Context, params string) (domain.BrowseData, *pages.PageContinuation, error) {
-	page, err := pages.Charts(ctx, c.it, params)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.Charts(ctx, c.it, params)
+	})
 	if err != nil {
 		return domain.BrowseData{}, nil, err
 	}
@@ -55,7 +59,9 @@ func (c *Client) Charts(ctx context.Context, params string) (domain.BrowseData, 
 
 // MoodsAndGenres fetches the Moods & Genres browse page.
 func (c *Client) MoodsAndGenres(ctx context.Context) (domain.BrowseData, *pages.PageContinuation, error) {
-	page, err := pages.MoodsAndGenres(ctx, c.it)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.MoodsAndGenres(ctx, c.it)
+	})
 	if err != nil {
 		return domain.BrowseData{}, nil, err
 	}
@@ -66,7 +72,9 @@ func (c *Client) MoodsAndGenres(ctx context.Context) (domain.BrowseData, *pages.
 
 // Browse fetches any generic YouTube Music browse page (mood detail, section "See All", etc.).
 func (c *Client) Browse(ctx context.Context, browseID, params, fallbackTitle string) (domain.BrowseData, *pages.PageContinuation, error) {
-	page, err := pages.GetBrowsePage(ctx, c.it, browseID, params, false)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.GetBrowsePage(ctx, c.it, browseID, params, false)
+	})
 	if err != nil {
 		return domain.BrowseData{}, nil, err
 	}
@@ -81,7 +89,9 @@ func (c *Client) Browse(ctx context.Context, browseID, params, fallbackTitle str
 
 // MoreBrowseSections fetches the next page of sections for a browse or Home continuation token.
 func (c *Client) MoreBrowseSections(ctx context.Context, cont pages.PageContinuation) ([]domain.Section, *pages.PageContinuation, error) {
-	page, err := pages.MoreSections(ctx, c.it, cont, false)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.MoreSections(ctx, c.it, cont, false)
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -116,7 +126,9 @@ func MergeUniqueSections(existing, incoming []domain.Section) []domain.Section {
 
 // Album fetches full album metadata and tracklist.
 func (c *Client) Album(ctx context.Context, browseID string) (*domain.AlbumDetail, error) {
-	page, err := pages.GetAlbumPage(ctx, c.it, browseID)
+	page, err := doWithSessionRetry(ctx, c, func() (*pages.AlbumPage, error) {
+		return pages.GetAlbumPage(ctx, c.it, browseID)
+	})
 	if err != nil || page == nil {
 		return nil, err
 	}
@@ -161,7 +173,9 @@ func mapAlbumPage(page *pages.AlbumPage) *domain.AlbumDetail {
 
 // Artist fetches an artist profile page with top songs, albums, and related sections.
 func (c *Client) Artist(ctx context.Context, browseID string) (*domain.ArtistDetail, error) {
-	page, err := pages.GetArtistPage(ctx, c.it, browseID)
+	page, err := doWithSessionRetry(ctx, c, func() (*pages.ArtistPage, error) {
+		return pages.GetArtistPage(ctx, c.it, browseID)
+	})
 	if err != nil || page == nil {
 		return nil, err
 	}
@@ -178,7 +192,9 @@ func (c *Client) Artist(ctx context.Context, browseID string) (*domain.ArtistDet
 // Playlist fetches a playlist page and its tracks (authenticated when signed in).
 func (c *Client) Playlist(ctx context.Context, playlistID string) (*domain.PlaylistDetail, error) {
 	setLogin := c.IsAuthenticated()
-	page, err := pages.GetPlaylistPage(ctx, c.it, playlistID, setLogin)
+	page, err := doWithSessionRetry(ctx, c, func() (*pages.PlaylistPage, error) {
+		return pages.GetPlaylistPage(ctx, c.it, playlistID, setLogin)
+	})
 	if err != nil || page == nil {
 		return nil, err
 	}
@@ -238,7 +254,9 @@ func (c *Client) Playlist(ctx context.Context, playlistID string) (*domain.Playl
 
 // Podcast fetches a podcast show page and its episodes.
 func (c *Client) Podcast(ctx context.Context, browseID string) (*domain.PodcastDetail, error) {
-	page, err := pages.GetPodcastPage(ctx, c.it, browseID, false)
+	page, err := doWithSessionRetry(ctx, c, func() (*pages.PodcastPage, error) {
+		return pages.GetPodcastPage(ctx, c.it, browseID, false)
+	})
 	if err != nil || page == nil {
 		return nil, err
 	}

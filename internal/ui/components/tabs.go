@@ -73,7 +73,7 @@ func Tabs(selected *ui.Signal[int], opts TabsOptions, labels ...string) ui.Eleme
 			item.Style(itemAttrs...)
 
 			item.Draw(func(p *ui.Painter, r ui.Rect) {
-				if selected.Peek() != idx && p.Hovered() {
+				if selected.Peek() != idx && theme.PainterHovered(p) {
 					squircleglass.PaintSurface(p, r, squircleglass.Surface{
 						CornerRadius: 13,
 						Fill:         theme.ControlHover,

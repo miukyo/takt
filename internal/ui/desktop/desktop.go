@@ -9,6 +9,40 @@ import (
 	"takt/internal/ui/theme"
 )
 
+func contentTopPad(c *ui.Context) float32 {
+	return theme.ContentTopPad + c.SafeArea().Get().Top
+}
+
+func contentBottomPad(c *ui.Context) float32 {
+	return theme.ContentBottomPad + c.SafeArea().Get().Bottom
+}
+
+func renderMainStage(st *state.Store) {
+	ui.DynamicOn(
+		func() domain.Route { return st.Route.Get() },
+		func(r domain.Route) {
+			switch r.Kind {
+			case domain.RouteHome, domain.RouteCharts, domain.RouteMoods, domain.RouteBrowse:
+				Browse(st, r)
+			case domain.RouteSearch:
+				Search(st)
+			case domain.RouteLibrary:
+				Library(st, domain.RouteFavorites)
+			case domain.RouteFavorites, domain.RouteRecent,
+				domain.RouteLibraryAlbums, domain.RouteLibraryArtists,
+				domain.RouteLibrarySongs, domain.RouteLibraryPlaylists:
+				Library(st, r.Kind)
+			case domain.RouteAlbum, domain.RouteArtist, domain.RoutePlaylist, domain.RoutePodcast:
+				Detail(st, r)
+			case domain.RouteSpotify, domain.RouteSpotifyPlaylist:
+				Spotify(st, r)
+			case domain.RouteSettings:
+				Settings(st)
+			}
+		},
+	)
+}
+
 // View renders the desktop workspace shell: collapsible sidebar, main stage with
 // floating glass TopBar, collapsible right Inspector, floating bottom PlayerBar,
 // FullView overlay, desktop keyboard shortcuts, and desktop ToastViewport.
@@ -66,29 +100,7 @@ func View(st *state.Store) {
 				s.Overflow(s.Clip),
 				s.Background(s.Palette.Background),
 			).Children(func() {
-				ui.DynamicOn(
-					func() domain.Route { return st.Route.Get() },
-					func(r domain.Route) {
-						switch r.Kind {
-						case domain.RouteHome, domain.RouteCharts, domain.RouteMoods, domain.RouteBrowse:
-							Browse(st, r)
-						case domain.RouteSearch:
-							Search(st)
-						case domain.RouteLibrary:
-							Library(st, domain.RouteFavorites)
-						case domain.RouteFavorites, domain.RouteRecent,
-							domain.RouteLibraryAlbums, domain.RouteLibraryArtists,
-							domain.RouteLibrarySongs, domain.RouteLibraryPlaylists:
-							Library(st, r.Kind)
-						case domain.RouteAlbum, domain.RouteArtist, domain.RoutePlaylist, domain.RoutePodcast:
-							Detail(st, r)
-						case domain.RouteSpotify, domain.RouteSpotifyPlaylist:
-							Spotify(st, r)
-						case domain.RouteSettings:
-							Settings(st)
-						}
-					},
-				)
+				renderMainStage(st)
 				TopBar(st)
 			})
 

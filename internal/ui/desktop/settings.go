@@ -3,7 +3,6 @@ package desktop
 import (
 	"fmt"
 	// "os"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -24,19 +23,25 @@ import (
 
 // Settings renders the dedicated, categorized whole-app Settings page.
 func Settings(st *state.Store) {
+	c := ui.Current()
 	ui.Watch(st.SettingsCategory.Get, func(cat, _ int) {
-		if cat == 2 && !st.BrowserScanned.Peek() {
-			st.ScanBrowsers()
-		} else if cat == 3 {
+		if cat == 3 {
 			st.RefreshCacheSizes()
 		}
+	})
+
+	narrowTabs := ui.NewMemo(func() bool {
+		w := c.Size().Get().Width
+		return w > 0 && w < 760
 	})
 
 	ui.ScrollView().
 		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion).
 		Children(func() {
 			ui.Column().Style(
-				s.Padding(theme.ContentTopPad, theme.ContentInsetX, theme.ContentBottomPad, theme.ContentInsetX),
+				s.Dynamic(func() s.Attr {
+					return s.Padding(contentTopPad(c), theme.ContentInsetX, contentBottomPad(c), theme.ContentInsetX)
+				}),
 				s.Width(s.Fill),
 				s.MaxWidth(760),
 				s.Gap(20),
@@ -46,10 +51,21 @@ func Settings(st *state.Store) {
 					ui.Text("Appearance, playback, lyrics, connected services, and local cache.").Style(theme.Callout)
 				})
 
-				components.Tabs(st.SettingsCategory, components.TabsOptions{
-					Label:       "Settings Categories",
-					FillEqually: true,
-				}, "General", "Playback & Lyrics", "Integrations", "Storage & Cache", "Equalizer")
+				ui.DynamicOn(narrowTabs.Get, func(narrow bool) {
+					if narrow {
+						theme.ApplyScrollbars(ui.Row().Style(s.Overflow(s.ScrollX), s.Width(s.Fill))).Children(func() {
+							components.Tabs(st.SettingsCategory, components.TabsOptions{
+								Label:       "Settings Categories",
+								FillEqually: false,
+							}, "General", "Playback & Lyrics", "Integrations", "Storage & Cache", "Equalizer")
+						})
+						return
+					}
+					components.Tabs(st.SettingsCategory, components.TabsOptions{
+						Label:       "Settings Categories",
+						FillEqually: true,
+					}, "General", "Playback & Lyrics", "Integrations", "Storage & Cache", "Equalizer")
+				})
 
 				ui.DynamicOn(st.SettingsCategory.Get, func(cat int) {
 					switch cat {
@@ -130,7 +146,7 @@ func renderGeneralSettings(st *state.Store) {
 					st.SetAppearance("system")
 				}
 			})
-			settingsRow("Theme", "Follow system appearance or choose a fixed light or dark look.", func() {
+			settingsRow("Theme", "", func() {
 				components.Tabs(appSel, components.TabsOptions{Label: "Theme"}, "System", "Light", "Dark")
 			})
 		})
@@ -143,7 +159,7 @@ func renderGeneralSettings(st *state.Store) {
 					st.SidebarCollapsed.Set(wantCollapsed)
 				}
 			})
-			settingsRow("Show Sidebar", "Display navigation sections and synced playlists on the left.", func() {
+			settingsRow("Show Sidebar", "", func() {
 				ui.Switch(showSidebar, "").Label("Show Sidebar")
 			})
 		})
@@ -184,13 +200,7 @@ func renderGeneralSettings(st *state.Store) {
 			}
 		})
 
-		// cfgDir := ""
-		// if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		// 	cfgDir = filepath.Join(dir, "takt")
-		// }
 		settingsCard("About Takt", func() {
-			settingsRow("Takt", "Native Go desktop YouTube Music client built with MyGo.", nil)
-			settingsDivider()
 			version := mygo.App.Version()
 			if version == "" {
 				version = "Development"
@@ -199,10 +209,6 @@ func renderGeneralSettings(st *state.Store) {
 				components.SecondaryButton("Check for Updates", icons.Refresh, updater.CheckForUpdates).
 					Style(s.Height(30), s.Padding(0, 12))
 			})
-			// if cfgDir != "" {
-			// 	settingsDivider()
-			// 	settingsRow("Config Folder", cfgDir, nil)
-			// }
 		})
 	})
 }
@@ -221,7 +227,7 @@ func renderEqualizerSettings(st *state.Store) {
 func renderPlaybackLyricsSettings(st *state.Store) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
 		settingsCard("Playback", func() {
-			settingsRow("Volume", "Adjust output loudness for active playback.", func() {
+			settingsRow("Volume", "", func() {
 				ui.Row().Style(s.Width(220), s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
 					ui.ButtonBase().
 						Style(
@@ -277,7 +283,7 @@ func renderPlaybackLyricsSettings(st *state.Store) {
 					st.Player.ToggleShuffle()
 				}
 			})
-			settingsRow("Shuffle", "Reorder upcoming queue tracks randomly while preserving history.", func() {
+			settingsRow("Shuffle", "", func() {
 				ui.Switch(shufSig, "").Label("Settings Shuffle")
 			})
 
@@ -309,7 +315,7 @@ func renderPlaybackLyricsSettings(st *state.Store) {
 					st.Player.CycleRepeat()
 				}
 			})
-			settingsRow("Repeat Mode", "Choose whether playback stops, loops the queue, or repeats one song.", func() {
+			settingsRow("Repeat Mode", "", func() {
 				components.Tabs(repSel, components.TabsOptions{Label: "Repeat Mode"}, "Off", "All", "One")
 			})
 		})
@@ -319,7 +325,7 @@ func renderPlaybackLyricsSettings(st *state.Store) {
 			ui.Watch(blurSig.Get, func(on, _ bool) {
 				st.SetLyricsBlur(on)
 			})
-			settingsRow("Blur unfocused lyrics", "Apply a soft defocus to surrounding lines during synced playback.", func() {
+			settingsRow("Blur unfocused lyrics", "", func() {
 				ui.Switch(blurSig, "").Label("Blur unfocused lyrics")
 			})
 
@@ -329,19 +335,15 @@ func renderPlaybackLyricsSettings(st *state.Store) {
 			ui.Watch(trSig.Get, func(on, _ bool) {
 				st.SetLyricsShowTranslations(on)
 			})
-			settingsRow("Show translations & romanization", "Display alternate lines beneath lyrics when providers supply them.", func() {
+			settingsRow("Show translations & romanization", "", func() {
 				ui.Switch(trSig, "").Label("Show translations & romanization")
 			})
-
-			settingsDivider()
-
-			settingsRow("Full View Backdrop", "Uses a static heavily blurred cover image for lightweight performance.", nil)
 		})
 
 		settingsCard("Lyrics Provider Order", func() {
 			settingsRow(
 				"Priority",
-				"Providers higher in the list are preferred when multiple sources match a track.",
+				"",
 				func() {
 					components.SecondaryButton("Reset Order", icons.Refresh, st.ResetLyricsProviderOrder).
 						Style(s.Height(30), s.Padding(0, 12)).
@@ -389,12 +391,7 @@ func renderPlaybackLyricsSettings(st *state.Store) {
 								ui.Text(fmt.Sprintf("%d", idx+1)).Style(theme.Caption, s.FontWeight(s.Semibold))
 							})
 
-							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-								ui.Text(info.Name).Style(theme.CardTitle, s.SingleLine(true))
-								if info.Description != "" {
-									ui.Text(info.Description).Style(theme.Caption, s.SingleLine(true))
-								}
-							})
+							ui.Text(info.Name).Style(theme.CardTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 
 							ui.Row().Style(s.Align(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
 								moveBtn := func(ic *ui.SVG, label, tip string, disabled bool, delta int) {
@@ -453,29 +450,30 @@ func renderIntegrationsSettings(st *state.Store) {
 							sub = strings.TrimSpace(acct.Email)
 						}
 						if sub == "" {
-							sub = "Signed in · Saved securely"
+							sub = "Signed in"
 						}
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 							components.Avatar(st.Art, acct.AvatarURL, 42)
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 								ui.Text(acct.Name).Style(theme.Headline, s.SingleLine(true))
-								ui.Text(sub).Style(theme.Caption, s.SingleLine(true))
+								ui.Text(func() string {
+									if n := len(st.Accounts.Get()); n > 1 {
+										return fmt.Sprintf("%s · %d accounts", sub, n)
+									}
+									return sub
+								}).Style(theme.Caption, s.SingleLine(true))
 							})
 							components.SecondaryButton("Manage Account", icons.User, st.OpenAuthDialog).
 								Style(s.Height(32), s.Padding(0, 12))
 						})
 					} else {
-						settingsRow("Not signed in", "Connect your Google account for synced playlists, Liked Music, and history.", func() {
+						settingsRow("Not signed in", "Sync library and playlists.", func() {
 							components.PrimaryButton("Sign In", icons.LogIn, st.OpenAuthDialog).
 								Style(s.Height(32), s.Padding(0, 14))
 						})
 					}
 				},
 			)
-			settingsDivider()
-			settingsRow("Close browser processes before importing", "Automatically terminate background browser instances holding locked cookie DBs.", func() {
-				ui.Switch(st.CloseBrowserOnImport, "").Label("Close browser processes before importing")
-			})
 		})
 
 		// Discord Rich Presence card (hardcoded App ID, instant-apply).
@@ -492,18 +490,18 @@ func renderIntegrationsSettings(st *state.Store) {
 					ui.Text("Discord Rich Presence").Style(theme.CardTitle)
 					ui.Text(func() string {
 						if !st.DiscordEnabled.Get() {
-							return "Disabled · uses local Discord Desktop IPC."
+							return "Disabled"
 						}
 						if errMsg := st.DiscordLastErr.Get(); errMsg != "" {
 							if st.DiscordConnected.Get() {
 								return "Connected · " + errMsg
 							}
-							return "Waiting for Discord Desktop · " + errMsg
+							return "Waiting · " + errMsg
 						}
 						if st.DiscordConnected.Get() {
-							return "Connected to Discord Desktop."
+							return "Connected"
 						}
-						return "Enabled · connecting to Discord Desktop…"
+						return "Connecting…"
 					}).Style(theme.Caption)
 				})
 				ui.Switch(discordOn, "").Label("Enable Discord Rich Presence")
@@ -532,7 +530,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					st.SaveDiscordSettings()
 				}
 			})
-			settingsRow("Activity Type", "Choose how Takt appears in your Discord status.", func() {
+			settingsRow("Activity Type", "", func() {
 				components.Tabs(actSel, components.TabsOptions{Label: "Discord Activity Type"}, "Listening", "Playing", "Watching")
 			})
 
@@ -553,7 +551,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					st.SaveDiscordSettings()
 				}
 			})
-			settingsRow("Status Shows", "Primary line shown in Discord member lists.", func() {
+			settingsRow("Status Shows", "", func() {
 				components.Tabs(dispSel, components.TabsOptions{Label: "Discord Status Display"}, "Track Title", "Artist")
 			})
 
@@ -566,7 +564,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					st.SaveDiscordSettings()
 				}
 			})
-			settingsRow("Show presence while paused", "Keep the current song visible after pausing playback.", func() {
+			settingsRow("Show presence while paused", "", func() {
 				ui.Switch(pausedSig, "").Label("Show presence while paused")
 			})
 
@@ -579,7 +577,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					st.SaveDiscordSettings()
 				}
 			})
-			settingsRow("Show \"Listen on YT Music\" button", "Include a clickable link button on your Rich Presence card.", func() {
+			settingsRow("Show \"Listen on YT Music\" button", "", func() {
 				ui.Switch(btnSig, "").Label("Show Listen button")
 			})
 		})
@@ -600,14 +598,14 @@ func renderIntegrationsSettings(st *state.Store) {
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 							ui.Text("FLAC via Monochrome").Style(theme.Headline, s.SingleLine(true))
-							ui.Text("Thanks to Monochrome (monochrome.st) for lossless audio. YouTube Music is used automatically if FLAC is unavailable or rejected.").Style(theme.Caption)
+							ui.Text("monochrome.st").Style(theme.Caption)
 						})
 						components.PrimaryButton("Disconnect", icons.LogOut, st.DisconnectLossless).
 							Style(s.Height(30), s.Padding(0, 12))
 					})
 				},
 				func() {
-					settingsRow("Not connected", "Connect once with a browser check to enable lossless FLAC playback via Monochrome (monochrome.st). YouTube Music remains the fallback.", func() {
+					settingsRow("Not connected", "FLAC via Monochrome", func() {
 						components.PrimaryButton("Connect", icons.LogIn, st.ConnectLossless).
 							Disabled(st.IntegrationsBusy.Get).
 							Style(s.Height(32), s.Padding(0, 14))
@@ -642,7 +640,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					st.SetLosslessMode(domain.LosslessModeManual)
 				}
 			})
-			settingsRow("Lossless playback", "Manual plays YouTube Music by default and lets you upgrade available tracks to FLAC.", func() {
+			settingsRow("Lossless playback", "", func() {
 				components.Tabs(modeSel, components.TabsOptions{Label: "Lossless Playback Mode"}, "Disable", "Manual", "Enable")
 			})
 			ui.Show(func() bool { return st.LosslessStatus.Get() != "" }, func() {
@@ -666,15 +664,12 @@ func renderIntegrationsSettings(st *state.Store) {
 							}).Children(func() {
 							ui.Icon(assets.SpotifyIcon).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink))
 						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-							ui.Text(func() string {
-								if name := st.SpotifyDisplayName.Get(); name != "" {
-									return "Spotify · " + name
-								}
-								return "Spotify Connected"
-							}).Style(theme.Headline, s.SingleLine(true))
-							ui.Text("Library playlists and Liked Songs are ready to browse and import.").Style(theme.Caption)
-						})
+						ui.Text(func() string {
+							if name := st.SpotifyDisplayName.Get(); name != "" {
+								return "Spotify · " + name
+							}
+							return "Spotify Connected"
+						}).Style(theme.Headline, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 						components.SecondaryButton("Open", icons.ExternalLink, func() {
 							st.Navigate(domain.Route{Kind: domain.RouteSpotify, Title: "Spotify"})
 						}).Style(s.Height(30), s.Padding(0, 12))
@@ -686,7 +681,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					})
 				},
 				func() {
-					settingsRow("Sign in with WebView", "Opens a private Spotify sign-in window and saves sp_dc encrypted locally.", func() {
+					settingsRow("Sign in with Spotify", "", func() {
 						components.PrimaryButton("Connect", icons.LogIn, st.ConnectSpotifyWebView).
 							Disabled(st.IntegrationsBusy.Get)
 					})
@@ -694,7 +689,7 @@ func renderIntegrationsSettings(st *state.Store) {
 					settingsDivider()
 
 					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						ui.Text("Or import sp_dc cookie manually").Style(theme.Caption)
+						ui.Text("Manual sp_dc cookie").Style(theme.Caption)
 						ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 							components.InputBox(st.SpotifySpDcInput, components.InputOptions{
 								Placeholder: "Paste sp_dc cookie value…",
@@ -705,52 +700,6 @@ func renderIntegrationsSettings(st *state.Store) {
 							}).Style(s.Width(0), s.Grow(1), s.MinWidth(0))
 							components.SecondaryButton("Save", icons.Check, st.SaveManualSpotifyCookie).
 								Disabled(st.IntegrationsBusy.Get)
-						})
-					})
-
-					settingsDivider()
-
-					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.Text("Import from Desktop Browser").Style(theme.Caption, s.Grow(1))
-							components.SecondaryButton("Rescan", icons.Refresh, st.ScanBrowsers).
-								Style(s.Height(26), s.Padding(0, 10)).
-								Disabled(st.BrowserScanning.Get)
-						})
-						ui.Show(func() bool { return len(st.BrowserProfiles.Get()) > 0 }, func() {
-							ui.Column().Style(s.Width(s.Fill), s.MaxHeight(140), s.Overflow(s.Scroll), s.Gap(4)).Children(func() {
-								ui.For(st.BrowserProfiles.Get, func(p domain.BrowserProfile) string { return p.ID }, func(p domain.BrowserProfile) {
-									sub := p.Profile
-									if sub == "" && p.FilePath != "" {
-										sub = filepath.Base(filepath.Dir(p.FilePath))
-									}
-									ui.ButtonBase().
-										Style(
-											s.Width(s.Fill),
-											s.Padding(7, 10),
-											s.Gap(8),
-											s.Align(s.Center),
-											s.Cursor(s.CursorPointer),
-										).
-										Material(squircleglass.Surface{
-											CornerRadius: 12,
-											Fill:         s.LightDark(s.RGBA(0, 0, 0, 0.03), s.RGBA(255, 255, 255, 0.04)),
-											HoverFill:    s.Palette.SurfaceHover,
-											PressedFill:  s.Palette.SurfacePressed,
-											Border:       s.Transparent,
-											BottomGlow:   0,
-										}).
-										Label("Spotify " + p.Label).
-										OnClick(func() { st.ImportSpotifyBrowserCookies(p) }).
-										Children(func() {
-											ui.Icon(icons.Cookie).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
-											ui.Text(p.Label).Style(theme.CardTitle, s.Grow(1), s.SingleLine(true))
-											if sub != "" {
-												ui.Text(sub).Style(theme.Caption, s.SingleLine(true))
-											}
-										})
-								})
-							})
 						})
 					})
 				},
@@ -789,21 +738,15 @@ func renderIntegrationsSettings(st *state.Store) {
 				ui.Text(st.IntegrationsErr.Get).Style(theme.Callout, s.TextColor(s.Palette.Text))
 			})
 		})
-
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Padding(0, 4)).Children(func() {
-			ui.Icon(icons.ShieldCheck).Style(s.Width(13), s.Height(13), s.TextColor(s.Palette.Success), s.NoShrink(true))
-			ui.Text("All saved cookies and credentials are encrypted with AES-256-GCM via your OS credential store.").
-				Style(theme.Caption, s.Grow(1), s.MinWidth(0))
-		})
 	})
 }
 
 func renderStorageCacheSettings(st *state.Store) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(20)).Children(func() {
 		settingsCard("Disk Caches", func() {
-			settingsRow("Artwork Cache", "Downloaded album covers stored locally for fast browsing.", func() {
+			settingsRow("Artwork Cache", "", func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
-					ui.Text(func() string { return formatBytes(st.ArtworkCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
+					ui.Text(func() string { return domain.FormatBytes(st.ArtworkCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
 					components.SecondaryButton("Clear", icons.Trash, st.ClearArtworkCache).
 						Style(s.Height(30), s.Padding(0, 12))
 				})
@@ -811,10 +754,20 @@ func renderStorageCacheSettings(st *state.Store) {
 
 			settingsDivider()
 
-			settingsRow("Lyrics Cache", "Cached synced and plain lyrics across all providers.", func() {
+			settingsRow("Lyrics Cache", "", func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
-					ui.Text(func() string { return formatBytes(st.LyricsCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
+					ui.Text(func() string { return domain.FormatBytes(st.LyricsCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
 					components.SecondaryButton("Clear", icons.Trash, st.ClearLyricsCache).
+						Style(s.Height(30), s.Padding(0, 12))
+				})
+			})
+
+			settingsDivider()
+
+			settingsRow("Page Cache", "", func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
+					ui.Text(func() string { return domain.FormatBytes(st.PageCacheBytes.Get()) }).Style(theme.Callout, s.NoWrap(true))
+					components.SecondaryButton("Clear", icons.Trash, st.ClearPageCache).
 						Style(s.Height(30), s.Padding(0, 12))
 				})
 			})
@@ -828,7 +781,7 @@ func renderStorageCacheSettings(st *state.Store) {
 		})
 
 		settingsCard("Search History", func() {
-			settingsRow("Recent Searches", "Local autocomplete queries saved on this device.", func() {
+			settingsRow("Recent Searches", "", func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(10), s.NoShrink(true)).Children(func() {
 					ui.Text(func() string { return fmt.Sprintf("%d saved", len(st.RecentSearches.Get())) }).Style(theme.Callout, s.NoWrap(true))
 					components.SecondaryButton("Clear", icons.Trash, st.ClearRecentSearches).
@@ -839,22 +792,4 @@ func renderStorageCacheSettings(st *state.Store) {
 		})
 
 	})
-}
-
-func formatBytes(b int64) string {
-	const (
-		kb = 1024
-		mb = 1024 * kb
-		gb = 1024 * mb
-	)
-	switch {
-	case b >= gb:
-		return fmt.Sprintf("%.2f GB", float64(b)/float64(gb))
-	case b >= mb:
-		return fmt.Sprintf("%.1f MB", float64(b)/float64(mb))
-	case b >= kb:
-		return fmt.Sprintf("%.0f KB", float64(b)/float64(kb))
-	default:
-		return fmt.Sprintf("%d B", b)
-	}
 }

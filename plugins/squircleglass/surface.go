@@ -2,12 +2,17 @@ package squircleglass
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/shader"
 )
+
+// DisableHover suppresses hover visuals across Glass and Surface materials.
+// Enabled by default on Android where touch interaction should not trigger hover states.
+var DisableHover = runtime.GOOS == "android"
 
 // Surface is a fast, non-backdrop squircle ui.Material for inputs, tabs, buttons,
 // cards, banners, and chips. It shares the same continuous squircle SDF, bottom
@@ -58,6 +63,9 @@ func squircleSDF(pos vec2, sz vec2, r float, expn float) float {
 	t := clamp(cr/max(minHalf, 1.0), 0.0, 1.0)
 	ss := t * t * (3.0 - 2.0*t)
 	e := expn + (2.2-expn)*ss*ss
+	if r > minHalf {
+		e = 2.0
+	}
 	p := abs(pos - half) - (half - vec2(cr))
 	if cr > 0.5 && p.x > 0.0 && p.y > 0.0 {
 		nx := max(p.x/cr, 0.0001)
@@ -177,7 +185,6 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 	if r <= 0 {
 		r = 16
 	}
-	r = min(r, min(box.W, box.H)*0.5)
 
 	expn := s.Exponent
 	if expn < 2 {
@@ -186,7 +193,7 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 
 	focused := s.Focused != nil && s.Focused()
 	disabled := p.Disabled()
-	hovered := !disabled && s.HoverFill.A > 0 && p.Hovered()
+	hovered := !DisableHover && !disabled && s.HoverFill.A > 0 && p.Hovered()
 	pressed := !disabled && s.PressedFill.A > 0 && p.Pressed()
 
 	fill := s.Fill

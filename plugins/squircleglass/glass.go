@@ -37,7 +37,7 @@ type Glass struct {
 var (
 	glassShader = shader.MustCompile(`package main
 
-var Radius float
+var Radii vec4
 var Exp float
 var FrostColor vec4
 var TintColor vec4
@@ -50,14 +50,26 @@ var BorderWidth float
 var TopSheen float
 var Saturation float
 
-func squircleSDF(pos vec2, sz vec2, r float, expn float) float {
+func squircleSDF(pos vec2, sz vec2, radii vec4, expn float) float {
 	half := sz * 0.5
+	q := pos - half
+	r := radii.w
+	if q.x < 0.0 && q.y < 0.0 {
+		r = radii.x
+	} else if q.x >= 0.0 && q.y < 0.0 {
+		r = radii.y
+	} else if q.x >= 0.0 && q.y >= 0.0 {
+		r = radii.z
+	}
 	minHalf := min(half.x, half.y)
 	cr := clamp(r, 0.0, minHalf)
 	t := clamp(cr/max(minHalf, 1.0), 0.0, 1.0)
 	ss := t * t * (3.0 - 2.0*t)
 	e := expn + (2.2-expn)*ss*ss
-	p := abs(pos - half) - (half - vec2(cr))
+	if r > minHalf {
+		e = 2.0
+	}
+	p := abs(q) - (half - vec2(cr))
 	if cr > 0.5 && p.x > 0.0 && p.y > 0.0 {
 		nx := max(p.x/cr, 0.0001)
 		ny := max(p.y/cr, 0.0001)
@@ -73,7 +85,7 @@ func squircleSDF(pos vec2, sz vec2, r float, expn float) float {
 
 func Fragment(dst vec4, pos vec2) vec4 {
 	sz := rectSize()
-	d := squircleSDF(pos, sz, Radius, Exp)
+	d := squircleSDF(pos, sz, Radii, Exp)
 	px := 1.0 / max(pixelScale(), 1.0)
 	cov := clamp(0.5-d/px, 0.0, 1.0)
 	if cov <= 0.001 {
@@ -128,7 +140,7 @@ func Fragment(dst vec4, pos vec2) vec4 {
 }
 `)
 
-	guRadius       = glassShader.Uniform("Radius")
+	guRadii        = glassShader.Uniform("Radii")
 	guExp          = glassShader.Uniform("Exp")
 	guFrostColor   = glassShader.Uniform("FrostColor")
 	guTintColor    = glassShader.Uniform("TintColor")
@@ -194,7 +206,7 @@ type interactiveGlass struct {
 
 func (g *interactiveGlass) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 	ht, pt := float32(0), float32(0)
-	if p.Hovered() {
+	if !DisableHover && p.Hovered() {
 		ht = 1
 	}
 	if p.Pressed() {
@@ -219,7 +231,8 @@ func (g Glass) paint(p *ui.Painter, box ui.Rect, radii [4]float32, hover, press 
 	if box.W <= 0 || box.H <= 0 {
 		return
 	}
-	r := g.resolveRadius(box, radii)
+	rr := g.resolveRadii(box, radii)
+	maxR := max(rr[0], rr[1], rr[2], rr[3])
 	expn := g.Exponent
 	if expn < 2 {
 		expn = DefaultExponent
@@ -230,15 +243,23 @@ func (g Glass) paint(p *ui.Painter, box ui.Rect, radii [4]float32, hover, press 
 
 	// Floating ambient elevation shadow behind the glass pane (single pass for speed).
 	if !g.Flat {
-		if dark {
-			p.Shadow(box, r, 0, 8, 22, 0, style.RGBA(0, 0, 0, 0.40))
+		shadowRadius := min(maxR, min(box.W, box.H)*0.5)
+		bottomSheet := rr[2] == 0 && rr[3] == 0 && (rr[0] > 0 || rr[1] > 0)
+		if bottomSheet {
+			col := style.RGBA(0, 0, 0, 0.14)
+			if dark {
+				col = style.RGBA(0, 0, 0, 0.36)
+			}
+			p.Shadow(box, shadowRadius, 0, -6, 24, 0, col)
+		} else if dark {
+			p.Shadow(box, shadowRadius, 0, 8, 22, 0, style.RGBA(0, 0, 0, 0.40))
 		} else {
-			p.Shadow(box, r, 0, 8, 20, 0, style.RGBA(0, 0, 0, 0.12))
+			p.Shadow(box, shadowRadius, 0, 8, 20, 0, style.RGBA(0, 0, 0, 0.12))
 		}
 	}
 
 	if prefs.ReduceTransparency {
-		paintGlassOpaque(p, box, r, expn, g)
+		paintGlassOpaque(p, box, rr, expn, g)
 		return
 	}
 
@@ -275,7 +296,7 @@ func (g Glass) paint(p *ui.Painter, box ui.Rect, radii [4]float32, hover, press 
 	}
 
 	if dark {
-		frost = style.RGBA(26, 26, 33, 0.70)
+		frost = style.RGBA(10, 10, 12, 0.72)
 		border = style.RGBA(255, 255, 255, min(0.14*borderScale, 0.60))
 		outerRim = style.Transparent
 		glowColor = style.RGBA(255, 255, 255, 1.0)
@@ -302,7 +323,7 @@ func (g Glass) paint(p *ui.Painter, box ui.Rect, radii [4]float32, hover, press 
 	vals := glassValuesPool.Get().(*shader.Values)
 	defer glassValuesPool.Put(vals)
 	vals.
-		Float(guRadius, r).
+		Vec4(guRadii, rr[0], rr[1], rr[2], rr[3]).
 		Float(guExp, expn).
 		Color(guFrostColor, frost).
 		Color(guTintColor, tint).
@@ -322,24 +343,34 @@ func (g Glass) paint(p *ui.Painter, box ui.Rect, radii [4]float32, hover, press 
 	})
 }
 
-func (g Glass) resolveRadius(box ui.Rect, radii [4]float32) float32 {
-	r := g.CornerRadius
-	if r <= 0 {
-		r = max(radii[0], radii[1], radii[2], radii[3])
+func (g Glass) resolveRadii(box ui.Rect, radii [4]float32) [4]float32 {
+	if g.CornerRadius > 0 {
+		return [4]float32{g.CornerRadius, g.CornerRadius, g.CornerRadius, g.CornerRadius}
 	}
-	if r <= 0 {
-		r = 32
+	if radii[0] > 0 || radii[1] > 0 || radii[2] > 0 || radii[3] > 0 {
+		return radii
 	}
-	return min(r, min(box.W, box.H)*0.5)
+	return [4]float32{32, 32, 32, 32}
 }
 
-func paintGlassOpaque(p *ui.Painter, box ui.Rect, r, expn float32, g Glass) {
+func opaqueOver(fg, bg style.Color) style.Color {
+	if fg.A == 255 {
+		return fg
+	}
+	bg.A = 255
+	if fg.A == 0 {
+		return bg
+	}
+	return bg.Mix(style.RGB(fg.R, fg.G, fg.B), float32(fg.A)/255)
+}
+
+func paintGlassOpaque(p *ui.Painter, box ui.Rect, rr [4]float32, expn float32, g Glass) {
 	t := p.Theme()
-	c := t.Surface
+	c := opaqueOver(t.Surface, t.Background)
 	if g.Tint.A > 0 {
 		c = c.Mix(t.Resolve(g.Tint), float32(g.Tint.A)/255*0.85)
 	}
-	path := SquirclePathExponent(box, r, expn)
+	path := SquirclePathCorners(box, rr, expn)
 	p.FillPath(path, c)
 
 	if g.BottomGlow >= 0 {
@@ -364,7 +395,13 @@ func paintGlassOpaque(p *ui.Painter, box ui.Rect, r, expn float32, g Glass) {
 		bc = t.Text.Alpha(0.5)
 		bw = 1.5
 	}
-	p.StrokePath(SquirclePathExponent(InsetRect(box, bw*0.5), max(r-bw*0.5, 0), expn), bw, bc)
+	var insetRadii [4]float32
+	for i := range 4 {
+		if rr[i] > 0 {
+			insetRadii[i] = max(rr[i]-bw*0.5, 0)
+		}
+	}
+	p.StrokePath(SquirclePathCorners(InsetRect(box, bw*0.5), insetRadii, expn), bw, bc)
 }
 
 // Paint renders a squircle glass pane inside r during custom Draw callbacks.

@@ -102,7 +102,7 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 
 	row.Draw(func(p *ui.Painter, r ui.Rect) {
 		active := ui.Untrack(isActive)
-		hovered := p.Hovered()
+		hovered := theme.PainterHovered(p)
 		pressed := p.Pressed()
 		if active {
 			squircleglass.PaintSurface(p, r, squircleglass.Surface{
@@ -200,7 +200,7 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 		}
 
 		// Favorite toggle (squircle surface material).
-		ui.ButtonBase().
+		favBtn := ui.ButtonBase().
 			Style(
 				iconBtnStyle,
 				theme.IconBtnMotion,
@@ -212,14 +212,14 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 				}
 				return "Favorite " + track.Title
 			}).
-			Tooltip(func() string {
-				if st.IsFavorite(track.ID) {
-					return "Remove from Favorites"
-				}
-				return "Add to Favorites"
-			}).
-			OnClick(func() { st.ToggleFavorite(track) }).
-			Children(func() {
+			OnClick(func() { st.ToggleFavorite(track) })
+		theme.ApplyTooltip(favBtn, func() string {
+			if st.IsFavorite(track.ID) {
+				return "Remove from Favorites"
+			}
+			return "Add to Favorites"
+		})
+		favBtn.Children(func() {
 				ui.Icon(func() *ui.SVG {
 					if st.IsFavorite(track.ID) {
 						return icons.HeartFill
@@ -246,10 +246,10 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 			).
 			Material(trackRowIconBtnSurface).
 			Label("More Actions").
-			Tooltip("More Actions").
 			Children(func() {
 				ui.Icon(icons.MoreHoriz).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.TextMuted))
 			})
+		theme.ApplyTooltip(moreBtn, "More Actions")
 		AttachMenuButton(st, moreBtn, mygo.PlacementBottomEnd, 6, func() []MenuEntry {
 			return trackRowMenuEntries(st, track, c, true, opts.Playlist)
 		})

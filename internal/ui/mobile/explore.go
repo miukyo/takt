@@ -35,7 +35,11 @@ func Explore(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]
 		}
 	})
 
+	scroll := ui.NewScrollState()
+	components.AttachInfiniteScroll(scroll, st.BrowseHasMore.Get, st.BrowseLoading.Get, st.BrowseLoadingMore.Get, st.LoadMoreBrowse)
+
 	theme.ApplyScrollbars(ui.ScrollView().
+		TrackScroll(scroll).
 		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion)).
 		Children(func() {
 			ui.Column().
@@ -116,6 +120,12 @@ func Explore(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]
 										})
 									},
 								)
+
+								ui.Show(st.BrowseLoadingMore.Get, func() {
+									ui.Box().Style(s.Padding(0, theme.MobilePageGutter)).Children(func() {
+										components.LoadingView("Loading more…")
+									})
+								})
 							})
 						},
 					)

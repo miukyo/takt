@@ -18,14 +18,14 @@ import (
 type mobileTabPillKey struct{ id *int }
 
 var bottomBarGlass = squircleglass.Glass{
-	CornerRadius:  31,
+	CornerRadius:  32,
 	BlurRadius:    22,
 	BottomGlow:    0.80,
 	BorderOpacity: 1.0,
 }
 
 var mobileActiveTabPillSurface = squircleglass.Surface{
-	CornerRadius: 27,
+	CornerRadius: 28,
 	Fill:         s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.14)),
 	Border:       s.Transparent,
 	BottomGlow:   0,

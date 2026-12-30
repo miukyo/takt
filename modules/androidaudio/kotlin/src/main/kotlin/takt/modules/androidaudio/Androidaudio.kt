@@ -121,8 +121,10 @@ private class AndroidAudioEngine : Engine {
     }
 
     override fun setPreferences(prefs: Preferences) {
-        prefsRef.set(prefs)
-        notifyDevicesChanged()
+        val prev = prefsRef.getAndSet(prefs)
+        if (prev.preferredDeviceID != prefs.preferredDeviceID && deviceListeners.isNotEmpty()) {
+            notifyDevicesChanged()
+        }
     }
 
     override fun status(): OutputStatus = statusRef.get()
@@ -148,7 +150,6 @@ private class AndroidAudioEngine : Engine {
                 }
             }
         }
-        TaskRemovalService.ensureStarted(Native.context)
         return NativeCloser {
             taskRemovedListeners.remove(onRemoved)
             if (taskRemovedListeners.isEmpty()) {

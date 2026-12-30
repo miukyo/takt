@@ -16,6 +16,7 @@ import (
 
 // Detail renders Album, Artist, Playlist, or Podcast detail pages.
 func Detail(st *state.Store, route domain.Route) {
+	c := ui.Current()
 	ui.ScrollView().
 		Style(
 			s.Width(s.Fill),
@@ -23,7 +24,9 @@ func Detail(st *state.Store, route domain.Route) {
 			theme.ViewMotion,
 		).
 		Children(func() {
-			ui.Column().Style(s.Margin(theme.ContentTopPad, 0, theme.ContentBottomPad, 0), s.Gap(24)).Children(func() {
+			ui.Column().Style(s.Dynamic(func() s.Attr {
+				return s.Margin(contentTopPad(c), 0, contentBottomPad(c), 0)
+			}), s.Gap(24)).Children(func() {
 				ui.Show(
 					func() bool { return st.DetailErr.Get() != "" && !st.DetailLoading.Get() },
 					func() {
@@ -144,18 +147,15 @@ func renderArtist(st *state.Store, art *domain.ArtistDetail) {
 	}
 
 	heroHeader(st, "ARTIST", art.Name, art.Subscribers, art.Description, art.Thumbnail, true, func() {
-		components.SecondaryButton(func() string {
-			if st.IsArtistSubscribed(art.ID) {
-				return "Subscribed"
-			}
-			return "Subscribe"
-		}, func() *ui.SVG {
-			if st.IsArtistSubscribed(art.ID) {
-				return icons.UserCheck
-			}
-			return icons.UserPlus
-		}(), func() {
-			st.ToggleArtistSubscription(libArt)
+		ui.Show(func() bool { return st.IsArtistSubscribed(art.ID) }, func() {
+			components.SecondaryButton("Subscribed", icons.UserCheck, func() {
+				st.ToggleArtistSubscription(libArt)
+			})
+		})
+		ui.Show(func() bool { return !st.IsArtistSubscribed(art.ID) }, func() {
+			components.SecondaryButton("Subscribe", icons.UserPlus, func() {
+				st.ToggleArtistSubscription(libArt)
+			})
 		})
 	})
 	renderRelated(st, art.Sections)

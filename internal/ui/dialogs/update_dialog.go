@@ -10,7 +10,7 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
-	"takt/internal/ui/icons"
+	"takt/internal/ui/components"
 	"takt/internal/ui/theme"
 	"takt/plugins/squircleglass"
 )
@@ -22,15 +22,12 @@ var (
 	updateTrackColor    = s.LightDark(s.RGBA(0, 0, 0, 0.12), s.RGBA(255, 255, 255, 0.16))
 	updateWarnBg        = s.LightDark(s.RGBA(161, 92, 0, 0.10), s.RGBA(245, 158, 11, 0.16))
 	updateWarnBorder    = s.LightDark(s.RGBA(161, 92, 0, 0.24), s.RGBA(245, 158, 11, 0.30))
-	updateSHABg         = s.LightDark(s.RGBA(0, 0, 0, 0.045), s.RGBA(255, 255, 255, 0.07))
-	updateSHAVerifiedBg = s.LightDark(s.RGBA(27, 127, 55, 0.10), s.RGBA(34, 197, 94, 0.16))
 )
 
 // UpdateDialog renders a BitChord-inspired frosted squircle alert for Android in-app updates,
-// including SHA-256 verification status, resumable download progress, release notes, and the
-// "Install unknown apps" permission flow.
+// including resumable download progress, release notes, and the
+// "Install unknown apps" permission flow (presented as a bottom sheet on mobile).
 func UpdateDialog(st *state.Store) {
-	c := ui.Current()
 	mdOpts := &markdown.Options{
 		Theme: &markdown.Theme{
 			FontSize:     12.5,
@@ -48,27 +45,22 @@ func UpdateDialog(st *state.Store) {
 		},
 	}
 
-	ui.DialogBase(st.UpdateDialogOpen, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(s.RGBA(0, 0, 0, 0.28)))
-		panel.Style(
-			s.Dynamic(func() s.Attr {
-				w := c.Size().Get().Width
-				if w <= 0 {
-					return s.Width(296)
-				}
-				return s.Width(min(max(w-44, 272), 312))
-			}),
-			s.Padding(0),
-			s.Gap(0),
-			s.Overflow(s.Clip),
-			s.Cursor(s.CursorDefault),
-			theme.DialogPanelMotion,
-		).Material(squircleglass.Glass{
-			CornerRadius:  theme.RadiusCard,
-			BlurRadius:    20,
-			BottomGlow:    0.75,
-			BorderOpacity: 1.0,
-		})
+	presentModal(st.UpdateDialogOpen, modalOptions{
+		desktopWidth:        312,
+		desktopDefaultWidth: 296,
+		desktopMinWidth:     272,
+		desktopInset:        44,
+		desktopFlush:        true,
+		desktopClip:         true,
+		desktopBackdrop:     0.28,
+		desktopRadius:       theme.RadiusCard,
+		desktopBottomGlow:   0.75,
+		sheet: components.SheetOptions{
+			Label:         "Software Update Sheet",
+			Flush:         true,
+			BackdropAlpha: 0.32,
+		},
+	}, func(bool) {
 
 		// Header & body content.
 		ui.Column().
@@ -157,53 +149,6 @@ func UpdateDialog(st *state.Store) {
 					)
 				})
 
-				// SHA-256 verification status pill.
-				ui.Show(func() bool {
-					up := st.AppUpdate.Get()
-					return up.VerifiedSHA256 != "" || (up.Release != nil && up.Release.ExpectedSHA256 != "")
-				}, func() {
-					ui.DynamicOn(
-						func() bool { return st.AppUpdate.Get().VerifiedSHA256 != "" },
-						func(verified bool) {
-							bg := updateSHABg
-							fg := s.Palette.TextMuted
-							if verified {
-								bg = updateSHAVerifiedBg
-								fg = s.Palette.Success
-							}
-							ui.Row().
-								Style(
-									s.Padding(4, 10),
-									s.Gap(5),
-									s.Align(s.Center),
-									s.Margin(4, 0, 0, 0),
-								).
-								Material(squircleglass.Surface{
-									CornerRadius: 10,
-									Fill:         bg,
-									Border:       s.Transparent,
-									BottomGlow:   0,
-								}).
-								Children(func() {
-									ui.Icon(icons.ShieldCheck).Style(s.Width(13), s.Height(13), s.TextColor(fg), s.NoShrink(true))
-									ui.Text(func() string {
-										up := st.AppUpdate.Get()
-										if up.VerifiedSHA256 != "" {
-											return "SHA-256 verified · " + up.ShortVerifiedSHA256()
-										}
-										if up.Release != nil && up.Release.SHASource != "" {
-											return "SHA-256 · " + up.Release.SHASource
-										}
-										if up.Release != nil {
-											return "SHA-256 · " + up.Release.ShortSHA256()
-										}
-										return "SHA-256"
-									}).Style(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(fg), s.SingleLine(true))
-								})
-						},
-					)
-				})
-
 				// Permission denied hint banner.
 				ui.Show(func() bool {
 					return st.AppUpdate.Get().PermissionDeniedHint
@@ -221,7 +166,7 @@ func UpdateDialog(st *state.Store) {
 							BottomGlow:   0,
 						}).
 						Children(func() {
-							ui.Text("Permission is still disabled. Enable \"Allow from this source\" in Android Settings to install the update.").Style(
+							ui.Text("Enable \"Allow from this source\" in Android Settings.").Style(
 								s.FontSize(11.5),
 								s.LineHeight(1.35),
 								s.TextColor(s.Palette.Warning),
@@ -322,22 +267,22 @@ func updateBodyText(up domain.UpdateState) string {
 	case domain.UpdateDownloading:
 		pct := int(up.Progress * 100)
 		if up.TotalBytes > 0 {
-			return fmt.Sprintf("Downloading Takt %s (%s / %s · %d%%)", ver, formatUpdateBytes(up.DownloadedBytes), formatUpdateBytes(up.TotalBytes), pct)
+			return fmt.Sprintf("Downloading Takt %s (%s / %s · %d%%)", ver, domain.FormatBytes(up.DownloadedBytes), domain.FormatBytes(up.TotalBytes), pct)
 		}
 		return fmt.Sprintf("Downloading Takt %s…", ver)
 	case domain.UpdateVerifying:
-		return fmt.Sprintf("Verifying Takt %s checksum…", ver)
+		return fmt.Sprintf("Verifying Takt %s…", ver)
 	case domain.UpdatePermissionRequired:
-		return fmt.Sprintf("Allow Takt to install Takt %s from this source in Android Settings.", ver)
+		return fmt.Sprintf("Allow Takt to install Takt %s.", ver)
 	case domain.UpdateReady, domain.UpdateInstalling:
-		return fmt.Sprintf("Takt %s is verified and ready to install.", ver)
+		return fmt.Sprintf("Takt %s is ready to install.", ver)
 	case domain.UpdateFailed:
 		return fmt.Sprintf("Couldn't update to Takt %s.", ver)
 	default:
 		if up.Release != nil && up.Release.APKSize > 0 {
-			return fmt.Sprintf("Takt %s (%s) is available on GitHub.", ver, formatUpdateBytes(up.Release.APKSize))
+			return fmt.Sprintf("Takt %s · %s", ver, domain.FormatBytes(up.Release.APKSize))
 		}
-		return fmt.Sprintf("Takt %s is available on GitHub.", ver)
+		return fmt.Sprintf("Takt %s is available.", ver)
 	}
 }
 
@@ -365,7 +310,7 @@ func updateAlertAction(label string, emphasized, destructive bool, onClick func(
 			s.Align(s.Center),
 			s.Justify(s.Center),
 			s.Cursor(s.CursorPointer),
-			s.Hover(s.Background(updateRowHover)),
+			theme.HoverAttr(s.Background(updateRowHover)),
 			s.Pressed(s.Background(updateRowPressed)),
 		).
 		Label(label).
@@ -378,17 +323,4 @@ func updateAlertAction(label string, emphasized, destructive bool, onClick func(
 				s.NoWrap(true),
 			)
 		})
-}
-
-func formatUpdateBytes(n int64) string {
-	switch {
-	case n < 1024:
-		return fmt.Sprintf("%d B", n)
-	case n < 1024*1024:
-		return fmt.Sprintf("%.1f KB", float64(n)/1024)
-	case n < 1024*1024*1024:
-		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
-	default:
-		return fmt.Sprintf("%.2f GB", float64(n)/(1024*1024*1024))
-	}
 }

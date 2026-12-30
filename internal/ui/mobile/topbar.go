@@ -10,7 +10,6 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
-	"takt/internal/ui/assets"
 	"takt/internal/ui/components"
 	"takt/internal/ui/icons"
 	"takt/internal/ui/theme"
@@ -18,7 +17,7 @@ import (
 )
 
 var mobileTopGlass = squircleglass.Glass{
-	CornerRadius:  22,
+	CornerRadius:  24,
 	BlurRadius:    18,
 	BottomGlow:    0.65,
 	BorderOpacity: 1.0,
@@ -77,13 +76,16 @@ func TopBar(st *state.Store) {
 			ui.Row().
 				Style(
 					s.Position(s.Absolute),
-					s.Left(theme.MobilePageGutter),
-					s.Right(theme.MobilePageGutter),
 					s.Height(theme.MobileTopBarHeight),
 					s.Align(s.Center),
 					s.Gap(8),
 					s.Dynamic(func() s.Attr {
-						return s.Top(safe.Get().Top + 4)
+						ins := safe.Get()
+						return s.Of(
+							s.Top(ins.Top+4),
+							s.Left(theme.MobilePageGutter+ins.Left),
+							s.Right(theme.MobilePageGutter+ins.Right),
+						)
 					}),
 				).
 				PassThrough(true).
@@ -116,16 +118,6 @@ func TopBar(st *state.Store) {
 									s.TextColor(s.Palette.Text),
 								)
 							})
-					})
-					ui.Show(func() bool { return isRootTab(st.Route.Get().Kind) }, func() {
-						ui.Dynamic(func() {
-							logoBytes := assets.SidebarLogoPNG
-							if !c.Theme().Dark {
-								logoBytes = assets.SidebarLogoBlackPNG
-							}
-							logo, _ := ui.DecodeBitmap(logoBytes)
-							ui.Image(logo).Fit(ui.Contain).Style(s.Width(86), s.Height(30))
-						})
 					})
 
 					ui.Box().Style(s.Grow(1), s.Height(s.Fill)).PassThrough(true)

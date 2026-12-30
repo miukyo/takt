@@ -135,6 +135,12 @@ internal class AudioTrackTransport(
             activeWrites++
         }
         try {
+            if (!closed.get() && !stopping.get() && !paused.get() && track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                try {
+                    track.play()
+                } catch (_: Throwable) {
+                }
+            }
             val slice = buf.bytes.duplicate().order(ByteOrder.LITTLE_ENDIAN)
             slice.clear()
             slice.limit(aligned)
@@ -212,6 +218,12 @@ internal class AudioTrackTransport(
         waitForWrites()
         stopping.set(false)
         paused.set(wasPaused)
+        if (!wasPaused && !closed.get()) {
+            try {
+                track.play()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun stop() {
@@ -365,8 +377,8 @@ internal class AudioTrackTransport(
                     "Unsupported AudioTrack format: rate=$sampleRate ch=$ch enc=$encoding err=$minBuf",
                 )
             }
-            val bytes120ms = (sampleRate * 120L / 1000L).toInt() * frameBytes
-            val rawSize = maxOf(minBuf * 2, bytes120ms)
+            val bytes350ms = (sampleRate * 350L / 1000L).toInt() * frameBytes
+            val rawSize = maxOf(minBuf * 2, bytes350ms)
             val alignedSize = ((rawSize + frameBytes - 1) / frameBytes) * frameBytes
             val format = AudioFormat.Builder()
                 .setSampleRate(sampleRate)

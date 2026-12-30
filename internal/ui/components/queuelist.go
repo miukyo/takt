@@ -16,6 +16,7 @@ import (
 // QueueListOptions configures the shared reorderable Playing Next queue list.
 type QueueListOptions struct {
 	OnDarkBackdrop bool
+	TopPadding     float32
 	BottomPadding  float32
 	HideScrollbars bool
 }
@@ -120,7 +121,7 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 		if opts.OnDarkBackdrop {
 			rowEl.DragLook(
 				s.Opacity(0.96),
-				s.Background(s.RGBA(28, 28, 34, 0.92)),
+				s.Background(s.RGBA(14, 14, 16, 0.94)),
 				s.Radius(14),
 				s.BorderWidth(1),
 				s.BorderColor(s.RGBA(255, 255, 255, 0.16)),
@@ -129,7 +130,7 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 		} else {
 			rowEl.DragLook(
 				s.Opacity(0.96),
-				s.Background(s.Palette.Surface),
+				s.Background(theme.ElevatedSurface),
 				s.Radius(14),
 				s.BorderWidth(1),
 				s.BorderColor(s.Palette.BorderStrong),
@@ -234,7 +235,7 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 		s.MinHeight(0),
 		s.Width(s.Fill),
 		s.Gap(4),
-		s.Padding(0, 0, opts.BottomPadding, 0),
+		s.Padding(opts.TopPadding, 0, opts.BottomPadding, 0),
 	).
 		RowStyle(s.Padding(0)).
 		EstimatedRowHeight(52).
@@ -263,8 +264,8 @@ func QueueList(st *state.Store, opts QueueListOptions) ui.Element {
 
 	if opts.HideScrollbars || theme.HideScrollbars {
 		list.Scrollbars(false)
-	} else if opts.BottomPadding > 0 {
-		list.ScrollbarInsets(s.Pad(0, 0, opts.BottomPadding, 0))
+	} else if opts.TopPadding > 0 || opts.BottomPadding > 0 {
+		list.ScrollbarInsets(s.Pad(opts.TopPadding, 0, opts.BottomPadding, 0))
 	}
 	return list.Element
 }

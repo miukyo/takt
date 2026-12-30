@@ -347,11 +347,42 @@ func buildSyllablesFromRuns(runs []timedRun, refText string, spaceDelimited bool
 		})
 	}
 	finalizeSyllableSpaces(out)
+	sanitizeSyllableTimings(out, defaultEndMs)
 	var sb strings.Builder
 	for _, sy := range out {
 		sb.WriteString(sy.Text)
 	}
 	return out, strings.TrimSpace(sb.String())
+}
+
+const (
+	minSmoothSyllableMs      = int64(140)
+	defaultMissingSyllableMs = int64(240)
+	maxMissingSyllableMs     = int64(800)
+	enhancedTailMs           = int64(800)
+	enhancedMaxLastWordMs    = int64(4000)
+)
+
+// sanitizeSyllableTimings repairs zero-duration or degenerate micro-duration syllable
+// stamps so sweeps progress smoothly instead of snapping instantaneously.
+func sanitizeSyllableTimings(syls []Syllable, lineEndMs int64) {
+	for i := range syls {
+		limit := lineEndMs
+		if i+1 < len(syls) && syls[i+1].StartMs > syls[i].StartMs {
+			limit = syls[i+1].StartMs
+		}
+		if syls[i].EndMs <= syls[i].StartMs {
+			if limit > syls[i].StartMs {
+				syls[i].EndMs = min(limit, syls[i].StartMs+maxMissingSyllableMs)
+			} else {
+				syls[i].EndMs = syls[i].StartMs + defaultMissingSyllableMs
+			}
+			continue
+		}
+		if dur := syls[i].EndMs - syls[i].StartMs; dur < minSmoothSyllableMs && limit > syls[i].EndMs {
+			syls[i].EndMs = min(limit, syls[i].StartMs+minSmoothSyllableMs)
+		}
+	}
 }
 
 func inferPartFromReference(runs []timedRun, refText string) ([]bool, bool) {
@@ -795,8 +826,15 @@ func ParseTTML(raw string) (*SourceResult, error) {
 				if curLine.Text == "" && curLine.BackgroundText != "" {
 					curLine.Text = curLine.BackgroundText
 					curLine.Syllables = curLine.BackgroundSyllables
+					curLine.IsBackground = true
+					if len(curLine.Syllables) > 0 {
+						curLine.IsWordSynced = true
+						hasAnyWordSync = true
+					}
 					curLine.BackgroundText = ""
 					curLine.BackgroundSyllables = nil
+					curLine.BackgroundStartMs = 0
+					curLine.BackgroundEndMs = 0
 				}
 				curLine.RTL = IsRTL(curLine.Text)
 				divLineSeen = true
@@ -820,8 +858,8 @@ func ParseTTML(raw string) (*SourceResult, error) {
 			}
 		}
 		if lines[i].EndMs <= lines[i].StartMs {
-			if i+1 < len(lines) && lines[i+1].StartMs > lines[i].StartMs {
-				lines[i].EndMs = lines[i+1].StartMs
+			if nextStart, ok := nextDistinctStartMs(lines, i); ok {
+				lines[i].EndMs = nextStart
 			} else {
 				lines[i].EndMs = lines[i].StartMs + 5000
 			}
@@ -1043,6 +1081,7 @@ func ParseLrcRedJSON(raw []byte) (*SourceResult, error) {
 				if normText != "" {
 					ln.Text = normText
 				}
+				sanitizeSyllableTimings(ln.Syllables, ln.EndMs)
 				ln.IsWordSynced = true
 				hasWord = true
 			}
@@ -1188,6 +1227,7 @@ func ParseKPoeJSON(raw []byte) (*SourceResult, error) {
 			EndMs:        endMs,
 			Agent:        agent,
 			OppositeTurn: elemOpp,
+			IsBackground: elemBG,
 		}
 		if e.Translation != nil {
 			ln.Translation = strings.TrimSpace(DecodeHTMLEntities(e.Translation.Text))
@@ -1245,23 +1285,45 @@ func ParseKPoeJSON(raw []byte) (*SourceResult, error) {
 				}
 			}
 		}
-		if ln.Text == "" {
-			ln.Text = strings.TrimSpace(DecodeHTMLEntities(e.Text))
-		}
 		if ln.Text == "" && ln.BackgroundText != "" {
 			ln.Text = ln.BackgroundText
 			ln.Syllables = ln.BackgroundSyllables
+			ln.IsBackground = true
+			if len(ln.Syllables) > 0 {
+				ln.IsWordSynced = true
+				hasWord = true
+			}
 			ln.BackgroundText = ""
 			ln.BackgroundSyllables = nil
+			ln.BackgroundStartMs = 0
+			ln.BackgroundEndMs = 0
+		}
+		if ln.Text == "" {
+			ln.Text = strings.TrimSpace(DecodeHTMLEntities(e.Text))
 		}
 		if ln.Text == "" {
 			continue
+		}
+		if ln.EndMs <= ln.StartMs {
+			_, maxEnd := lineTimeBounds(ln)
+			if maxEnd > ln.StartMs {
+				ln.EndMs = maxEnd
+			}
 		}
 		ln.RTL = IsRTL(ln.Text)
 		lines = append(lines, ln)
 	}
 	if len(lines) == 0 {
 		return nil, errors.New("KPoe payload yielded no non-empty lines")
+	}
+	for i := range lines {
+		if lines[i].EndMs <= lines[i].StartMs {
+			if nextStart, ok := nextDistinctStartMs(lines, i); ok {
+				lines[i].EndMs = nextStart
+			} else {
+				lines[i].EndMs = lines[i].StartMs + 5000
+			}
+		}
 	}
 	CalculateLineAlignments(lines, agents)
 
@@ -1336,13 +1398,26 @@ func ParseLRC(raw string) []Line {
 		return lines[i].StartMs < lines[j].StartMs
 	})
 	for i := range lines {
-		if i+1 < len(lines) && lines[i+1].StartMs > lines[i].StartMs {
-			lines[i].EndMs = lines[i+1].StartMs
+		if nextStart, ok := nextDistinctStartMs(lines, i); ok {
+			lines[i].EndMs = nextStart
 		} else {
 			lines[i].EndMs = lines[i].StartMs + 5000
 		}
 	}
 	return lines
+}
+
+func nextDistinctStartMs(lines []Line, idx int) (int64, bool) {
+	if idx < 0 || idx >= len(lines) {
+		return 0, false
+	}
+	cur := lines[idx].StartMs
+	for j := idx + 1; j < len(lines); j++ {
+		if lines[j].StartMs > cur {
+			return lines[j].StartMs, true
+		}
+	}
+	return 0, false
 }
 
 // FromSyncedLines wraps domain.LyricLine entries into an am-lyrics SourceResult.
@@ -1352,18 +1427,10 @@ func FromSyncedLines(provider string, in []domain.LyricLine) *SourceResult {
 	}
 	lines := make([]Line, 0, len(in))
 	var plain strings.Builder
-	for i, ln := range in {
+	for _, ln := range in {
 		txt := strings.TrimSpace(ln.Text)
 		if txt == "" {
 			continue
-		}
-		endMs := ln.EndMs
-		if endMs <= ln.StartMs {
-			if i+1 < len(in) && in[i+1].StartMs > ln.StartMs {
-				endMs = in[i+1].StartMs
-			} else {
-				endMs = ln.StartMs + 5000
-			}
 		}
 		if plain.Len() > 0 {
 			plain.WriteByte('\n')
@@ -1372,9 +1439,18 @@ func FromSyncedLines(provider string, in []domain.LyricLine) *SourceResult {
 		lines = append(lines, Line{
 			Text:    txt,
 			StartMs: ln.StartMs,
-			EndMs:   endMs,
+			EndMs:   ln.EndMs,
 			RTL:     IsRTL(txt),
 		})
+	}
+	for i := range lines {
+		if lines[i].EndMs <= lines[i].StartMs {
+			if nextStart, ok := nextDistinctStartMs(lines, i); ok {
+				lines[i].EndMs = nextStart
+			} else {
+				lines[i].EndMs = lines[i].StartMs + 5000
+			}
+		}
 	}
 	if len(lines) == 0 {
 		return nil
@@ -1482,6 +1558,7 @@ func parseLRCTimestampMatch(minsStr, secsStr, frac string) int64 {
 func ParseEnhancedLRC(provider, raw string) *SourceResult {
 	decoded := DecodeHTMLEntities(strings.ReplaceAll(raw, "\r\n", "\n"))
 	var lines []Line
+	var needsTailExtend []bool
 	hasWord := false
 	for _, rawLine := range strings.Split(decoded, "\n") {
 		rawLine = strings.TrimSpace(rawLine)
@@ -1511,9 +1588,13 @@ func ParseEnhancedLRC(provider, raw string) *SourceResult {
 					StartMs: st,
 					RTL:     IsRTL(txt),
 				})
+				needsTailExtend = append(needsTailExtend, false)
 			}
 			continue
 		}
+
+		lastStamp := stamps[len(stamps)-1]
+		hasClosingStamp := strings.TrimSpace(body[lastStamp[1]:]) == ""
 
 		var runs []timedRun
 		for si, loc := range stamps {
@@ -1536,7 +1617,7 @@ func ParseEnhancedLRC(provider, raw string) *SourceResult {
 					return ""
 				}())
 			} else {
-				eMs = sMs + 500
+				eMs = sMs + enhancedTailMs
 			}
 			chunk := body[textStart:textEnd]
 			if chunk == "" {
@@ -1567,18 +1648,42 @@ func ParseEnhancedLRC(provider, raw string) *SourceResult {
 			IsWordSynced: true,
 			RTL:          IsRTL(text),
 		})
+		needsTailExtend = append(needsTailExtend, !hasClosingStamp)
 		hasWord = true
 	}
 	if len(lines) == 0 {
 		return nil
 	}
-	sort.SliceStable(lines, func(i, j int) bool {
-		return lines[i].StartMs < lines[j].StartMs
-	})
+	type indexedLine struct {
+		ln     Line
+		extend bool
+	}
+	wrapped := make([]indexedLine, len(lines))
 	for i := range lines {
+		wrapped[i] = indexedLine{ln: lines[i], extend: needsTailExtend[i]}
+	}
+	sort.SliceStable(wrapped, func(i, j int) bool {
+		return wrapped[i].ln.StartMs < wrapped[j].ln.StartMs
+	})
+	for i := range wrapped {
+		lines[i] = wrapped[i].ln
+		needsTailExtend[i] = wrapped[i].extend
+	}
+	for i := range lines {
+		if needsTailExtend[i] && len(lines[i].Syllables) > 0 {
+			last := &lines[i].Syllables[len(lines[i].Syllables)-1]
+			if nextStart, ok := nextDistinctStartMs(lines, i); ok && nextStart > last.StartMs {
+				last.EndMs = min(nextStart, last.StartMs+enhancedMaxLastWordMs)
+			} else {
+				last.EndMs = last.StartMs + enhancedTailMs
+			}
+			if last.EndMs > lines[i].EndMs {
+				lines[i].EndMs = last.EndMs
+			}
+		}
 		if lines[i].EndMs <= lines[i].StartMs {
-			if i+1 < len(lines) && lines[i+1].StartMs > lines[i].StartMs {
-				lines[i].EndMs = lines[i+1].StartMs
+			if nextStart, ok := nextDistinctStartMs(lines, i); ok {
+				lines[i].EndMs = nextStart
 			} else {
 				lines[i].EndMs = lines[i].StartMs + 5000
 			}

@@ -19,11 +19,14 @@ import (
 // Spotify renders either the Spotify Library / Public Importer landing page
 // or a single Spotify playlist detail view with Play All and Import to YouTube Music.
 func Spotify(st *state.Store, route domain.Route) {
+	c := ui.Current()
 	ui.ScrollView().
 		Style(s.Width(s.Fill), s.Height(s.Fill), theme.ViewMotion).
 		Children(func() {
 			ui.Column().Style(
-				s.Margin(theme.ContentTopPad, theme.ContentInsetX, theme.ContentBottomPad, theme.ContentInsetX),
+				s.Dynamic(func() s.Attr {
+					return s.Margin(contentTopPad(c), theme.ContentInsetX, contentBottomPad(c), theme.ContentInsetX)
+				}),
 				s.Gap(20),
 			).Children(func() {
 				if route.Kind == domain.RouteSpotifyPlaylist {
@@ -196,8 +199,7 @@ func renderSpotifyPlaylistDetail(st *state.Store) {
 					idx := i
 					dur := ""
 					if tr.DurationMs > 0 {
-						sec := tr.DurationMs / 1000
-						dur = fmt.Sprintf("%d:%02d", sec/60, sec%60)
+						dur = domain.FormatMillis(int64(tr.DurationMs))
 					}
 					ui.Row().Style(
 						s.Width(s.Fill),
@@ -220,7 +222,6 @@ func renderSpotifyPlaylistDetail(st *state.Store) {
 						Label("Play " + tr.Title).
 						OnClick(func() { st.PlaySpotifyTrack(idx) }).
 						Children(func() {
-							// ui.Text(fmt.Sprintf("%d", i+1)).Style(theme.Caption, s.Width(28), s.TextAlign(s.End), s.NoShrink(true))
 							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 								ui.Text(tr.Title).Style(theme.CardTitle, s.SingleLine(true))
 								ui.Text(tr.ArtistsLine()).Style(theme.Caption, s.SingleLine(true))

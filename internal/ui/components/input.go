@@ -162,7 +162,6 @@ func InputBox(value *ui.Signal[string], opts InputOptions) ui.Element {
 					}).
 					KeepFocus().
 					Label("Clear").
-					Tooltip("Clear").
 					OnClick(func() {
 						value.Set("")
 						if opts.OnClear != nil {
@@ -172,6 +171,7 @@ func InputBox(value *ui.Signal[string], opts InputOptions) ui.Element {
 							input.Focus()
 						}
 					})
+				theme.ApplyTooltip(clearBtn, "Clear")
 				clearBtn.Children(func() {
 					ui.Icon(icons.Close).Style(s.Width(10), s.Height(10), s.TextColor(s.Palette.TextMuted))
 				})

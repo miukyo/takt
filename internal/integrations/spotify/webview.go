@@ -139,7 +139,7 @@ func OpenSpotifyLogin(
 		MinWidth:        420,
 		MinHeight:       540,
 		Parent:          parent,
-		BackgroundColor: "light-dark(#ffffff, #141416)",
+		BackgroundColor: "light-dark(#ffffff, #060608)",
 		Page: mygo.PageOptions{
 			Session:  sess,
 			DevTools: mygo.DevToolsDisabled,

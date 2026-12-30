@@ -124,10 +124,10 @@ private class AAudioExclusiveStream(
         val count = byteCount.coerceAtMost(buf.size)
         if (count <= 0) return 0
         val n = AAudioExclusiveBridge.nativeWrite(handle, buf.address, count)
-        if (n == -2) {
-            throw AndroidaudioException(AndroidaudioError.DISCONNECTED, "AAudio exclusive output disconnected")
+        if (n < 0 && !closed.get()) {
+            throw AndroidaudioException(AndroidaudioError.DISCONNECTED, "AAudio exclusive write failed: $n")
         }
-        return n
+        return if (n < 0) 0 else n
     }
 
     override fun play() {

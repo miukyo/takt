@@ -6,6 +6,7 @@ import (
 
 	"takt/internal/domain"
 	"takt/internal/state"
+	"takt/internal/ui/desktop"
 	"takt/internal/ui/theme"
 )
 
@@ -14,6 +15,7 @@ const softKeyboardThreshold = float32(120)
 type sheetChromeState struct {
 	dragging *ui.Signal[bool]
 	settled  *ui.Signal[bool]
+	mode     *ui.Signal[int]
 }
 
 func isRootTab(kind domain.RouteKind) bool {
@@ -64,12 +66,36 @@ func View(st *state.Store) {
 	sheetChrome := &sheetChromeState{
 		dragging: ui.NewSignal(false),
 		settled:  ui.NewSignal(false),
+		mode:     ui.NewSignal(0),
 	}
+	useDesktopFullView := ui.NewMemo(func() bool {
+		return isTabletWidth(c.Size().Get().Width)
+	})
+	keepAwake := false
+	applyKeepAwake := func(on bool) {
+		if keepAwake == on {
+			return
+		}
+		keepAwake = on
+		setKeepScreenOn(on)
+	}
+	ui.Effect(func() {
+		fullOpen := st.FullViewOpen.Get()
+		wide := useDesktopFullView.Get()
+		m := sheetChrome.mode.Get()
+		tab := st.FullViewTab.Get()
+		onLyrics := (wide && tab == 0) || (!wide && m == 1)
+		applyKeepAwake(fullOpen && onLyrics)
+	})
 	var openSettleCancel func()
 	ui.OnCleanup(func() {
+		applyKeepAwake(false)
 		if openSettleCancel != nil {
 			openSettleCancel()
 			openSettleCancel = nil
+		}
+		if st.AudioOutputSheetOpen.Peek() {
+			st.CloseAudioOutputSheet()
 		}
 	})
 	scheduleOpenSettle := func() {
@@ -122,6 +148,10 @@ func View(st *state.Store) {
 			return
 		}
 		if st.FullViewOpen.Peek() {
+			if !useDesktopFullView.Peek() && sheetChrome.mode.Peek() != 0 {
+				sheetChrome.mode.Set(0)
+				return
+			}
 			st.CloseFullView()
 			return
 		}
@@ -152,7 +182,17 @@ func View(st *state.Store) {
 	})
 
 	chromeSuppressed := ui.NewMemo(func() bool {
-		return st.FullViewOpen.Get() && sheetChrome.settled.Get() && !sheetChrome.dragging.Get()
+		fullOpen := st.FullViewOpen.Get()
+		wide := useDesktopFullView.Get()
+		settled := sheetChrome.settled.Get()
+		dragging := sheetChrome.dragging.Get()
+		if !fullOpen {
+			return false
+		}
+		if wide {
+			return true
+		}
+		return settled && !dragging
 	})
 
 	chromeVisible := ui.NewMemo(func() bool {
@@ -184,6 +224,10 @@ func View(st *state.Store) {
 			s.Position(s.Relative),
 			s.Overflow(s.Clip),
 			s.Background(s.Palette.Background),
+			s.Dynamic(func() s.Attr {
+				ins := safe.Get()
+				return s.Padding(0, ins.Right, 0, ins.Left)
+			}),
 		).Children(func() {
 			ui.DynamicOn(
 				func() domain.Route { return st.Route.Get() },
@@ -218,9 +262,15 @@ func View(st *state.Store) {
 			bottomChrome(st, lastTab, lastExploreKind, barBottomOffset, bottomChromeHeight, sheetChrome.dragging.Peek())
 		})
 
-		// Full-screen Now Playing sheet with artwork backdrop, inline lyric preview, synced lyrics, and queue.
-		NowPlaying(st, sheetChrome)
+		// Full-screen Now Playing sheet on phones, desktop FullView on tablets.
+		ui.Show(
+			useDesktopFullView.Get,
+			func() { desktop.FullView(st) },
+			func() { NowPlaying(st, sheetChrome) },
+		)
 	})
+
+	audioOutputSheet(st)
 
 	ui.ToastViewport(func(v ui.Element) {
 		v.Style(

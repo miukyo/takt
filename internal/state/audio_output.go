@@ -65,3 +65,13 @@ func (s *Store) SetAudioPrecisionMode(mode string) {
 		return p
 	})
 }
+
+// OpenAudioOutputSheet opens the mobile quick Audio Output settings sheet.
+func (s *Store) OpenAudioOutputSheet() {
+	s.AudioOutputSheetOpen.Set(true)
+}
+
+// CloseAudioOutputSheet closes the mobile quick Audio Output settings sheet.
+func (s *Store) CloseAudioOutputSheet() {
+	s.AudioOutputSheetOpen.Set(false)
+}

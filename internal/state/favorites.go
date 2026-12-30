@@ -2,14 +2,10 @@ package state
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"takt/internal/domain"
-	"takt/internal/ytmusic"
 )
-
-const favoritesAutoSyncCooldown = 60 * time.Second
 
 // SetFavoritesFetcher overrides the Liked Music fetcher (primarily for tests).
 func (s *Store) SetFavoritesFetcher(fn func(context.Context) ([]domain.Track, error)) {
@@ -29,15 +25,7 @@ func (s *Store) SetLikeMutators(likeFn, unlikeFn func(context.Context, string) e
 // MaybeSyncFavorites refreshes Liked Music from YouTube Music when signed in,
 // throttling non-forced syncs to once per minute.
 func (s *Store) MaybeSyncFavorites(force bool) {
-	if !s.IsSignedInPeek() || s.FavoritesSyncing.Peek() {
-		return
-	}
-	if !force {
-		if last := s.FavoritesSyncedAt.Peek(); last > 0 && time.Since(time.Unix(last, 0)) < favoritesAutoSyncCooldown {
-			return
-		}
-	}
-	s.SyncFavorites()
+	s.maybeSync(force, s.FavoritesSyncing, s.FavoritesSyncedAt, s.SyncFavorites)
 }
 
 // SyncFavorites fetches remote YouTube Music Liked Music (VLLM) tracks into Favorites.
@@ -54,12 +42,7 @@ func (s *Store) SyncFavorites() {
 		s.favoritesMu.Unlock()
 		return
 	}
-	if s.favoritesCancel != nil {
-		s.favoritesCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	s.favoritesCancel = cancel
-	gen := s.favoritesGen.Add(1)
+	gen, ctx, cancel := s.favoritesSync.begin(20 * time.Second)
 	s.favoritesMu.Unlock()
 
 	s.FavoritesSyncing.Set(true)
@@ -72,17 +55,14 @@ func (s *Store) SyncFavorites() {
 			return
 		}
 		s.Post(func() {
-			if gen != s.favoritesGen.Load() {
+			if !s.favoritesSync.current(gen) {
 				return
 			}
 			s.FavoritesSyncing.Set(false)
 			if err != nil {
-				if errors.Is(err, ytmusic.ErrNotAuthenticated) {
-					s.FavoritesSyncErr.Set("Sign in again to sync Liked Music.")
-					s.maybeRecoverAuth()
-				} else {
-					s.FavoritesSyncErr.Set("Could not sync Liked Music.")
-				}
+				s.handleSyncErr(err, s.FavoritesSyncErr,
+					"Sign in again to sync Liked Music.",
+					"Could not sync Liked Music.")
 				return
 			}
 			deduped := dedupeTracks(tracks)
@@ -97,14 +77,9 @@ func (s *Store) SyncFavorites() {
 // ResetFavoritesSync cancels any active Liked Music sync and clears sync status signals.
 func (s *Store) ResetFavoritesSync() {
 	s.favoritesMu.Lock()
-	cancel := s.favoritesCancel
-	s.favoritesCancel = nil
 	clear(s.favToggleGen)
-	s.favoritesGen.Add(1)
 	s.favoritesMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	s.favoritesSync.reset()
 	s.FavoritesSyncing.Set(false)
 	s.FavoritesSyncErr.Set("")
 	s.FavoritesSyncedAt.Set(0)

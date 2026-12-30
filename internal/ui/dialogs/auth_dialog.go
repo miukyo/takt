@@ -1,14 +1,12 @@
 package dialogs
 
 import (
-	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"takt/internal/auth"
 	"takt/internal/domain"
 	"takt/internal/state"
 	"takt/internal/ui/components"
@@ -17,8 +15,7 @@ import (
 	"takt/plugins/squircleglass"
 )
 
-// AuthDialog renders the floating squircle-glass dialog for signing in via WebView
-// or importing YouTube Music cookies from installed desktop browsers using kooky.
+// AuthDialog renders the floating squircle-glass dialog for signing in to YouTube Music via WebView.
 func AuthDialog(st *state.Store) {
 	ui.Watch(st.AuthDialog.Get, func(open, wasOpen bool) {
 		if wasOpen && !open {
@@ -26,42 +23,27 @@ func AuthDialog(st *state.Store) {
 		}
 	})
 
-	c := ui.Current()
-	ui.DialogBase(st.AuthDialog, func(backdrop, panel ui.Element) {
-		backdrop.Style(s.Background(s.RGBA(0, 0, 0, 0.34)))
-		panel.Style(
-			s.Dynamic(func() s.Attr {
-				w := c.Size().Get().Width
-				if w <= 0 {
-					return s.Width(476)
-				}
-				return s.Width(min(max(w-28, 280), 476))
-			}),
-			s.Padding(24),
-			s.Gap(14),
-			s.Cursor(s.CursorDefault),
-			theme.DialogPanelMotion,
-		).Material(squircleglass.Glass{
-			CornerRadius:  theme.RadiusDialog,
-			BlurRadius:    20,
-			BottomGlow:    0.80,
-			BorderOpacity: 1.0,
-		})
+	presentModal(st.AuthDialog, modalOptions{
+		desktopWidth: 476,
+		sheet:        components.SheetOptions{Label: "Account Sheet"},
+	}, func(isSheet bool) {
 
 		// Dialog Header
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
 			ui.Text(func() string {
 				if st.IsSignedIn() {
-					return "YouTube Music Account"
+					return "Accounts"
 				}
 				return "Sign in to YouTube Music"
 			}).Style(theme.SectionTitle, s.Grow(1), s.MinWidth(0))
-			components.IconButton(icons.Close, "Close Account Dialog", components.IconButtonOptions{
-				Size:     28,
-				IconSize: 14,
-				Radius:   14,
-				OnClick:  st.CloseAuthDialog,
-			})
+			if !isSheet {
+				components.IconButton(icons.Close, "Close Account Dialog", components.IconButtonOptions{
+					Size:     28,
+					IconSize: 14,
+					Radius:   14,
+					OnClick:  st.CloseAuthDialog,
+				})
+			}
 		})
 
 		ui.DynamicOn(
@@ -83,13 +65,22 @@ func AuthDialog(st *state.Store) {
 }
 
 func renderSignedOutAuth(st *state.Store) {
-	ui.Text("Connect your account for personalized mixes, synced suggestions, and reliable playback.").
+	ui.Text("Sync playlists, likes, and history.").
 		Style(theme.Callout)
 
-	// WebView Sign-In card
+	renderAuthFeedback(st)
+
+	ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Padding(4, 0, 0, 0)).Children(func() {
+		components.PrimaryButton("Sign In", icons.LogIn, st.SignInWithWebView).
+			Disabled(st.AuthBusy.Get)
+	})
+}
+
+func renderSignedInAuth(st *state.Store, acct domain.AccountInfo) {
+	// Active account card.
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Padding(14, 16),
+		s.Padding(12, 14),
 		s.Gap(12),
 		s.Align(s.Center),
 	).Material(squircleglass.Surface{
@@ -98,164 +89,8 @@ func renderSignedOutAuth(st *state.Store) {
 		Border:       s.Transparent,
 		BottomGlow:   0,
 	}).Children(func() {
-		ui.Box().Style(
-			s.Width(36),
-			s.Height(36),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			s.NoShrink(true),
-		).Material(squircleglass.Surface{
-			CornerRadius: 12,
-			Fill:         theme.ControlActive,
-			Border:       s.Transparent,
-			BottomGlow:   0,
-		}).Children(func() {
-			ui.Icon(icons.Globe).Style(s.Width(18), s.Height(18), s.TextColor(theme.AccentLink))
-		})
+		components.Avatar(st.Art, acct.AvatarURL, 44)
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Text("Browser Window (WebView)").Style(theme.Headline)
-			ui.Text("Sign in directly with Google in a private window.").Style(theme.Callout)
-		})
-		components.PrimaryButton("Sign In", icons.LogIn, st.SignInWithWebView).
-			Disabled(st.AuthBusy.Get)
-	})
-
-	// Desktop Browser Cookie Import (kooky) section
-	if runtime.GOOS != "android" && runtime.GOOS != "ios" {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Icon(icons.Cookie).Style(s.Width(15), s.Height(15), s.TextColor(s.Palette.TextMuted))
-			ui.Text("Import from Desktop Browser").Style(theme.Headline, s.Grow(1), s.MinWidth(0))
-			components.SecondaryButton("Rescan", icons.Refresh, st.ScanBrowsers).
-				Style(s.Height(28), s.Padding(0, 10)).
-				Disabled(func() bool { return st.BrowserScanning.Get() || st.AuthBusy.Get() })
-		})
-
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Padding(2, 2)).Children(func() {
-			ui.Text("Close browser processes before importing").Style(theme.Caption, s.Grow(1), s.MinWidth(0))
-			ui.Switch(st.CloseBrowserOnImport, "").
-				Label("Close browser processes before importing").
-				Disabled(st.AuthBusy.Get)
-		})
-
-		theme.ApplyScrollbars(ui.Column().Style(
-			s.Width(s.Fill),
-			s.MaxHeight(196),
-			s.Overflow(s.Scroll),
-			s.Gap(6),
-		)).Children(func() {
-			ui.Show(st.BrowserScanning.Get, func() {
-				ui.Row().Style(
-					s.Width(s.Fill),
-					s.Padding(14, 12),
-					s.Gap(10),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).Children(func() {
-					ui.Spinner().Label("Scanning browsers")
-					ui.Text("Scanning installed browsers…").Style(theme.Callout)
-				})
-			})
-
-			ui.Show(func() bool {
-				return !st.BrowserScanning.Get() && len(st.BrowserProfiles.Get()) == 0
-			}, func() {
-				ui.Box().Style(
-					s.Width(s.Fill),
-					s.Padding(14, 16),
-				).Material(squircleglass.Surface{
-					CornerRadius: 14,
-					Fill:         s.Palette.Surface,
-					Border:       s.Transparent,
-					BottomGlow:   0,
-				}).Children(func() {
-					ui.Text("No desktop browser cookie stores detected. Use Browser Window sign-in above.").
-						Style(theme.Callout)
-				})
-			})
-
-			ui.Show(func() bool {
-				return !st.BrowserScanning.Get() && len(st.BrowserProfiles.Get()) > 0
-			}, func() {
-				ui.For(
-					st.BrowserProfiles.Get,
-					func(p domain.BrowserProfile) string {
-						if p.ID != "" {
-							return p.ID
-						}
-						return p.Label
-					},
-					func(p domain.BrowserProfile) {
-						sub := "Browser profile"
-						if p.IsDefaultProfile {
-							sub = "Default profile"
-						} else if p.FilePath != "" {
-							if dir := filepath.Base(filepath.Dir(p.FilePath)); dir != "" && dir != "." && dir != string(filepath.Separator) {
-								sub = dir
-							}
-						}
-						row := ui.ButtonBase().
-							Style(
-								s.Width(s.Fill),
-								s.Padding(10, 12),
-								s.Gap(10),
-								s.Align(s.Center),
-								s.Disabled(s.Opacity(0.5), s.Cursor(s.CursorDefault)),
-								s.Cursor(s.CursorPointer),
-								theme.RowMotion,
-							).
-							Material(squircleglass.Surface{
-								CornerRadius: 14,
-								Fill:         s.Palette.Surface,
-								HoverFill:    s.Palette.SurfaceHover,
-								PressedFill:  s.Palette.SurfacePressed,
-								Border:       s.Transparent,
-								BottomGlow:   0,
-							}).
-							Label(p.Label).
-							Disabled(st.AuthBusy.Get).
-							OnClick(func() {
-								st.ImportBrowserCookies(p)
-							})
-						row.Children(func() {
-							ui.Icon(icons.Globe).Style(s.Width(16), s.Height(16), s.TextColor(s.Palette.TextMuted))
-							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-								ui.Text(p.Label).Style(theme.CardTitle, s.SingleLine(true))
-								ui.Text(sub).Style(theme.Caption, s.SingleLine(true))
-							})
-							ui.Text("Import").Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(theme.AccentLink), s.NoWrap(true))
-						})
-					},
-				)
-			})
-		})
-	})
-	}
-
-	renderAuthFeedback(st)
-
-	// Security notice
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(7), s.Padding(2, 0, 0, 0)).Children(func() {
-		ui.Icon(icons.ShieldCheck).Style(s.Width(14), s.Height(14), s.TextColor(s.Palette.Success), s.NoShrink(true))
-		ui.Text("Cookies are encrypted with AES-256-GCM using your OS credential store.").
-			Style(theme.Caption, s.Grow(1), s.MinWidth(0))
-	})
-}
-
-func renderSignedInAuth(st *state.Store, acct domain.AccountInfo) {
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Padding(16),
-		s.Gap(14),
-		s.Align(s.Center),
-	).Material(squircleglass.Surface{
-		CornerRadius: 20,
-		Fill:         s.Palette.Surface,
-		Border:       s.Transparent,
-		BottomGlow:   0,
-	}).Children(func() {
-		components.Avatar(st.Art, acct.AvatarURL, 52)
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			ui.Text(acct.Name).Style(theme.Headline, s.SingleLine(true))
 			sub := strings.TrimSpace(acct.ChannelHandle)
 			if sub == "" {
@@ -264,21 +99,83 @@ func renderSignedInAuth(st *state.Store, acct domain.AccountInfo) {
 			if sub != "" {
 				ui.Text(sub).Style(theme.Callout, s.SingleLine(true))
 			}
-			source := strings.TrimSpace(acct.Source)
-			if source == "" {
-				source = "Saved session"
+		})
+		ui.Icon(icons.Check).Style(s.Width(16), s.Height(16), s.TextColor(theme.AccentLink), s.NoShrink(true))
+	})
+
+	// Other saved accounts for quick switching.
+	otherAccounts := ui.NewMemoFunc(func() []domain.AccountInfo {
+		all := st.Accounts.Get()
+		if len(all) <= 1 {
+			return nil
+		}
+		activeID := acct.ID
+		var out []domain.AccountInfo
+		for _, a := range all {
+			if a.ID != activeID {
+				out = append(out, a)
 			}
-			ui.Row().Style(s.Align(s.Center), s.Gap(5), s.Padding(2, 0, 0, 0)).Children(func() {
-				ui.Icon(icons.ShieldCheck).Style(s.Width(12), s.Height(12), s.TextColor(s.Palette.Success), s.NoShrink(true))
-				ui.Text("Connected via "+source+" · Saved securely · History sync active").Style(theme.Caption, s.SingleLine(true))
+		}
+		return out
+	}, slices.Equal)
+	ui.Show(func() bool { return len(otherAccounts.Get()) > 0 }, func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+			ui.Text("Switch Account").Style(theme.Caption, s.Padding(2, 2, 0, 2))
+			ui.For(otherAccounts, func(a domain.AccountInfo) string { return a.ID }, func(other domain.AccountInfo) {
+				sub := strings.TrimSpace(other.ChannelHandle)
+				if sub == "" {
+					sub = strings.TrimSpace(other.Email)
+				}
+				ui.Row().Style(
+					s.Width(s.Fill),
+					s.Padding(8, 10),
+					s.Gap(10),
+					s.Align(s.Center),
+				).Material(squircleglass.Surface{
+					CornerRadius: 14,
+					Fill:         s.Palette.Surface,
+					HoverFill:    s.Palette.SurfaceHover,
+					PressedFill:  s.Palette.SurfacePressed,
+					Border:       s.Transparent,
+					BottomGlow:   0,
+				}).Children(func() {
+					ui.ButtonBase().
+						Style(
+							s.Grow(1),
+							s.MinWidth(0),
+							s.Gap(10),
+							s.Align(s.Center),
+							s.Justify(s.Start),
+							s.Cursor(s.CursorPointer),
+						).
+						Label("Switch to " + other.Name).
+						OnClick(func() { st.SwitchAccount(other.ID) }).
+						Children(func() {
+							components.Avatar(st.Art, other.AvatarURL, 34)
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+								ui.Text(other.Name).Style(theme.CardTitle, s.SingleLine(true))
+								if sub != "" {
+									ui.Text(sub).Style(theme.Caption, s.SingleLine(true))
+								}
+							})
+						})
+					components.IconButton(icons.Close, "Remove "+other.Name, components.IconButtonOptions{
+						Size:     26,
+						IconSize: 12,
+						Radius:   10,
+						OnClick:  func() { st.RemoveAccount(other.ID) },
+					})
+				})
 			})
 		})
 	})
 
 	renderAuthFeedback(st)
 
-	ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(10), s.Padding(4, 0, 0, 0)).Children(func() {
-		components.SecondaryButton("Refresh Session", icons.Refresh, st.VerifyCurrentSession).
+	ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Justify(s.End), s.Gap(8), s.Padding(4, 0, 0, 0)).Children(func() {
+		components.SecondaryButton("Add Account", icons.UserPlus, st.SignInWithWebView).
+			Disabled(st.AuthBusy.Get)
+		components.SecondaryButton("Refresh", icons.Refresh, st.VerifyCurrentSession).
 			Disabled(st.AuthBusy.Get)
 		components.PrimaryButton("Sign Out", icons.LogOut, st.SignOut)
 	})
@@ -318,26 +215,7 @@ func renderAuthFeedback(st *state.Store) {
 			Border:       s.Transparent,
 			BottomGlow:   0,
 		}).Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(8)).Children(func() {
-				ui.Text(st.AuthErr.Get).Style(theme.Callout, s.TextColor(s.Palette.Text), s.Width(s.Fill))
-				ui.DynamicOn(
-					func() domain.BrowserProfile {
-						if p := st.LockedBrowserProfile.Get(); p != nil {
-							return *p
-						}
-						return domain.BrowserProfile{}
-					},
-					func(p domain.BrowserProfile) {
-						if p.Browser == "" {
-							return
-						}
-						components.SecondaryButton("Close "+auth.BrowserDisplayName(p.Browser)+" & Retry", nil, func() {
-							st.ImportBrowserCookiesClosingProcess(p)
-						}).Style(s.Height(28), s.Padding(0, 10)).
-							Disabled(st.AuthBusy.Get)
-					},
-				)
-			})
+			ui.Text(st.AuthErr.Get).Style(theme.Callout, s.TextColor(s.Palette.Text), s.Width(s.Fill))
 		})
 	})
 }

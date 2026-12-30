@@ -26,17 +26,18 @@ func Sidebar(st *state.Store) ui.Element {
 		s.NoShrink(true),
 		s.Cursor(s.CursorDefault),
 	).Children(func() {
-		// Inset title-bar drag area clearing macOS traffic lights when present.
+		// Inset title-bar drag area clearing macOS traffic lights and safe-area top inset.
 		ui.Row().
 			Style(s.Dynamic(func() s.Attr {
 				tb := c.TitleBar().Get()
+				padTop := c.SafeArea().Get().Top
 				padLeft := float32(16)
 				if tb.Left > 0 {
 					padLeft = tb.Left + 10
 				}
 				return s.Of(
-					s.Height(max(tb.Height, theme.TitleBarHeight)),
-					s.Padding(0, 14, 0, padLeft),
+					s.Height(max(tb.Height, theme.TitleBarHeight)+padTop),
+					s.Padding(padTop, 14, 0, padLeft),
 					s.Align(s.Center),
 					s.Gap(8),
 					s.NoShrink(true),
@@ -191,7 +192,9 @@ func Sidebar(st *state.Store) ui.Element {
 					)
 				})
 			})
-		}).Style(s.Grow(1), s.MinHeight(0), s.Padding(0, 8, theme.ContentBottomPad, 8)).
+		}).Style(s.Grow(1), s.MinHeight(0), s.Dynamic(func() s.Attr {
+			return s.Padding(0, 8, contentBottomPad(c), 8)
+		}), s.Background(s.Transparent)).
 			Label("Library Navigation").
 			OnChange(func() {
 				st.SelectSidebar(st.SidebarID.Peek())

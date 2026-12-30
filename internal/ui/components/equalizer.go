@@ -19,6 +19,7 @@ import (
 // EqualizerPanelOptions configures the reusable BitChord-style Equalizer panel.
 type EqualizerPanelOptions struct {
 	Compact     bool
+	Stacked     bool
 	ShowBalance bool
 	OnClose     func()
 }
@@ -213,9 +214,9 @@ func EqualizerPanel(st *state.Store, opts EqualizerPanelOptions) {
 								}).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0))
 								ui.Text(func() string {
 									if st.CurrentTrackHasCustomEq.Get() {
-										return "Custom equalizer saved for this song."
+										return "Custom"
 									}
-									return "Using global equalizer. Adjust any control to save for this song."
+									return "Inheriting global"
 								}).Style(theme.Caption)
 							})
 							SecondaryButton("Reset to Global", icons.Refresh, st.ResetCurrentTrackEqualizer).
@@ -224,10 +225,6 @@ func EqualizerPanel(st *state.Store, opts EqualizerPanelOptions) {
 						})
 					})
 				})
-			}
-		}, func() {
-			if !opts.Compact {
-				ui.Text("Editing global equalizer. Play a song to customize per-song EQ.").Style(theme.Caption)
 			}
 		})
 
@@ -259,7 +256,7 @@ func EqualizerPanel(st *state.Store, opts EqualizerPanelOptions) {
 					if mode == 1 {
 						renderManualEqualizer(st, opts.Compact)
 					} else {
-						renderDynamicEqualizer(st, opts.Compact)
+						renderDynamicEqualizer(st, opts.Compact, opts.Stacked)
 					}
 				})
 
@@ -270,7 +267,39 @@ func EqualizerPanel(st *state.Store, opts EqualizerPanelOptions) {
 	})
 }
 
-func renderDynamicEqualizer(st *state.Store, compact bool) {
+func renderDynamicEqualizer(st *state.Store, compact, stacked bool) {
+	if stacked {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Center)).Children(func() {
+			tonePad(st, 220, 24)
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+					toneMetricBox("Tilt", func() string {
+						return domain.FormatSignedInt(st.EditingEqualizer().ToneX)
+					})
+					toneMetricBox("Contour", func() string {
+						return domain.FormatSignedInt(st.EditingEqualizer().ToneY)
+					})
+				})
+				ui.Show(func() bool {
+					eq := st.EditingEqualizer()
+					return eq.ToneX != 0 || eq.ToneY != 0
+				}, func() {
+					SecondaryButton("Reset Tone", icons.Refresh, func() {
+						st.UpdateEditingEqualizer(func(eq domain.EqualizerSettings) domain.EqualizerSettings {
+							eq.ToneX = 0
+							eq.ToneY = 0
+							return eq
+						})
+					}).Style(s.Width(s.Fill), s.Height(28), s.Padding(0, 10))
+				})
+				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+					eqShapeOption(st, "Broad", "Smooth, wide tonal shift", false, compact)
+					eqShapeOption(st, "Focused", "Tighter mid & shelf focus", true, compact)
+				})
+			})
+		})
+		return
+	}
 	padSize := float32(220)
 	padInset := float32(24)
 	if compact {
@@ -354,7 +383,7 @@ func eqShapeOption(st *state.Store, title, desc string, focused, compact bool) {
 		surf := eqOptionIdleSurface
 		if st.EditingEqualizerPeek().Focused == focused {
 			surf = eqOptionActiveSurface
-		} else if p.Hovered() {
+		} else if theme.PainterHovered(p) {
 			surf.Fill = theme.ControlHover
 		}
 		squircleglass.PaintSurface(p, r, surf)
@@ -449,6 +478,7 @@ func tonePad(st *state.Store, size, padInset float32) {
 			s.Cursor(s.CursorPointer),
 		).
 		Material(eqPadSurface).
+		DragAxis().
 		OnPointer(func(ev ui.PointerEvent) {
 			if ev.Button != 0 && ev.Kind != ui.PointerCancel {
 				return
@@ -703,6 +733,7 @@ func eqBandFader(st *state.Store, idx int, height float32) {
 				s.Height(height),
 				s.Cursor(s.CursorPointer),
 			).
+			DragAxis(s.Vertical).
 			OnPointer(func(ev ui.PointerEvent) {
 				if ev.Button != 0 && ev.Kind != ui.PointerCancel {
 					return
@@ -799,7 +830,7 @@ func eqBandFader(st *state.Store, idx int, height float32) {
 
 			// Circular knob.
 			kr := float32(7.5)
-			if p.Hovered() || dragging {
+			if theme.PainterHovered(p) || dragging {
 				kr = 8.5
 			}
 			krRect := ui.Rect{X: cx - kr, Y: ky - kr, W: kr * 2, H: kr * 2}
@@ -882,6 +913,7 @@ func renderBalanceControl(st *state.Store) {
 					s.Height(28),
 					s.Cursor(s.CursorPointer),
 				).
+				DragAxis(s.Horizontal).
 				OnPointer(func(ev ui.PointerEvent) {
 					if ev.Button != 0 && ev.Kind != ui.PointerCancel {
 						return
@@ -973,7 +1005,7 @@ func renderBalanceControl(st *state.Store) {
 				}
 
 				kr := float32(7.5)
-				if p.Hovered() || dragging {
+				if theme.PainterHovered(p) || dragging {
 					kr = 8.5
 				}
 				krRect := ui.Rect{X: kx - kr, Y: cy - kr, W: kr * 2, H: kr * 2}
@@ -1041,19 +1073,17 @@ func LoudnessControls(st *state.Store) {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				ui.Text("Loudness Normalization").Style(theme.CardTitle)
-				ui.Text(func() string {
-					ls := st.LoudnessStatus.Get()
-					if !st.LoudnessNormalization.Get() {
-						return "Keep original dynamic levels across tracks."
-					}
-					if ls.HasMeasurement {
-						return fmt.Sprintf("Active: %+.1f dB · %.1f LUFS", ls.AppliedGainDB, ls.MeasuredLUFS)
-					}
-					if st.CurrentTrack.Get() != nil {
-						return "Measuring loudness…"
-					}
-					return "Balances volume across YouTube Music and lossless tracks."
-				}).Style(theme.Caption)
+				ui.Show(func() bool {
+					return st.LoudnessNormalization.Get() && (st.LoudnessStatus.Get().HasMeasurement || st.CurrentTrack.Get() != nil)
+				}, func() {
+					ui.Text(func() string {
+						ls := st.LoudnessStatus.Get()
+						if ls.HasMeasurement {
+							return fmt.Sprintf("Active: %+.1f dB · %.1f LUFS", ls.AppliedGainDB, ls.MeasuredLUFS)
+						}
+						return "Measuring…"
+					}).Style(theme.Caption)
+				})
 			})
 			ui.Switch(onSig, "").Label("Loudness Normalization")
 		})
