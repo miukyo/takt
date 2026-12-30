@@ -149,7 +149,7 @@ func View(st *state.Store) {
 		}
 		if st.FullViewOpen.Peek() {
 			if !useDesktopFullView.Peek() && sheetChrome.mode.Peek() != 0 {
-				sheetChrome.mode.Set(0)
+				c.Post(func() { sheetChrome.mode.Set(0) })
 				return
 			}
 			st.CloseFullView()

@@ -102,7 +102,7 @@ jobs:
         run: |
           set -euo pipefail
           trap 'rm -f .android-release.jks' EXIT
-          go tool mygo build -platform android -version "$GITHUB_REF_NAME"
+          go tool mygo build -platform android/arm64 -version "$GITHUB_REF_NAME"
       - name: Upload Android artifacts and update SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,3 +1,5 @@
 /build/
 /.mygo/
 mygo_windows_*.syso
+release.jks
+release.jks.b64
