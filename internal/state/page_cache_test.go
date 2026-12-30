@@ -49,20 +49,21 @@ func TestPageCacheDiskRoundTripAndEpochGuard(t *testing.T) {
 		t.Fatalf("unexpected cached browse data: %+v", got)
 	}
 
-	// Deleting the disk file immediately causes HasKey/Get to miss (proving no RAM payload cache).
+	// Deleting a disk file after clearing RAM immediately causes HasKey/Get to miss.
 	diskOnlyKey := "browse:charts::"
 	pc2.Put(diskOnlyKey, want, nil)
 	if !pc2.HasKey(diskOnlyKey) {
-		t.Fatal("expected diskOnlyKey to exist on disk")
+		t.Fatal("expected diskOnlyKey to exist")
 	}
 	if err := os.Remove(pc2.disk.KeyPath(diskOnlyKey)); err != nil {
 		t.Fatalf("remove diskOnlyKey: %v", err)
 	}
+	pc2.clearMem()
 	if pc2.HasKey(diskOnlyKey) {
-		t.Fatal("expected HasKey=false immediately after deleting disk file")
+		t.Fatal("expected HasKey=false after deleting disk file and clearing RAM LRU")
 	}
 	if _, ok := pc2.Get(diskOnlyKey, &got); ok {
-		t.Fatal("expected Get=false immediately after deleting disk file")
+		t.Fatal("expected Get=false after deleting disk file and clearing RAM LRU")
 	}
 
 	// Clearing while a refresh job is in-flight must drop the stale write via epoch guard.
@@ -261,5 +262,57 @@ func TestStoreBrowseSWRQueueShowsLastCacheThenFreshNextVisit(t *testing.T) {
 	st3.LoadInitialCachedOnly()
 	if got := st3.BrowseData.Peek(); len(got.Sections) == 0 || got.Sections[0].Title != "Shelf V2" {
 		t.Fatalf("next visit Home = %+v, want Shelf V2", got.Sections)
+	}
+}
+
+func TestPageCacheHotMemoryLRUAndInvalidation(t *testing.T) {
+	pc := newPageCache(filepath.Join(t.TempDir(), "pages"))
+	defer pc.Close()
+
+	want := domain.BrowseData{Title: "Hot"}
+	hotKey := "browse:hot::"
+	pc.Put(hotKey, want, &pages.PageContinuation{Token: "tok-hot"})
+	if err := os.Remove(pc.disk.KeyPath(hotKey)); err != nil {
+		t.Fatalf("remove hotKey disk file: %v", err)
+	}
+
+	// Served directly from RAM without hitting the removed disk file.
+	if !pc.HasKey(hotKey) {
+		t.Fatal("expected HasKey=true from hot memory LRU")
+	}
+	var got domain.BrowseData
+	cont, ok := pc.Get(hotKey, &got)
+	if !ok || got.Title != "Hot" || cont == nil || cont.Token != "tok-hot" {
+		t.Fatalf("expected hot LRU hit, ok=%v got=%+v cont=%+v", ok, got, cont)
+	}
+
+	// Delete evicts from RAM immediately.
+	pc.Delete(hotKey)
+	if pc.HasKey(hotKey) {
+		t.Fatal("expected Delete to evict from hot memory LRU")
+	}
+
+	// Exceeding pageCacheMemEntries evicts oldest entries from RAM.
+	for i := range pageCacheMemEntries + 3 {
+		k := fmt.Sprintf("browse:k%d::", i)
+		pc.Put(k, domain.BrowseData{Title: fmt.Sprintf("P%d", i)}, nil)
+	}
+	pc.mu.Lock()
+	memLen := pc.memOrder.Len()
+	_, oldestInMem := pc.memItems["browse:k0::"]
+	pc.mu.Unlock()
+	if memLen != pageCacheMemEntries {
+		t.Fatalf("expected mem LRU bounded at %d, got %d", pageCacheMemEntries, memLen)
+	}
+	if oldestInMem {
+		t.Fatal("expected oldest entry evicted from hot memory LRU")
+	}
+
+	pc.Clear()
+	pc.mu.Lock()
+	memAfterClear := pc.memOrder.Len()
+	pc.mu.Unlock()
+	if memAfterClear != 0 {
+		t.Fatalf("expected Clear to empty hot memory LRU, got %d", memAfterClear)
 	}
 }

@@ -883,11 +883,11 @@ func ParseTTML(raw string) (*SourceResult, error) {
 
 	isLineSynced := !hasAnyWordSync && hasSyncedTimestamps(lines)
 	return &SourceResult{
-		Provider:     "TTML",
-		Lines:        lines,
-		PlainText:    plain.String(),
-		IsWordSynced: hasAnyWordSync,
-		IsLineSynced: hasAnyWordSync || isLineSynced,
+		Provider:            "TTML",
+		Lines:               lines,
+		PlainText:           plain.String(),
+		IsWordSynced:        hasAnyWordSync,
+		IsLineSynced:        hasAnyWordSync || isLineSynced,
 		Songwriters:         songwriters,
 		Language:            language,
 		TranslationLanguage: translationLang,

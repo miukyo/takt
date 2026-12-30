@@ -33,33 +33,34 @@ const (
 )
 
 var (
-	ytcfgLoggedInRe         = regexp.MustCompile(`"LOGGED_IN"\s*:\s*(true|false)`)
-	ytcfgDataSyncIDRe       = regexp.MustCompile(`"DATASYNC_ID"\s*:\s*"([^"]+)"`)
-	ytcfgDelegatedSessionRe = regexp.MustCompile(`"DELEGATED_SESSION_ID"\s*:\s*"([^"]+)"`)
-	ytcfgSessionIndexStrRe  = regexp.MustCompile(`"SESSION_INDEX"\s*:\s*"(\d+)"`)
-	ytcfgSessionIndexNumRe  = regexp.MustCompile(`"SESSION_INDEX"\s*:\s*(\d+)`)
-	ytcfgVisitorDataRe      = regexp.MustCompile(`"VISITOR_DATA"\s*:\s*"([^"]+)"`)
-	ytcfgClientVersionRe    = regexp.MustCompile(`"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"`)
+	ytcfgLoggedInRe          = regexp.MustCompile(`"LOGGED_IN"\s*:\s*(true|false)`)
+	ytcfgDataSyncIDRe        = regexp.MustCompile(`"DATASYNC_ID"\s*:\s*"([^"]+)"`)
+	ytcfgDelegatedSessionRe  = regexp.MustCompile(`"DELEGATED_SESSION_ID"\s*:\s*"([^"]+)"`)
+	ytcfgSessionIndexStrRe   = regexp.MustCompile(`"SESSION_INDEX"\s*:\s*"(\d+)"`)
+	ytcfgSessionIndexNumRe   = regexp.MustCompile(`"SESSION_INDEX"\s*:\s*(\d+)`)
+	ytcfgVisitorDataRe       = regexp.MustCompile(`"VISITOR_DATA"\s*:\s*"([^"]+)"`)
+	ytcfgClientVersionRe     = regexp.MustCompile(`"INNERTUBE_CLIENT_VERSION"\s*:\s*"([^"]+)"`)
+	ytcfgSTSRe               = regexp.MustCompile(`"(?:STS|signatureTimestamp)"\s*:\s*(\d{4,6})`)
 	scopeRotatingCookieNames = map[string]struct{}{
-		"__Secure-1PSIDTS":  {},
-		"__Secure-3PSIDTS":  {},
-		"SIDCC":             {},
-		"__Secure-1PSIDCC":  {},
-		"__Secure-3PSIDCC":  {},
-		"SAPISID":           {},
-		"__Secure-1PAPISID": {},
-		"__Secure-3PAPISID": {},
-		"SID":               {},
-		"__Secure-1PSID":    {},
-		"__Secure-3PSID":    {},
-		"LOGIN_INFO":        {},
-		"HSID":              {},
-		"SSID":              {},
-		"APISID":            {},
-		"SOCS":              {},
-		"YSC":               {},
+		"__Secure-1PSIDTS":   {},
+		"__Secure-3PSIDTS":   {},
+		"SIDCC":              {},
+		"__Secure-1PSIDCC":   {},
+		"__Secure-3PSIDCC":   {},
+		"SAPISID":            {},
+		"__Secure-1PAPISID":  {},
+		"__Secure-3PAPISID":  {},
+		"SID":                {},
+		"__Secure-1PSID":     {},
+		"__Secure-3PSID":     {},
+		"LOGIN_INFO":         {},
+		"HSID":               {},
+		"SSID":               {},
+		"APISID":             {},
+		"SOCS":               {},
+		"YSC":                {},
 		"VISITOR_INFO1_LIVE": {},
-		"__Secure-YEC":      {},
+		"__Secure-YEC":       {},
 	}
 )
 
@@ -90,6 +91,7 @@ type SessionScope struct {
 	AuthUser           string
 	VisitorData        string
 	ClientVersion      string
+	SignatureTimestamp int
 	UpdatedCookies     map[string]string
 }
 
@@ -147,8 +149,9 @@ func newClientWithHTTP(hc *http.Client) *Client {
 	it := innertubex.New(hc)
 	store := cipher.NewRemotePlayerConfigStore(hc, nil)
 	cipherSvc := cipher.NewService(hc, store)
+	cfgParser := extraction.NewYtConfigParser(hc, it, store, cipherSvc, nil)
 	ext := extraction.NewInnerTubeExtractor(
-		extraction.NewYtConfigParser(hc, it, store, cipherSvc, nil),
+		cfgParser,
 		cipherSvc,
 		it,
 	)
@@ -158,6 +161,7 @@ func newClientWithHTTP(hc *http.Client) *Client {
 		it:             it,
 		playerCfgStore: store,
 		cipherSvc:      cipherSvc,
+		ytCfgParser:    cfgParser,
 		extractor:      ext,
 		hedgeDelay:     defaultHedgeDelay,
 	}
@@ -177,6 +181,10 @@ func (c *Client) resetScopeAndHealth() {
 	c.resolvedCache = nil
 	c.refusedProfiles = nil
 	c.streamMu.Unlock()
+	c.trackMetaMu.Lock()
+	c.atrByCPN = nil
+	c.usedCPNs = nil
+	c.trackMetaMu.Unlock()
 	c.resetExtractor()
 }
 
@@ -211,6 +219,7 @@ func (c *Client) SetAuthSession(cookie, dataSyncID, delegatedSessionID, authUser
 	err := c.it.ReplaceSession(cookie, visitorData, dataSyncID, authUser, true, delegatedSessionID)
 	if err == nil {
 		if !sameAccount {
+			c.lastAuthChangedAtMs.Store(time.Now().UnixMilli())
 			c.resetScopeAndHealth()
 		} else {
 			c.clearStreamCaches()
@@ -267,6 +276,7 @@ func (c *Client) ClearAuthSession() {
 		return
 	}
 	_ = c.it.ReplaceSession("", "", "", "0", false, "")
+	c.lastAuthChangedAtMs.Store(time.Now().UnixMilli())
 	c.resetScopeAndHealth()
 }
 
@@ -417,6 +427,9 @@ func (c *Client) syncSessionScope(ctx context.Context, force bool) (SessionScope
 
 	if scope.ClientVersion != "" {
 		c.it.SetWebRemixClientVersion(scope.ClientVersion)
+	}
+	if scope.SignatureTimestamp > 0 {
+		c.setCachedSTS(scope.SignatureTimestamp)
 	}
 	if !scope.LoggedInKnown || !scope.LoggedIn {
 		return scope, false, nil
@@ -634,6 +647,11 @@ func parseSessionScopeHTML(html string) SessionScope {
 	}
 	if m := ytcfgClientVersionRe.FindStringSubmatch(html); len(m) == 2 {
 		scope.ClientVersion = strings.TrimSpace(unescapeJSONString(m[1]))
+	}
+	if m := ytcfgSTSRe.FindStringSubmatch(html); len(m) == 2 {
+		if v, err := strconv.Atoi(m[1]); err == nil && v > 0 {
+			scope.SignatureTimestamp = v
+		}
 	}
 	return scope
 }

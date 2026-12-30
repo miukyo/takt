@@ -79,17 +79,26 @@ func View(st *state.Store) {
 		keepAwake = on
 		setKeepScreenOn(on)
 	}
-	ui.Effect(func() {
+	lyricsVisible := ui.NewMemo(func() bool {
 		fullOpen := st.FullViewOpen.Get()
 		wide := useDesktopFullView.Get()
 		m := sheetChrome.mode.Get()
 		tab := st.FullViewTab.Get()
-		onLyrics := (wide && tab == 0) || (!wide && m == 1)
-		applyKeepAwake(fullOpen && onLyrics)
+		return fullOpen && ((wide && tab == 0) || (!wide && m == 1))
+	})
+	ui.Effect(func() {
+		applyKeepAwake(lyricsVisible.Get())
+	})
+	ui.Watch(lyricsVisible.Get, func(on, _ bool) {
+		st.SetLyricsVisible(on)
+	})
+	ui.AfterFrame(func() {
+		st.SetLyricsVisible(lyricsVisible.Peek())
 	})
 	var openSettleCancel func()
 	ui.OnCleanup(func() {
 		applyKeepAwake(false)
+		st.SetLyricsVisible(false)
 		if openSettleCancel != nil {
 			openSettleCancel()
 			openSettleCancel = nil

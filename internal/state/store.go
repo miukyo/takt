@@ -39,8 +39,9 @@ type Store struct {
 	postFn       func(func())
 	pendingPosts []func()
 
-	winMu sync.RWMutex
-	win   *mygo.Window
+	winMu       sync.RWMutex
+	win         *mygo.Window
+	winFocusOff func()
 
 	cancelMu            sync.Mutex
 	navCancel           context.CancelFunc
@@ -63,19 +64,27 @@ type Store struct {
 
 	pages *pageCache
 
-	authMu               sync.Mutex
-	authPersistMu        sync.Mutex
-	ytAuthMu             sync.Mutex
-	authVerifyMu         sync.Mutex
-	lastVerifiedAt       time.Time
-	authRecoverMu        sync.Mutex
-	authRecoveryInFlight bool
-	lastAuthRecoveryAt   time.Time
-	authCancel           context.CancelFunc
-	webViewCancel        func()
-	authGen              atomic.Uint64
-	webViewLoginFn       func(*mygo.Window, func(string), func(auth.WebViewLoginResult, error)) func()
-	webViewRefreshFn     func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error)
+	authMu                       sync.Mutex
+	authPersistMu                sync.Mutex
+	ytAuthMu                     sync.Mutex
+	authVerifyMu                 sync.Mutex
+	authVerifyTimestampsMu       sync.Mutex
+	lastVerifiedAt               time.Time
+	lastWebViewRefreshAt         time.Time
+	lastWebViewSignedOutAt       time.Time
+	authRecoverMu                sync.Mutex
+	authRecoveryInFlight         bool
+	lastAuthRecoveryAt           time.Time
+	authCancel                   context.CancelFunc
+	authAutoRefreshCancel        context.CancelFunc
+	authAutoRefreshRunning       bool
+	authResumeTimer              *time.Timer
+	authRefreshInterval          time.Duration
+	authWebViewKeepAliveInterval time.Duration
+	webViewCancel                func()
+	authGen                      atomic.Uint64
+	webViewLoginFn               func(*mygo.Window, func(string), func(auth.WebViewLoginResult, error)) func()
+	webViewRefreshFn             func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error)
 
 	historyMu      sync.Mutex
 	historySync    syncRunner
@@ -109,10 +118,14 @@ type Store struct {
 	editSongLibFn       func(context.Context, string) error
 	resolveSongTokensFn func(context.Context, string) (string, string, error)
 
-	lyricsFetcherMu  sync.RWMutex
-	amLyricsFetcher  *amlyrics.Fetcher
-	lyricsTranslator *amlyrics.Translator
-	lyricsSources    map[string]string
+	lyricsFetcherMu   sync.RWMutex
+	amLyricsFetcher   *amlyrics.Fetcher
+	lyricsTranslator  *amlyrics.Translator
+	lyricsSources     map[string]string
+	lyricsBaseVideoID string
+	lyricsBaseSources []*amlyrics.SourceResult
+	lyricsVisible     atomic.Bool
+	lyricsVisTracked  atomic.Bool
 
 	eqMu            sync.RWMutex
 	trackEqualizers map[string]domain.EqualizerSettings
@@ -257,6 +270,7 @@ type Store struct {
 	LyricsShowTranslations    *ui.Signal[bool]
 	LyricsDisplayMode         *ui.Signal[domain.LyricsDisplayMode]
 	LyricsTranslationLanguage *ui.Signal[string]
+	LyricsTranslating         *ui.Signal[bool]
 	LyricsProviderOrder       *ui.Signal[[]string]
 	ArtworkCacheBytes         *ui.Signal[int64]
 	LyricsCacheBytes          *ui.Signal[int64]
@@ -374,8 +388,10 @@ func NewStore(
 		losslessAutoLoginFn: lossless.OpenChallengeHidden,
 		openExternalFn:      mygo.Shell.OpenExternal,
 
-		webViewLoginFn:   auth.OpenWebViewLogin,
-		webViewRefreshFn: auth.RefreshWebViewSession,
+		webViewLoginFn:               auth.OpenWebViewLogin,
+		webViewRefreshFn:             auth.RefreshWebViewSession,
+		authRefreshInterval:          defaultAuthRefreshInterval,
+		authWebViewKeepAliveInterval: defaultAuthWebViewKeepAliveInterval,
 
 		AuthDialog:        ui.NewSignal(false),
 		Account:           ui.NewSignalFunc[*domain.AccountInfo](nil, nil),
@@ -483,6 +499,7 @@ func NewStore(
 		LyricsShowTranslations:    ui.NewSignal(initialLyricsMode.Enabled()),
 		LyricsDisplayMode:         ui.NewSignal(initialLyricsMode),
 		LyricsTranslationLanguage: ui.NewSignal(domain.NormalizeLyricsTranslationLanguage(initial.LyricsTranslationLanguage)),
+		LyricsTranslating:         ui.NewSignal(false),
 		LyricsProviderOrder:       ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
 		ArtworkCacheBytes:         ui.NewSignal(int64(0)),
 		LyricsCacheBytes:          ui.NewSignal(int64(0)),
@@ -588,11 +605,54 @@ func (s *Store) SetPoster(post func(func()), toast func(string)) {
 	}
 }
 
-// SetWindow attaches the host application window used to anchor out-of-window flyout popovers.
+// SetWindow attaches the host application window used to anchor out-of-window flyout popovers
+// and triggers stale YouTube Music session refresh when the window regains focus.
 func (s *Store) SetWindow(w *mygo.Window) {
 	s.winMu.Lock()
+	prevOff := s.winFocusOff
 	s.win = w
+	s.winFocusOff = nil
 	s.winMu.Unlock()
+	if prevOff != nil {
+		prevOff()
+	}
+	if w != nil {
+		off := w.OnFocus(s.RefreshAuthSessionOnResume)
+		s.winMu.Lock()
+		if s.win == w {
+			s.winFocusOff = off
+			s.winMu.Unlock()
+			return
+		}
+		s.winMu.Unlock()
+		if off != nil {
+			off()
+		}
+	}
+}
+
+func (s *Store) detachWindowFocus() {
+	s.winMu.Lock()
+	off := s.winFocusOff
+	s.winFocusOff = nil
+	s.winMu.Unlock()
+	if off != nil {
+		off()
+	}
+}
+
+// SetAuthRefreshIntervals overrides the periodic HTTP scope refresh interval and
+// proactive hidden-WebView keep-alive interval (primarily for tests). A webViewInterval
+// of 0 disables proactive hidden-WebView keep-alive.
+func (s *Store) SetAuthRefreshIntervals(scopeInterval, webViewInterval time.Duration) {
+	s.authMu.Lock()
+	if scopeInterval > 0 {
+		s.authRefreshInterval = scopeInterval
+	}
+	if webViewInterval >= 0 {
+		s.authWebViewKeepAliveInterval = webViewInterval
+	}
+	s.authMu.Unlock()
 }
 
 // Window returns the attached host application window, if any.
@@ -775,6 +835,102 @@ func (s *Store) lyricsTrans() *amlyrics.Translator {
 	t := s.lyricsTranslator
 	s.lyricsFetcherMu.RUnlock()
 	return t
+}
+
+func cloneLyricsSource(src *amlyrics.SourceResult) *amlyrics.SourceResult {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Songwriters != nil {
+		cp.Songwriters = slices.Clone(src.Songwriters)
+	}
+	if src.Lines != nil {
+		cp.Lines = make([]amlyrics.Line, len(src.Lines))
+		for i, ln := range src.Lines {
+			if ln.Syllables != nil {
+				ln.Syllables = slices.Clone(ln.Syllables)
+			}
+			if ln.BackgroundSyllables != nil {
+				ln.BackgroundSyllables = slices.Clone(ln.BackgroundSyllables)
+			}
+			cp.Lines[i] = ln
+		}
+	}
+	return &cp
+}
+
+func cloneLyricsSourcesSlice(in []*amlyrics.SourceResult) []*amlyrics.SourceResult {
+	if in == nil {
+		return nil
+	}
+	out := make([]*amlyrics.SourceResult, len(in))
+	for i, src := range in {
+		out[i] = cloneLyricsSource(src)
+	}
+	return out
+}
+
+func (s *Store) setLyricsBaseSources(videoID string, sources []*amlyrics.SourceResult) {
+	s.lyricsFetcherMu.Lock()
+	s.lyricsBaseVideoID = videoID
+	s.lyricsBaseSources = cloneLyricsSourcesSlice(sources)
+	s.lyricsFetcherMu.Unlock()
+}
+
+func (s *Store) lyricsBaseSourceFor(videoID string, activeIdx int, provider string, fallback *amlyrics.SourceResult) *amlyrics.SourceResult {
+	s.lyricsFetcherMu.Lock()
+	defer s.lyricsFetcherMu.Unlock()
+	if s.lyricsBaseVideoID != videoID || len(s.lyricsBaseSources) == 0 {
+		if fallback != nil {
+			s.lyricsBaseVideoID = videoID
+			s.lyricsBaseSources = []*amlyrics.SourceResult{cloneLyricsSource(fallback)}
+			return cloneLyricsSource(fallback)
+		}
+		return nil
+	}
+	if activeIdx >= 0 && activeIdx < len(s.lyricsBaseSources) {
+		if b := s.lyricsBaseSources[activeIdx]; b != nil && b.Provider == provider {
+			return cloneLyricsSource(b)
+		}
+	}
+	for _, b := range s.lyricsBaseSources {
+		if b != nil && b.Provider == provider {
+			return cloneLyricsSource(b)
+		}
+	}
+	if fallback != nil {
+		cp := cloneLyricsSource(fallback)
+		s.lyricsBaseSources = append(s.lyricsBaseSources, cloneLyricsSource(fallback))
+		return cp
+	}
+	return nil
+}
+
+// SetLyricsVisible reports whether a lyrics UI panel is currently visible to the user,
+// deferring lyrics translation/romanization (and missing initial lyrics load) until opened.
+func (s *Store) SetLyricsVisible(visible bool) {
+	s.lyricsVisTracked.Store(true)
+	prev := s.lyricsVisible.Swap(visible)
+	if !visible || prev {
+		return
+	}
+	s.runUI(func() {
+		if tr := s.CurrentTrack.Peek(); tr != nil && tr.ID != "" {
+			ls := s.LyricsState.Peek()
+			dom := s.Lyrics.Peek()
+			hasDom := dom.VideoID == tr.ID && (dom.Loading || len(dom.Synced) > 0 || dom.Plain != "" || dom.Err != "")
+			if ls.VideoID != tr.ID && !ls.Loading && !hasDom {
+				s.LoadLyricsForTrack(*tr)
+				return
+			}
+		}
+		s.ApplyLyricsTranslations()
+	})
+}
+
+func (s *Store) shouldAutoTranslateLyrics() bool {
+	return !s.lyricsVisTracked.Load() || s.lyricsVisible.Load()
 }
 
 // ResolvedLyricsState returns the active am-lyrics State, seamlessly converting domain.LyricsData

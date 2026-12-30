@@ -18,11 +18,13 @@ import (
 const YouTubeMusicSignInURL = "https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&prompt=select_account&continue=https%3A%2F%2Fmusic.youtube.com%2F"
 
 const (
-	ytmusicWebViewSessionName = "ytmusic-auth"
-	hiddenRefreshTimeout      = 12 * time.Second
-	hiddenRefreshPollInterval = 350 * time.Millisecond
-	hiddenGoogleLoginSettle   = 1500 * time.Millisecond
-	hiddenSignedOutSettle     = 2 * time.Second
+	ytmusicWebViewSessionName     = "ytmusic-auth"
+	hiddenRefreshTimeout          = 18 * time.Second
+	hiddenRefreshPollInterval     = 350 * time.Millisecond
+	hiddenRefreshPostLoadSettle   = 1500 * time.Millisecond
+	hiddenRefreshLoggedInFallback = 8 * time.Second
+	hiddenGoogleLoginSettle       = 1500 * time.Millisecond
+	hiddenSignedOutSettle         = 2 * time.Second
 )
 
 var (
@@ -362,6 +364,8 @@ func RefreshWebViewSession(ctx context.Context, parent *mygo.Window) (WebViewLog
 		lastURL          string
 		googleLoginAt    time.Time
 		musicSignedOutAt time.Time
+		musicLoadedAt    time.Time
+		firstLoggedInAt  time.Time
 	)
 
 	finish := func(res WebViewLoginResult, err error) {
@@ -402,8 +406,21 @@ func RefreshWebViewSession(ctx context.Context, parent *mygo.Window) (WebViewLog
 				return
 			}
 			if probe.HasCfg && probe.LoggedIn {
-				if res, ok := captureMusicSessionResult(sess, probe); ok {
-					finish(res, nil)
+				mu.Lock()
+				if firstLoggedInAt.IsZero() {
+					firstLoggedInAt = time.Now()
+				}
+				loadedAt := musicLoadedAt
+				loggedInAt := firstLoggedInAt
+				mu.Unlock()
+				deadline, hasDeadline := rCtx.Deadline()
+				nearDeadline := hasDeadline && time.Until(deadline) <= 2*time.Second
+				settledAfterLoad := !loadedAt.IsZero() && time.Since(loadedAt) >= hiddenRefreshPostLoadSettle
+				fallbackReady := time.Since(loggedInAt) >= hiddenRefreshLoggedInFallback
+				if settledAfterLoad || fallbackReady || nearDeadline {
+					if res, ok := captureMusicSessionResult(sess, probe); ok {
+						finish(res, nil)
+					}
 				}
 				return
 			}
@@ -434,6 +451,8 @@ func RefreshWebViewSession(ctx context.Context, parent *mygo.Window) (WebViewLog
 			}
 			if !isMusicYouTubeURL(rawURL) {
 				musicSignedOutAt = time.Time{}
+				musicLoadedAt = time.Time{}
+				firstLoggedInAt = time.Time{}
 			}
 			mu.Unlock()
 		})
@@ -443,7 +462,17 @@ func RefreshWebViewSession(ctx context.Context, parent *mygo.Window) (WebViewLog
 			if isInteractiveGoogleLoginURL(raw) && googleLoginAt.IsZero() {
 				googleLoginAt = time.Now()
 			}
+			scheduleSettle := false
+			if isMusicYouTubeURL(raw) && musicLoadedAt.IsZero() {
+				musicLoadedAt = time.Now()
+				scheduleSettle = true
+			}
 			mu.Unlock()
+			if scheduleSettle {
+				time.AfterFunc(hiddenRefreshPostLoadSettle, func() {
+					checkState(true)
+				})
+			}
 			checkState(true)
 		})
 	}

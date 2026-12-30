@@ -1,6 +1,7 @@
 package state
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"os"
@@ -18,6 +19,7 @@ import (
 const (
 	pageCacheDiskMaxBytes  = 32 << 20
 	pageCacheDiskTTL       = 14 * 24 * time.Hour
+	pageCacheMemEntries    = 8
 	pageRefreshQueueCap    = 32
 	pageRefreshWorkers     = 2
 	pageRefreshCooldown    = 30 * time.Second
@@ -41,14 +43,22 @@ type pageRefreshJob struct {
 	onFresh func(any)
 }
 
-// pageCache implements disk-only stale-while-revalidate caching with a
-// compressed DiskCache and a bounded background refresh queue.
+type pageMemEntry struct {
+	key  string
+	data json.RawMessage
+	cont *pages.PageContinuation
+}
+
+// pageCache implements stale-while-revalidate caching with a small hot in-memory
+// LRU in front of a compressed DiskCache and a bounded background refresh queue.
 type pageCache struct {
 	disk *cache.DiskCache
 
 	ioMu sync.RWMutex
 
 	mu         sync.Mutex
+	memItems   map[string]*list.Element
+	memOrder   *list.List
 	queued     map[string]struct{}
 	lastQueued map[string]time.Time
 	queue      chan pageRefreshJob
@@ -69,12 +79,76 @@ func newPageCache(dir string) *pageCache {
 	}
 	return &pageCache{
 		disk:       disk,
+		memItems:   make(map[string]*list.Element),
+		memOrder:   list.New(),
 		queued:     make(map[string]struct{}),
 		lastQueued: make(map[string]time.Time),
 		queue:      make(chan pageRefreshJob, pageRefreshQueueCap),
 		workerCtx:  ctx,
 		cancel:     cancel,
 	}
+}
+
+func cloneRawJSON(data json.RawMessage) json.RawMessage {
+	if len(data) == 0 {
+		return nil
+	}
+	cp := make(json.RawMessage, len(data))
+	copy(cp, data)
+	return cp
+}
+
+func (pc *pageCache) getMem(key string) (json.RawMessage, *pages.PageContinuation, bool) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if el, ok := pc.memItems[key]; ok {
+		pc.memOrder.MoveToFront(el)
+		e := el.Value.(*pageMemEntry)
+		return e.data, e.cont, true
+	}
+	return nil, nil, false
+}
+
+func (pc *pageCache) putMem(key string, data json.RawMessage, cont *pages.PageContinuation) {
+	if key == "" || len(data) == 0 {
+		return
+	}
+	cloned := cloneRawJSON(data)
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	if el, ok := pc.memItems[key]; ok {
+		e := el.Value.(*pageMemEntry)
+		e.data = cloned
+		e.cont = cont
+		pc.memOrder.MoveToFront(el)
+		return
+	}
+	el := pc.memOrder.PushFront(&pageMemEntry{key: key, data: cloned, cont: cont})
+	pc.memItems[key] = el
+	for pc.memOrder.Len() > pageCacheMemEntries {
+		back := pc.memOrder.Back()
+		if back == nil {
+			break
+		}
+		pc.memOrder.Remove(back)
+		delete(pc.memItems, back.Value.(*pageMemEntry).key)
+	}
+}
+
+func (pc *pageCache) deleteMem(key string) {
+	pc.mu.Lock()
+	if el, ok := pc.memItems[key]; ok {
+		pc.memOrder.Remove(el)
+		delete(pc.memItems, key)
+	}
+	pc.mu.Unlock()
+}
+
+func (pc *pageCache) clearMem() {
+	pc.mu.Lock()
+	clear(pc.memItems)
+	pc.memOrder.Init()
+	pc.mu.Unlock()
 }
 
 func (pc *pageCache) Dir() string {
@@ -95,6 +169,12 @@ func (pc *pageCache) HasKey(key string) bool {
 	if pc == nil || key == "" || pc.disk == nil {
 		return false
 	}
+	pc.mu.Lock()
+	_, inMem := pc.memItems[key]
+	pc.mu.Unlock()
+	if inMem {
+		return true
+	}
 	info, err := os.Stat(pc.disk.KeyPath(key))
 	return err == nil && !info.IsDir()
 }
@@ -102,6 +182,13 @@ func (pc *pageCache) HasKey(key string) bool {
 func (pc *pageCache) Get(key string, dst any) (*pages.PageContinuation, bool) {
 	if pc == nil || key == "" || pc.disk == nil {
 		return nil, false
+	}
+	if data, cont, ok := pc.getMem(key); ok {
+		if dst != nil && json.Unmarshal(data, dst) != nil {
+			pc.Delete(key)
+			return nil, false
+		}
+		return cont, true
 	}
 	raw, ok := pc.disk.Get(key)
 	if !ok || len(raw) == 0 {
@@ -113,6 +200,7 @@ func (pc *pageCache) Get(key string, dst any) (*pages.PageContinuation, bool) {
 			pc.Delete(key)
 			return nil, false
 		}
+		pc.putMem(key, env.Data, env.Cont)
 		return env.Cont, true
 	}
 	// Backwards-compatible fallback for legacy raw JSON entries without envelope.
@@ -120,6 +208,7 @@ func (pc *pageCache) Get(key string, dst any) (*pages.PageContinuation, bool) {
 		pc.Delete(key)
 		return nil, false
 	}
+	pc.putMem(key, json.RawMessage(raw), nil)
 	return nil, true
 }
 
@@ -147,6 +236,7 @@ func (pc *pageCache) PutEpoch(epoch uint64, key string, val any, cont *pages.Pag
 	if pc.closed.Load() || pc.epoch.Load() != epoch {
 		return
 	}
+	pc.putMem(key, data, cont)
 	_ = pc.disk.Put(key, payload)
 }
 
@@ -155,6 +245,10 @@ func (pc *pageCache) Delete(key string) {
 		return
 	}
 	pc.mu.Lock()
+	if el, ok := pc.memItems[key]; ok {
+		pc.memOrder.Remove(el)
+		delete(pc.memItems, key)
+	}
 	delete(pc.lastQueued, key)
 	pc.mu.Unlock()
 	if pc.disk == nil {
@@ -171,6 +265,8 @@ func (pc *pageCache) Clear() {
 	}
 	pc.epoch.Add(1)
 	pc.mu.Lock()
+	clear(pc.memItems)
+	pc.memOrder.Init()
 	clear(pc.queued)
 	clear(pc.lastQueued)
 	pc.mu.Unlock()

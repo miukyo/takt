@@ -28,6 +28,14 @@ var (
 	coverBgValuesPool sync.Pool
 )
 
+// PrewarmShaders compiles the package's lazy Kage shaders ahead of first paint.
+// Safe to call from a background goroutine.
+func PrewarmShaders() {
+	ensureCoverBlurShaders()
+	ensureCoverBgShader()
+	ensureMeterShader()
+}
+
 func ensureCoverBlurShaders() {
 	coverBlurShadersOnce.Do(func() {
 		// coverDownShader runs an alias-free 4×4 box-filter downsample from the source cover into 64×64.

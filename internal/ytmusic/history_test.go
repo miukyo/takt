@@ -6,7 +6,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miukyo/innertubex/extraction"
 )
@@ -246,5 +248,238 @@ func TestHistoryFetchAndDedupe(t *testing.T) {
 	}
 	if page.Tracks[0].ID != "vid11111111" || page.Tracks[1].ID != "vid22222222" || page.Tracks[2].ID != "vid33333333" {
 		t.Fatalf("unexpected history track order: %+v", page.Tracks)
+	}
+}
+
+func TestResolvePlaybackTrackingSendsSignatureTimestampAndRetriesOnStaleSTS(t *testing.T) {
+	var watchCalls atomic.Int32
+	var playerBodies []string
+	var serveNewSTS atomic.Bool
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/watch":
+			watchCalls.Add(1)
+			sts := "20111"
+			if serveNewSTS.Load() {
+				sts = "20222"
+			}
+			body := `<html><script>ytcfg.set({"VISITOR_DATA":"vd","INNERTUBE_CLIENT_VERSION":"2.20261201.00.00","PLAYER_JS_URL":"/s/player/abcd1234/player_ias.vflset/en_US/base.js","STS":` + sts + `});</script></html>`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		case strings.Contains(r.URL.Path, "/youtubei/v1/player"):
+			raw, _ := io.ReadAll(r.Body)
+			bodyStr := string(raw)
+			playerBodies = append(playerBodies, bodyStr)
+			if strings.Contains(bodyStr, `"signatureTimestamp":20222`) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body: io.NopCloser(strings.NewReader(`{
+						"playbackTracking": {
+							"videostatsPlaybackUrl": {"baseUrl": "https://s.youtube.com/api/stats/playback?docid=vid11111111&ei=fresh"},
+							"videostatsWatchtimeUrl": {"baseUrl": "https://s.youtube.com/api/stats/watchtime?docid=vid11111111&ei=fresh"},
+							"atrUrl": {"baseUrl": "https://s.youtube.com/api/stats/atr?docid=vid11111111&ei=fresh", "elapsedMediaTimeSeconds": 7}
+						}
+					}`)),
+				}, nil
+			}
+			// Simulate stale STS: HTTP 200 without playbackTracking.
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"playabilityStatus":{"status":"UNPLAYABLE"}}`)),
+			}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+		}
+	})}
+	c := newClientWithHTTP(hc)
+	defer c.Close()
+	if err := c.SetAuthSession("SAPISID=sap-val; SID=sid-val", "", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession: %v", err)
+	}
+
+	// Fresh watch-page fetch sends STS 20111 in the player body and caches it.
+	if _, err := c.ResolvePlaybackTracking(context.Background(), "vid11111111", "PL1", nil); err != nil {
+		t.Fatalf("ResolvePlaybackTracking initial error: %v", err)
+	}
+	if len(playerBodies) != 1 || !strings.Contains(playerBodies[0], `"signatureTimestamp":20111`) || watchCalls.Load() != 1 {
+		t.Fatalf("expected fresh watch STS 20111 sent on first call, watch=%d bodies=%v", watchCalls.Load(), playerBodies)
+	}
+
+	// When cached STS 20111 is stale and YouTube omits playbackTracking, force-refresh fetches 20222 and retries.
+	serveNewSTS.Store(true)
+	got, err := c.ResolvePlaybackTracking(context.Background(), "vid11111111", "PL1", nil)
+	if err != nil {
+		t.Fatalf("ResolvePlaybackTracking stale-cache retry error: %v", err)
+	}
+	if len(playerBodies) != 3 {
+		t.Fatalf("expected 3 total player calls (initial + stale cache + refreshed STS), got %d: %v", len(playerBodies), playerBodies)
+	}
+	if !strings.Contains(playerBodies[1], `"signatureTimestamp":20111`) || !strings.Contains(playerBodies[2], `"signatureTimestamp":20222`) || watchCalls.Load() != 2 {
+		t.Fatalf("unexpected signatureTimestamp retry sequence: watch=%d bodies=%v", watchCalls.Load(), playerBodies)
+	}
+	if got == nil || !strings.Contains(got.PlaybackURL, "ei=fresh") {
+		t.Fatalf("unexpected tracking: %+v", got)
+	}
+	if delay := c.AtrDelaySeconds(got); delay != 7 {
+		t.Fatalf("AtrDelaySeconds = %.1f, want 7", delay)
+	}
+}
+
+func TestResolvePlaybackTrackingSkipsUsedCPNStaleAndCachedStream(t *testing.T) {
+	var playerCalls atomic.Int32
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/watch":
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(r.URL.Path, "/youtubei/v1/player"):
+			playerCalls.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{
+					"playbackTracking": {
+						"videostatsPlaybackUrl": {"baseUrl": "https://s.youtube.com/api/stats/playback?docid=vid11111111&ei=new"},
+						"videostatsWatchtimeUrl": {"baseUrl": "https://s.youtube.com/api/stats/watchtime?docid=vid11111111&ei=new"}
+					}
+				}`)),
+			}, nil
+		case strings.Contains(r.URL.Path, "/api/stats/"):
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+	})}
+	c := newClientWithHTTP(hc)
+	defer c.Close()
+	if err := c.SetAuthSession("SAPISID=sap-val; SID=sid-val", "", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession: %v", err)
+	}
+
+	orig := &extraction.ExtractedStream{
+		VideoID:    "vid11111111",
+		ClientName: "WEB_REMIX",
+		AudioURL:   "https://example.com/audio.m4a",
+		PlaybackTracking: &extraction.PlaybackTrackingData{
+			ClientPlaybackNonce: "cpn-reused",
+			PlaybackURL:         "https://s.youtube.com/api/stats/playback?docid=vid11111111",
+			WatchtimeURL:        "https://s.youtube.com/api/stats/watchtime?docid=vid11111111",
+			ResolvedAtEpochMs:   time.Now().UnixMilli(),
+		},
+	}
+
+	// Caching a resolved stream must strip PlaybackTracking so replays mint fresh CPNs.
+	c.storeCachedStream("vid11111111", orig)
+	cached := c.cachedStream("vid11111111", nil)
+	if cached == nil || cached.PlaybackTracking != nil {
+		t.Fatalf("expected cached stream PlaybackTracking stripped, got %+v", cached)
+	}
+
+	// Reporting start marks CPN as used, so subsequent ResolvePlaybackTracking fetches fresh tracking.
+	if err := c.ReportPlaybackStart(context.Background(), orig.PlaybackTracking, "PL1", 140, 0); err != nil {
+		t.Fatalf("ReportPlaybackStart: %v", err)
+	}
+	fresh, err := c.ResolvePlaybackTracking(context.Background(), "vid11111111", "PL1", orig)
+	if err != nil {
+		t.Fatalf("ResolvePlaybackTracking(used CPN): %v", err)
+	}
+	if playerCalls.Load() != 1 || fresh == nil || fresh.ClientPlaybackNonce == "cpn-reused" {
+		t.Fatalf("expected fresh tracking for used CPN, calls=%d fresh=%+v", playerCalls.Load(), fresh)
+	}
+
+	// Pre-auth tracking must not be reused.
+	preAuthStream := &extraction.ExtractedStream{
+		VideoID:    "vid11111111",
+		ClientName: "WEB_REMIX",
+		PlaybackTracking: &extraction.PlaybackTrackingData{
+			ClientPlaybackNonce: "cpn-preauth",
+			PlaybackURL:         "https://s.youtube.com/api/stats/playback?docid=vid11111111",
+			WatchtimeURL:        "https://s.youtube.com/api/stats/watchtime?docid=vid11111111",
+			ResolvedAtEpochMs:   c.lastAuthChangedAtMs.Load() - 5000,
+		},
+	}
+	fresh2, err := c.ResolvePlaybackTracking(context.Background(), "vid11111111", "PL1", preAuthStream)
+	if err != nil || playerCalls.Load() != 2 || fresh2 == nil || fresh2.ClientPlaybackNonce == "cpn-preauth" {
+		t.Fatalf("expected pre-auth tracking refreshed, calls=%d fresh2=%+v err=%v", playerCalls.Load(), fresh2, err)
+	}
+}
+
+func TestReportStatsRetriesTransientAuthAndSendsAtr(t *testing.T) {
+	prevDelay := statsRetryBaseDelay
+	statsRetryBaseDelay = time.Millisecond
+	t.Cleanup(func() { statsRetryBaseDelay = prevDelay })
+
+	var startCalls, wtCalls, atrCalls, scopeCalls atomic.Int32
+	var gotStartCver, gotStartHeaderVer, gotAtrAuth string
+	hc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com" && r.URL.Path == "/":
+			scopeCalls.Add(1)
+			body := `<script>ytcfg.set({"LOGGED_IN":true,"INNERTUBE_CLIENT_VERSION":"1.20261230.99.00"});</script>`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/html"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, nil
+		case strings.Contains(r.URL.Path, "/api/stats/playback"):
+			if startCalls.Add(1) == 1 {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			gotStartCver = r.URL.Query().Get("cver")
+			gotStartHeaderVer = r.Header.Get("X-YouTube-Client-Version")
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(r.URL.Path, "/api/stats/watchtime"):
+			if wtCalls.Add(1) == 1 {
+				return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		case strings.Contains(r.URL.Path, "/api/stats/atr"):
+			atrCalls.Add(1)
+			gotAtrAuth = r.Header.Get("Authorization")
+			if r.URL.Host != "music.youtube.com" || r.URL.Query().Get("cpn") != "cpn-atr" {
+				t.Errorf("unexpected atr URL: %s", r.URL.String())
+			}
+			return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+	})}
+	c := newClientWithHTTP(hc)
+	defer c.Close()
+	if err := c.SetAuthSession("SAPISID=sap-val; SID=sid-val", "", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession: %v", err)
+	}
+	c.it.SetWebRemixClientVersion("1.20261230.99.00")
+
+	tracking := &extraction.PlaybackTrackingData{
+		ClientPlaybackNonce: "cpn-atr",
+		PlaybackURL:         "https://s.youtube.com/api/stats/playback?ns=yt",
+		WatchtimeURL:        "https://s.youtube.com/api/stats/watchtime?ns=yt",
+	}
+	c.recordAtrMeta("cpn-atr", "https://s.youtube.com/api/stats/atr?docid=vid11111111", 5)
+
+	if err := c.ReportPlaybackStart(context.Background(), tracking, "PL1", 140, 0); err != nil {
+		t.Fatalf("ReportPlaybackStart with 503 retry: %v", err)
+	}
+	if startCalls.Load() != 2 || gotStartCver != "1.20261230.99.00" || gotStartHeaderVer != "1.20261230.99.00" {
+		t.Fatalf("unexpected start retry/version: calls=%d cver=%q hdr=%q", startCalls.Load(), gotStartCver, gotStartHeaderVer)
+	}
+
+	if err := c.ReportWatchtime(context.Background(), tracking, 0, 10, 10, 10, 140, false); err != nil {
+		t.Fatalf("ReportWatchtime with 401 refresh retry: %v", err)
+	}
+	if wtCalls.Load() != 2 || scopeCalls.Load() != 1 {
+		t.Fatalf("expected 401 to trigger scope refresh and retry, wt=%d scope=%d", wtCalls.Load(), scopeCalls.Load())
+	}
+
+	if err := c.ReportPlaybackAtr(context.Background(), tracking); err != nil {
+		t.Fatalf("ReportPlaybackAtr: %v", err)
+	}
+	if atrCalls.Load() != 1 || !strings.HasPrefix(gotAtrAuth, "SAPISIDHASH ") {
+		t.Fatalf("unexpected atr call: calls=%d auth=%q", atrCalls.Load(), gotAtrAuth)
 	}
 }

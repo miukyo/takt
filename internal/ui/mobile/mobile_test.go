@@ -50,6 +50,7 @@ func newMobileTester(t *testing.T, withPlayer bool) (*state.Store, *ui.Tester) {
 		t.Cleanup(eng.Close)
 	}
 	st := state.NewStore(nil, eng, nil, lib, snap)
+	st.SetLyricsTranslator(nil)
 	st.BrowseData.Set(domain.BrowseData{
 		Title: "Home",
 		Chips: []domain.BrowseLink{{Title: "Relax", Params: "relax-1"}, {Title: "Focus", Params: "focus-1"}},

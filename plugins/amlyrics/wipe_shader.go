@@ -71,6 +71,16 @@ var (
 
 const atlasSpriteStride = 12
 
+// PrewarmShaders compiles the package's lazy Kage shaders ahead of first paint.
+// Safe to call from a background goroutine.
+func PrewarmShaders() {
+	ensureWipeShader()
+	ensureDotsShader()
+	ensureGlyphBakeShader()
+	ensureGlyphBlur1DShader()
+	ensureLyricAtlasShader()
+}
+
 func ensureWipeShader() {
 	wipeOnce.Do(func() {
 		wipeShader = shader.MustCompile(`package main

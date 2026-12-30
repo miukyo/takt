@@ -3,16 +3,20 @@ package state
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
 
 	"takt/internal/auth"
+	"takt/internal/cache"
 	"takt/internal/domain"
 	"takt/internal/integrations"
 	"takt/internal/integrations/discord"
@@ -525,6 +529,7 @@ func TestPerSongLyricsSourcePersistenceAndAutoSelect(t *testing.T) {
 	libPath := filepath.Join(t.TempDir(), "library.json")
 	lib1 := storage.NewStore(libPath)
 	st1 := NewStore(nil, nil, nil, lib1, domain.LibrarySnapshot{Volume: 0.7})
+	st1.SetLyricsTranslator(nil)
 	st1.SetLyricsFetcher(newFetcher(nil))
 	done1 := attachPoster(st1)
 
@@ -567,6 +572,7 @@ func TestPerSongLyricsSourcePersistenceAndAutoSelect(t *testing.T) {
 	// 5. Simulated restart restores override from disk snapshot and disk lyrics cache.
 	lib2 := storage.NewStore(libPath)
 	st2 := NewStore(nil, nil, nil, lib2, loaded)
+	st2.SetLyricsTranslator(nil)
 	st2.SetLyricsFetcher(newFetcher(loaded.LyricsProviderOrder))
 	done2 := attachPoster(st2)
 
@@ -608,4 +614,177 @@ func TestPerSongLyricsSourcePersistenceAndAutoSelect(t *testing.T) {
 	if got := storage.NewStore(libPath).Load().LyricsSources; got != nil {
 		t.Fatalf("expected LyricsSources cleared after cycling to index 0, got %+v", got)
 	}
+}
+
+func TestLyricsTranslationVisibilityLanguageSwitchAndProviderOrder(t *testing.T) {
+	var edgeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/edge":
+			edgeCalls.Add(1)
+			to := r.URL.Query().Get("to")
+			var req []string
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			resp := make([]map[string]any, len(req))
+			for i, txt := range req {
+				out := to + ":" + txt
+				if to == "ja" {
+					out = txt
+				}
+				resp[i] = map[string]any{
+					"detectedLanguage": map[string]any{"language": "ja", "score": 1.0},
+					"translations":     []map[string]any{{"text": out}},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{
+		LyricsDisplayMode:         domain.LyricsModeBoth,
+		LyricsTranslationLanguage: "en",
+	})
+	st.SetLyricsTranslator(amlyrics.NewTranslator(amlyrics.TranslatorConfig{
+		HTTPClient:       srv.Client(),
+		EdgeTranslateURL: srv.URL + "/edge",
+		CacheDir:         t.TempDir(),
+	}))
+	st.SetPoster(func(fn func()) { fn() }, nil)
+
+	waitIdle := func(timeout time.Duration) {
+		t.Helper()
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			if !st.LyricsTranslating.Peek() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for LyricsTranslating to clear")
+	}
+
+	// Visibility gating: hidden lyrics must not trigger translation requests on LoadLyricsForTrack.
+	st.SetLyricsVisible(false)
+	lyricsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/get") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"syncedLyrics": "[00:01.00] 君が好き\n[00:04.00] ありがとう\n",
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer lyricsSrv.Close()
+	st.SetLyricsFetcher(amlyrics.NewFetcher(amlyrics.FetcherConfig{
+		HTTPClient:       lyricsSrv.Client(),
+		LRCLIBBase:       lyricsSrv.URL,
+		LRCRedBase:       lyricsSrv.URL,
+		BetterLyricsBase: lyricsSrv.URL,
+		BiniLyricsBase:   lyricsSrv.URL,
+		UnisonBase:       lyricsSrv.URL,
+		SimpMusicBase:    lyricsSrv.URL,
+		KPoeBases:        []string{lyricsSrv.URL},
+		KuGouSearchBase:  lyricsSrv.URL,
+		KuGouLyricsBase:  lyricsSrv.URL,
+		MegalobizBase:    lyricsSrv.URL,
+		GeniusBase:       lyricsSrv.URL,
+		CacheDir:         t.TempDir(),
+	}))
+	tr := domain.Track{ID: "vid-tr-1", Title: "Song", Artists: []domain.ArtistRef{{Name: "Artist"}}, DurationSec: 120}
+	st.CurrentTrack.Set(&tr)
+	st.LoadLyricsForTrack(tr)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !st.LyricsState.Peek().Loading && st.LyricsState.Peek().Active() != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if edgeCalls.Load() != 0 {
+		t.Fatalf("expected 0 translation calls while lyrics hidden, got %d", edgeCalls.Load())
+	}
+
+	// Opening lyrics triggers on-demand translation & local romanization.
+	st.SetLyricsVisible(true)
+	waitIdle(5 * time.Second)
+	active := st.LyricsState.Peek().Active()
+	if active == nil || active.Lines[0].Translation != "en:君が好き" || active.Lines[0].Transliteration == "" {
+		t.Fatalf("expected en translation + local romanization, got %+v", active)
+	}
+
+	// Switching target language to "id" replaces translations cleanly.
+	st.SetLyricsTranslationLanguage("id")
+	waitIdle(5 * time.Second)
+	active = st.LyricsState.Peek().Active()
+	if active == nil || active.Lines[0].Translation != "id:君が好き" || active.TranslationLanguage != "id" {
+		t.Fatalf("expected id translation after language switch, got %+v", active)
+	}
+
+	// Switching to same language ("ja") clears stale "id" translation back to pristine base lines.
+	st.SetLyricsTranslationLanguage("ja")
+	waitIdle(5 * time.Second)
+	active = st.LyricsState.Peek().Active()
+	if active == nil || active.Lines[0].Translation != "" || active.TranslationLanguage != "" {
+		t.Fatalf("expected stale translation cleared on SameLanguage, got %+v", active)
+	}
+	if active.Lines[0].Transliteration == "" {
+		t.Fatal("expected romanization preserved after SameLanguage translation clear")
+	}
+
+	// SetLyricsProviderOrder re-runs ApplyLyricsTranslations for the newly active provider.
+	st.SetLyricsTranslationLanguage("en")
+	waitIdle(5 * time.Second)
+	st.setLyricsBaseSources("vid-order-tr", []*amlyrics.SourceResult{
+		{Provider: "lrc.red", IsWordSynced: true, Lines: []amlyrics.Line{{Text: "君が好き"}}},
+		{Provider: "BetterLyrics", IsWordSynced: true, Lines: []amlyrics.Line{{Text: "ありがとう"}}},
+	})
+	st.LyricsState.Set(amlyrics.State{
+		VideoID: "vid-order-tr",
+		Sources: []*amlyrics.SourceResult{
+			{Provider: "lrc.red", IsWordSynced: true, Lines: []amlyrics.Line{{Text: "君が好き"}}},
+			{Provider: "BetterLyrics", IsWordSynced: true, Lines: []amlyrics.Line{{Text: "ありがとう"}}},
+		},
+		ActiveIndex: 0,
+	})
+	st.MoveLyricsProvider("betterlyrics", -1)
+	waitIdle(5 * time.Second)
+	active = st.LyricsState.Peek().Active()
+	if active == nil || active.Provider != "BetterLyrics" || active.Lines[0].Translation != "en:ありがとう" {
+		t.Fatalf("expected SetLyricsProviderOrder to translate newly active provider, got %+v", active)
+	}
+
+	// RefreshCacheSizes includes lyrics-translations directory bytes.
+	tempCache := t.TempDir()
+	t.Setenv("LOCALAPPDATA", tempCache)
+	t.Setenv("XDG_CACHE_HOME", tempCache)
+	t.Setenv("HOME", tempCache)
+	lyrDir := cache.DefaultDir("lyrics")
+	trDir := cache.DefaultDir("lyrics-translations")
+	if err := os.MkdirAll(lyrDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lyrDir, "a.bin"), make([]byte, 123), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trDir, "b.bin"), make([]byte, 456), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st.RefreshCacheSizes()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if st.LyricsCacheBytes.Peek() == 579 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected LyricsCacheBytes=579 (lyrics+lyrics-translations), got %d", st.LyricsCacheBytes.Peek())
 }

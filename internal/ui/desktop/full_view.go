@@ -916,6 +916,7 @@ func fullViewRightPane(st *state.Store, metrics ui.Reader[fullViewMetrics], topM
 					ShowTranslations:   st.LyricsShowTranslations,
 					DisplayMode:        st.LyricsDisplayMode,
 					OnCycleDisplayMode: st.CycleLyricsDisplayMode,
+					Translating:        st.LyricsTranslating.Get,
 					TopMargin:          topMargin,
 					BottomMargin:       bottomMargin,
 					OnSeek: func(d time.Duration) {

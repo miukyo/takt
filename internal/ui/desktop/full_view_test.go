@@ -88,6 +88,7 @@ func TestFullViewSharedTextTransitionNoSquishOrJump(t *testing.T) {
 			Artists: []domain.ArtistRef{{ID: "ar1", Name: "Linkin Park"}},
 		}
 		st := state.NewStore(nil, nil, nil, lib, domain.LibrarySnapshot{Volume: 0.75})
+		st.SetLyricsTranslator(nil)
 		st.CurrentTrack.Set(&tr)
 		view := func() {
 			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGB(12, 12, 16))).Children(func() {

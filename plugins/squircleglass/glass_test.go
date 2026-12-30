@@ -583,3 +583,10 @@ func TestGlassAndSurfaceInteraction(t *testing.T) {
 		}
 	})
 }
+
+func TestPrewarmShaders(t *testing.T) {
+	PrewarmShaders()
+	if coverDownShader == nil || coverBlur1DShader == nil || coverBgShader == nil || meterShader == nil {
+		t.Fatal("expected all squircleglass lazy shaders compiled by PrewarmShaders")
+	}
+}

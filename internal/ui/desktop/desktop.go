@@ -57,6 +57,20 @@ func View(st *state.Store) {
 		return !st.SidebarCollapsed.Get()
 	})
 
+	lyricsVisible := ui.NewMemo(func() bool {
+		return (st.FullViewOpen.Get() && st.FullViewTab.Get() == 0) ||
+			(st.InspectorOpen.Get() && st.InspectorTab.Get() == 1)
+	})
+	ui.Watch(lyricsVisible.Get, func(on, _ bool) {
+		st.SetLyricsVisible(on)
+	})
+	ui.AfterFrame(func() {
+		st.SetLyricsVisible(lyricsVisible.Peek())
+	})
+	ui.OnCleanup(func() {
+		st.SetLyricsVisible(false)
+	})
+
 	registerShortcuts(st, c)
 
 	ui.Box().Style(

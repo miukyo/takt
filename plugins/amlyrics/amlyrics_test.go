@@ -1369,3 +1369,90 @@ func TestPrebakedAtlasBlurGlowAndZeroOffscreenLayers(t *testing.T) {
 	}
 	checkHygiene(t, tt)
 }
+
+func TestPrewarmShadersAndGroupedWordGluing(t *testing.T) {
+	PrewarmShaders()
+	if wipeShader == nil || dotsShader == nil || glyphBakeShader == nil || glyphBlur1DShader == nil || lyricAtlasShader == nil {
+		t.Fatal("expected all amlyrics lazy shaders compiled by PrewarmShaders")
+	}
+
+	st := s.Of(s.FontSize(28), s.FontWeight(s.Bold), s.LineHeight(1.22))
+	rows, _ := layoutWordRows([]Syllable{
+		{Text: "won", StartMs: 0, EndMs: 200, Part: true},
+		{Text: "der", StartMs: 200, EndMs: 400, Part: true},
+		{Text: "ful ", StartMs: 400, EndMs: 700},
+		{Text: "世界", StartMs: 800, EndMs: 1200},
+	}, st, 28, 400)
+	if len(rows) != 1 || len(rows[0].items) != 2 {
+		t.Fatalf("expected 1 row with 2 items (glued Latin + CJK), got %+v", rows)
+	}
+	glued := rows[0].items[0]
+	if glued.syl.Text != "wonderful" || len(glued.subSyls) != 3 {
+		t.Fatalf("unexpected glued syllable: %+v", glued)
+	}
+	prevX := float32(0)
+	for i, sub := range glued.subSyls {
+		if sub.x0 < prevX || sub.x1 < sub.x0 {
+			t.Fatalf("non-monotonic subSyl[%d]: %+v (prevX=%.2f)", i, sub, prevX)
+		}
+		prevX = sub.x1
+	}
+
+	// Oversized single token still splits across multiple rows.
+	longRows, _ := layoutWordRows([]Syllable{{Text: "Supercalifragilisticexpialidocious", EndMs: 1000}}, st, 28, 160)
+	if len(longRows) < 2 {
+		t.Fatalf("expected oversized token split across rows, got %d", len(longRows))
+	}
+}
+
+func TestMobileLyricsDeferredMeasureAndBudgetedBaking(t *testing.T) {
+	prevDefer := deferOffscreenWordMeasure
+	prevAtlas := maxAtlasBakesPerFrame
+	prevBlur := maxBlurBakesPerFrame
+	prevMobile := isMobileLyricsOS
+	t.Cleanup(func() {
+		deferOffscreenWordMeasure = prevDefer
+		maxAtlasBakesPerFrame = prevAtlas
+		maxBlurBakesPerFrame = prevBlur
+		isMobileLyricsOS = prevMobile
+	})
+	isMobileLyricsOS = true
+	deferOffscreenWordMeasure = true
+	maxAtlasBakesPerFrame = 1
+	maxBlurBakesPerFrame = 1
+
+	lines := make([]Line, 12)
+	for i := range lines {
+		start := int64(i * 3000)
+		lines[i] = Line{
+			Text:         fmt.Sprintf("Budgeted lyric line %d with words", i),
+			StartMs:      start,
+			EndMs:        start + 2500,
+			IsWordSynced: true,
+			Syllables: []Syllable{
+				{Text: "Budgeted ", StartMs: start, EndMs: start + 600},
+				{Text: "lyric ", StartMs: start + 600, EndMs: start + 1200},
+				{Text: fmt.Sprintf("line %d ", i), StartMs: start + 1200, EndMs: start + 1900},
+				{Text: "with words", StartMs: start + 1900, EndMs: start + 2500},
+			},
+		}
+	}
+	st := makeState("mobile-budget", &SourceResult{Provider: "test", IsWordSynced: true, IsLineSynced: true, Lines: lines}, 0)
+	pos, playing := ui.NewSignal(0.5), ui.NewSignal(false)
+	tt := mountLyrics(390, 600, s.RGB(0, 0, 0), true, nil, ViewOptions{
+		State: st.Get, PositionSec: pos.Get, Playing: playing.Get, BlurEnabled: func() bool { return true }, OnDarkBackdrop: true,
+	})
+	tt.SetDark(true)
+	advanceFrames(tt, 10, 16*time.Millisecond)
+	r0, ok := tt.Find("Budgeted lyric line 0 with words")
+	if !ok {
+		t.Fatalf("missing line 0, texts=%q", tt.Texts())
+	}
+	if sumRect(tt.Image(), r0, 390, 600) == 0 {
+		t.Fatal("expected visible pixels for budgeted lyric line 0")
+	}
+	if got := lyricRenderScale(3.0); got > 2.01 {
+		t.Fatalf("expected mobile lyricRenderScale capped <= 2.0, got %.3f", got)
+	}
+	checkHygiene(t, tt)
+}

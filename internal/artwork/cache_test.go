@@ -240,3 +240,41 @@ func TestCacheShrinksOversizedArtworkOnDisk(t *testing.T) {
 		t.Fatalf("expected disk cache hit without extra HTTP request, got %d hits", hits.Load())
 	}
 }
+
+func TestReleaseBitmapPixelsDoesNotInstallSyncRestore(t *testing.T) {
+	pngBytes := makeTestPNG(120, 120)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srv.Close()
+
+	c := NewCacheWithDir(t.TempDir())
+	url := srv.URL + "/cover.png"
+	ch := make(chan *ui.Bitmap, 1)
+	c.Fetch(url, func(bmp *ui.Bitmap) {
+		ch <- bmp
+	})
+	var bmp *ui.Bitmap
+	select {
+	case bmp = <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out fetching artwork")
+	}
+	if bmp == nil {
+		t.Fatal("expected non-nil bitmap")
+	}
+
+	c.ReleaseBitmapPixels(url, bmp)
+	if err := os.Remove(c.disk.KeyPath(url)); err != nil {
+		t.Fatalf("remove cached file: %v", err)
+	}
+
+	got, ok := c.Get(url)
+	if !ok || got != bmp {
+		t.Fatalf("expected bitmap retained in LRU cache, ok=%v", ok)
+	}
+	if w, h := ui.ImageSize(got); w <= 0 || h <= 0 {
+		t.Fatalf("expected intact bitmap dimensions, got %vx%v", w, h)
+	}
+}

@@ -20,6 +20,27 @@ import (
 // Enabled by default on Android where touch interaction should not trigger hover states.
 var DisableHover = runtime.GOOS == "android"
 
+var (
+	isMobileLyricsOS          = runtime.GOOS == "android" || runtime.GOOS == "ios"
+	deferOffscreenWordMeasure = isMobileLyricsOS
+	maxAtlasBakesPerFrame     = mobileDefaultInt(2, 0)
+	maxBlurBakesPerFrame      = mobileDefaultInt(1, 0)
+)
+
+func mobileDefaultInt(mobile, desktop int) int {
+	if isMobileLyricsOS {
+		return mobile
+	}
+	return desktop
+}
+
+func lyricRenderScale(pScale float32) float32 {
+	if isMobileLyricsOS {
+		return snapScaleBucket(min(pScale, 2.0))
+	}
+	return snapScaleBucket(min(pScale*1.15, 3.5))
+}
+
 const (
 	lyricBlurNearSigma = float32(1.0)
 	lyricBlurFarSigma  = float32(1.8)
@@ -39,6 +60,7 @@ type ViewOptions struct {
 	ShowTranslations   *ui.Signal[bool]                     // Legacy fallback signal for translation/romanization visibility.
 	DisplayMode        *ui.Signal[domain.LyricsDisplayMode] // Optional 4-way mode signal (both/romanization/translation/off).
 	OnCycleDisplayMode func()                               // Optional callback when clicking the footer mode pill; defaults to cycling DisplayMode.
+	Translating        func() bool                          // Optional reactive flag shown as "Translating…" in the footer mode pill.
 	SidePadding        float32                              // Optional horizontal padding around lyrics; zero uses the compact/default value.
 	BottomPad          float32
 	TopMargin          float32
@@ -161,12 +183,15 @@ func displayModeAltMask(mode domain.LyricsDisplayMode) uint8 {
 }
 
 type lineLayoutCache struct {
-	width    float32
-	fontSize float32
-	altMask  uint8
-	padX     float32
-	padY     float32
-	font     string
+	width      float32
+	capW       float32
+	boxW       float32
+	fontSize   float32
+	altMask    uint8
+	padX       float32
+	padY       float32
+	font       string
+	exactWords bool
 
 	leadRows  []visualRow
 	leadPlain *ui.TextLayout
@@ -182,18 +207,86 @@ type lineLayoutCache struct {
 	totalH float32
 }
 
-func buildWordRows(_ *ui.Painter, syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visualRow, float32) {
-	return layoutWordRows(syls, st, fontSize, maxW)
+type spaceWidthKey struct {
+	font     string
+	fontSize float32
+	weight   s.Weight
 }
 
-func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visualRow, float32) {
-	if len(syls) == 0 || maxW <= 0 {
-		return nil, 0
+var spaceWidthCache sync.Map
+
+func cachedSpaceWidth(key spaceWidthKey, st s.Attr, fontSize float32) float32 {
+	if key.weight != 0 {
+		if v, ok := spaceWidthCache.Load(key); ok {
+			return v.(float32)
+		}
 	}
 	// DirectWrite on Windows trims trailing spaces from TextLayout.Width; measure space advance explicitly.
 	spaceW := ui.ShapeText("a b", st, 0).Width - ui.ShapeText("ab", st, 0).Width
 	if spaceW < fontSize*0.18 {
 		spaceW = fontSize * 0.28
+	}
+	if key.weight != 0 {
+		spaceWidthCache.Store(key, spaceW)
+	}
+	return spaceW
+}
+
+func buildWordRows(_ *ui.Painter, syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visualRow, float32) {
+	return layoutWordRows(syls, st, fontSize, maxW)
+}
+
+func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visualRow, float32) {
+	return layoutWordRowsCached(syls, st, spaceWidthKey{}, fontSize, maxW)
+}
+
+func layoutWordRowsCached(syls []Syllable, st s.Attr, spaceKey spaceWidthKey, fontSize, maxW float32) ([]visualRow, float32) {
+	if len(syls) == 0 || maxW <= 0 {
+		return nil, 0
+	}
+	spaceW := cachedSpaceWidth(spaceKey, st, fontSize)
+
+	type rawWordGroup struct {
+		syls       []Syllable
+		texts      []string
+		hasCJK     bool
+		spaceAfter bool
+	}
+	var rawGroups []rawWordGroup
+	var cur rawWordGroup
+	for i, sy := range syls {
+		drawText := strings.TrimSpace(sy.Text)
+		if drawText == "" {
+			if len(cur.syls) > 0 {
+				cur.spaceAfter = true
+				rawGroups = append(rawGroups, cur)
+				cur = rawWordGroup{}
+			} else if len(rawGroups) > 0 {
+				rawGroups[len(rawGroups)-1].spaceAfter = true
+			}
+			continue
+		}
+		isCJK := ContainsCJK(drawText)
+		cur.syls = append(cur.syls, sy)
+		cur.texts = append(cur.texts, drawText)
+		if isCJK {
+			cur.hasCJK = true
+		}
+		needSpace := false
+		if i < len(syls)-1 {
+			next := syls[i+1]
+			explicitSpace := endsWithSpace(sy.Text) || startsWithSpace(next.Text)
+			cjkPair := isCJK && ContainsCJK(strings.TrimSpace(next.Text))
+			needSpace = explicitSpace || (!sy.Part && !cjkPair)
+		}
+		if needSpace {
+			cur.spaceAfter = true
+			rawGroups = append(rawGroups, cur)
+			cur = rawWordGroup{}
+		}
+	}
+	if len(cur.syls) > 0 {
+		rawGroups = append(rawGroups, cur)
 	}
 
 	type wordGroup struct {
@@ -202,116 +295,130 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 		h          float32
 		spaceAfter bool
 	}
-	var groups []wordGroup
-	var cur wordGroup
-	for i, sy := range syls {
-		drawText := strings.TrimSpace(sy.Text)
-		if drawText == "" {
-			if len(cur.items) > 0 {
-				cur.spaceAfter = true
-				groups = append(groups, cur)
-				cur = wordGroup{}
-			} else if len(groups) > 0 {
-				groups[len(groups)-1].spaceAfter = true
-			}
-			continue
-		}
-		l := ui.ShapeText(drawText, st, 0)
+	shapeSingle := func(sy Syllable, text string) placedSyllable {
+		l := ui.ShapeText(text, st, 0)
 		w := l.Width
 		h := l.Height
 		if h <= 0 {
 			h = max(fontSize*1.2, 20)
 		}
-		ps := placedSyllable{
+		return placedSyllable{
 			syl:     sy,
 			layout:  l,
 			subSyls: []placedSubSyllable{{syl: sy, x0: 0, x1: w}},
 			w:       w,
 			h:       h,
-			isCJK:   ContainsCJK(drawText),
-		}
-		cur.items = append(cur.items, ps)
-		cur.w += w
-		if h > cur.h {
-			cur.h = h
-		}
-		needSpace := false
-		if i < len(syls)-1 {
-			next := syls[i+1]
-			explicitSpace := endsWithSpace(sy.Text) || startsWithSpace(next.Text)
-			cjkPair := ContainsCJK(drawText) && ContainsCJK(strings.TrimSpace(next.Text))
-			needSpace = explicitSpace || (!sy.Part && !cjkPair)
-		}
-		if needSpace {
-			cur.spaceAfter = true
-			groups = append(groups, cur)
-			cur = wordGroup{}
+			isCJK:   ContainsCJK(text),
 		}
 	}
-	if len(cur.items) > 0 {
-		groups = append(groups, cur)
+	splitOversized := func(dst []wordGroup, it placedSyllable, after bool) []wordGroup {
+		if it.w <= maxW {
+			return append(dst, wordGroup{
+				items:      []placedSyllable{it},
+				w:          it.w,
+				h:          it.h,
+				spaceAfter: after,
+			})
+		}
+		startLen := len(dst)
+		drawText := strings.TrimSpace(it.syl.Text)
+		made := false
+		for _, r := range drawText {
+			rs := string(r)
+			if strings.TrimSpace(rs) == "" {
+				if made {
+					dst[len(dst)-1].spaceAfter = true
+				}
+				continue
+			}
+			l := ui.ShapeText(rs, st, 0)
+			w := l.Width
+			h := l.Height
+			if h <= 0 {
+				h = max(fontSize*1.2, 20)
+			}
+			sub := placedSyllable{
+				syl:     it.syl,
+				layout:  l,
+				subSyls: []placedSubSyllable{{syl: it.syl, x0: 0, x1: w}},
+				w:       w,
+				h:       h,
+				isCJK:   ContainsCJK(rs),
+			}
+			dst = append(dst, wordGroup{
+				items: []placedSyllable{sub},
+				w:     w,
+				h:     h,
+			})
+			made = true
+		}
+		if !made {
+			dst = append(dst, wordGroup{
+				items: []placedSyllable{it},
+				w:     it.w,
+				h:     it.h,
+			})
+		}
+		if after && len(dst) > startLen {
+			dst[len(dst)-1].spaceAfter = true
+		}
+		return dst
 	}
 
-	// A word group may be wider than the line (for example an unspaced CJK
-	// phrase or a long single token). Split oversized groups into breakable
-	// units so they wrap instead of overflowing the lyrics column.
-	wrapGroups := make([]wordGroup, 0, len(groups))
-	for _, g := range groups {
-		if g.w <= maxW || len(g.items) == 0 {
-			wrapGroups = append(wrapGroups, g)
+	// Group syllables before shaping so multi-syllable Latin words shape the full
+	// word and its prefixes directly instead of discarding per-syllable layouts.
+	wrapGroups := make([]wordGroup, 0, len(rawGroups))
+	for _, rg := range rawGroups {
+		if len(rg.syls) == 0 {
 			continue
 		}
-		for idx, it := range g.items {
-			after := g.spaceAfter && idx == len(g.items)-1
-			if it.w <= maxW {
+		if len(rg.syls) == 1 {
+			it := shapeSingle(rg.syls[0], rg.texts[0])
+			wrapGroups = splitOversized(wrapGroups, it, rg.spaceAfter)
+			continue
+		}
+		if !rg.hasCJK {
+			fullText := strings.Join(rg.texts, "")
+			fullLayout := ui.ShapeText(fullText, st, 0)
+			if fullLayout.Width <= maxW {
+				glued := buildGluedSyllable(rg.syls, rg.texts, fullText, fullLayout, st, fontSize)
 				wrapGroups = append(wrapGroups, wordGroup{
-					items:      []placedSyllable{it},
-					w:          it.w,
-					h:          it.h,
-					spaceAfter: after,
+					items:      []placedSyllable{glued},
+					w:          glued.w,
+					h:          glued.h,
+					spaceAfter: rg.spaceAfter,
 				})
 				continue
 			}
-			drawText := strings.TrimSpace(it.syl.Text)
-			made := false
-			for _, r := range drawText {
-				if strings.TrimSpace(string(r)) == "" {
-					if made {
-						wrapGroups[len(wrapGroups)-1].spaceAfter = true
-					}
-					continue
-				}
-				l := ui.ShapeText(string(r), st, 0)
-				w := l.Width
-				h := l.Height
-				if h <= 0 {
-					h = max(fontSize*1.2, 20)
-				}
-				sub := placedSyllable{
-					syl:     it.syl,
-					layout:  l,
-					subSyls: []placedSubSyllable{{syl: it.syl, x0: 0, x1: w}},
-					w:       w,
-					h:       h,
-					isCJK:   ContainsCJK(string(r)),
-				}
-				wrapGroups = append(wrapGroups, wordGroup{
-					items: []placedSyllable{sub},
-					w:     w,
-					h:     h,
-				})
-				made = true
+			for idx, sy := range rg.syls {
+				after := rg.spaceAfter && idx == len(rg.syls)-1
+				it := shapeSingle(sy, rg.texts[idx])
+				wrapGroups = splitOversized(wrapGroups, it, after)
 			}
-			if !made {
-				wrapGroups = append(wrapGroups, wordGroup{
-					items: []placedSyllable{it},
-					w:     it.w,
-					h:     it.h,
-				})
+			continue
+		}
+		items := make([]placedSyllable, 0, len(rg.syls))
+		var totalW, maxH float32
+		for idx, sy := range rg.syls {
+			it := shapeSingle(sy, rg.texts[idx])
+			items = append(items, it)
+			totalW += it.w
+			if it.h > maxH {
+				maxH = it.h
 			}
-			if after && len(wrapGroups) > 0 {
-				wrapGroups[len(wrapGroups)-1].spaceAfter = true
-			}
+		}
+		if totalW <= maxW {
+			wrapGroups = append(wrapGroups, wordGroup{
+				items:      items,
+				w:          totalW,
+				h:          maxH,
+				spaceAfter: rg.spaceAfter,
+			})
+			continue
+		}
+		for idx, it := range items {
+			after := rg.spaceAfter && idx == len(items)-1
+			wrapGroups = splitOversized(wrapGroups, it, after)
 		}
 	}
 
@@ -331,23 +438,13 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 			gap = 0
 		}
 		row.width += gap
-		if len(g.items) > 1 && !groupHasCJK(g.items) {
-			glued := glueWordGroup(g.items, st, fontSize)
-			glued.x = row.width
-			row.width += glued.w
-			if glued.h > row.h {
-				row.h = glued.h
+		for _, it := range g.items {
+			it.x = row.width
+			row.width += it.w
+			if it.h > row.h {
+				row.h = it.h
 			}
-			row.items = append(row.items, glued)
-		} else {
-			for _, it := range g.items {
-				it.x = row.width
-				row.width += it.w
-				if it.h > row.h {
-					row.h = it.h
-				}
-				row.items = append(row.items, it)
-			}
+			row.items = append(row.items, it)
 		}
 		prevSpace = g.spaceAfter
 	}
@@ -358,45 +455,28 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 	return rows, totalH
 }
 
-func groupHasCJK(items []placedSyllable) bool {
-	for _, it := range items {
-		if it.isCJK {
-			return true
+func buildGluedSyllable(syls []Syllable, texts []string, fullText string, fullLayout *ui.TextLayout, st s.Attr, fontSize float32) placedSyllable {
+	firstStart := syls[0].StartMs
+	lastEnd := syls[0].EndMs
+	for _, sy := range syls[1:] {
+		if sy.StartMs < firstStart {
+			firstStart = sy.StartMs
+		}
+		if sy.EndMs > lastEnd {
+			lastEnd = sy.EndMs
 		}
 	}
-	return false
-}
-
-func glueWordGroup(items []placedSyllable, st s.Attr, fontSize float32) placedSyllable {
-	var sb strings.Builder
-	maxH := float32(0)
-	firstStart := items[0].syl.StartMs
-	lastEnd := items[0].syl.EndMs
-	for _, it := range items {
-		sb.WriteString(strings.TrimSpace(it.syl.Text))
-		if it.h > maxH {
-			maxH = it.h
-		}
-		if it.syl.StartMs < firstStart {
-			firstStart = it.syl.StartMs
-		}
-		if it.syl.EndMs > lastEnd {
-			lastEnd = it.syl.EndMs
-		}
-	}
-	fullText := sb.String()
-	fullLayout := ui.ShapeText(fullText, st, 0)
-	h := max(fullLayout.Height, maxH)
+	h := fullLayout.Height
 	if h <= 0 {
 		h = max(fontSize*1.2, 20)
 	}
-	subs := make([]placedSubSyllable, 0, len(items))
+	subs := make([]placedSubSyllable, 0, len(syls))
 	var prefix strings.Builder
 	prevX := float32(0)
-	for i, it := range items {
-		prefix.WriteString(strings.TrimSpace(it.syl.Text))
+	for i, sy := range syls {
+		prefix.WriteString(texts[i])
 		x1 := fullLayout.Width
-		if i < len(items)-1 {
+		if i < len(syls)-1 {
 			x1 = ui.ShapeText(prefix.String(), st, 0).Width
 			if x1 < prevX {
 				x1 = prevX
@@ -405,7 +485,7 @@ func glueWordGroup(items []placedSyllable, st s.Attr, fontSize float32) placedSy
 			}
 		}
 		subs = append(subs, placedSubSyllable{
-			syl: it.syl,
+			syl: sy,
 			x0:  prevX,
 			x1:  x1,
 		})
@@ -603,17 +683,27 @@ func lyricTextStyle(font string, attrs ...s.Attr) s.Attr {
 	return s.Of(all...)
 }
 
-func (lc *lineLayoutCache) ensure(
-	p *ui.Painter,
+func (lc *lineLayoutCache) validFor(w, fontSize, padX, padY float32, altMask uint8, font string, requireExact bool) bool {
+	return lc.totalH > 0 &&
+		lc.fontSize == fontSize &&
+		lc.altMask == altMask &&
+		lc.padX == padX &&
+		lc.padY == padY &&
+		lc.font == font &&
+		w >= lc.boxW-0.5 &&
+		w <= lc.capW+0.5 &&
+		(!requireExact || lc.exactWords)
+}
+
+func (lc *lineLayoutCache) populate(
 	ln Line,
 	maxW, fontSize, padX, padY float32,
 	altMask uint8,
 	font string,
-) {
-	if lc.width == maxW && lc.fontSize == fontSize && lc.altMask == altMask && lc.padX == padX && lc.padY == padY && lc.font == font && lc.totalH > 0 {
-		return
-	}
+	fastWordEstimate bool,
+) (float32, float32) {
 	lc.width = maxW
+	lc.capW = maxW
 	lc.fontSize = fontSize
 	lc.altMask = altMask
 	lc.padX = padX
@@ -621,14 +711,33 @@ func (lc *lineLayoutCache) ensure(
 	lc.font = font
 
 	availW := max(maxW-padX*2, 48)
+	var maxRowW float32
 	leadStyle := lyricTextStyle(font, s.FontSize(fontSize), s.FontWeight(s.Bold), s.LineHeight(1.22))
+	lc.leadRows = nil
+	lc.leadPlain = nil
+	lc.exactWords = true
 	if ln.IsWordSynced && len(ln.Syllables) > 0 {
-		lc.leadRows, lc.leadH = buildWordRows(p, ln.Syllables, leadStyle, fontSize, availW)
-		lc.leadPlain = nil
+		if fastWordEstimate {
+			lc.leadPlain = ui.ShapeText(ln.Text, leadStyle, availW)
+			lc.leadH = lc.leadPlain.Height
+			if lc.leadPlain.Width > maxRowW {
+				maxRowW = lc.leadPlain.Width
+			}
+			lc.exactWords = false
+		} else {
+			lc.leadRows, lc.leadH = layoutWordRowsCached(ln.Syllables, leadStyle, spaceWidthKey{font: font, fontSize: fontSize, weight: s.Bold}, fontSize, availW)
+			for _, row := range lc.leadRows {
+				if row.width > maxRowW {
+					maxRowW = row.width
+				}
+			}
+		}
 	} else {
-		lc.leadPlain = p.ShapeText(ln.Text, leadStyle, availW)
+		lc.leadPlain = ui.ShapeText(ln.Text, leadStyle, availW)
 		lc.leadH = lc.leadPlain.Height
-		lc.leadRows = nil
+		if lc.leadPlain.Width > maxRowW {
+			maxRowW = lc.leadPlain.Width
+		}
 	}
 
 	bgSize := max(fontSize*0.66, 12)
@@ -638,10 +747,27 @@ func (lc *lineLayoutCache) ensure(
 	lc.bgH = 0
 	if ln.BackgroundText != "" {
 		if len(ln.BackgroundSyllables) > 0 {
-			lc.bgRows, lc.bgH = buildWordRows(p, ln.BackgroundSyllables, bgStyle, bgSize, availW)
+			if fastWordEstimate {
+				lc.bgPlain = ui.ShapeText(ln.BackgroundText, bgStyle, availW)
+				lc.bgH = lc.bgPlain.Height
+				if lc.bgPlain.Width > maxRowW {
+					maxRowW = lc.bgPlain.Width
+				}
+				lc.exactWords = false
+			} else {
+				lc.bgRows, lc.bgH = layoutWordRowsCached(ln.BackgroundSyllables, bgStyle, spaceWidthKey{font: font, fontSize: bgSize, weight: s.Semibold}, bgSize, availW)
+				for _, row := range lc.bgRows {
+					if row.width > maxRowW {
+						maxRowW = row.width
+					}
+				}
+			}
 		} else {
-			lc.bgPlain = p.ShapeText(ln.BackgroundText, bgStyle, availW)
+			lc.bgPlain = ui.ShapeText(ln.BackgroundText, bgStyle, availW)
 			lc.bgH = lc.bgPlain.Height
+			if lc.bgPlain.Width > maxRowW {
+				maxRowW = lc.bgPlain.Width
+			}
 		}
 	}
 
@@ -653,12 +779,18 @@ func (lc *lineLayoutCache) ensure(
 	lc.trH = 0
 	if altMask != 0 {
 		if altMask&altShowTL != 0 && ln.Transliteration != "" {
-			lc.tlLayout = p.ShapeText(ln.Transliteration, altStyle, availW)
+			lc.tlLayout = ui.ShapeText(ln.Transliteration, altStyle, availW)
 			lc.tlH = lc.tlLayout.Height
+			if lc.tlLayout.Width > maxRowW {
+				maxRowW = lc.tlLayout.Width
+			}
 		}
 		if altMask&altShowTR != 0 && ln.Translation != "" {
-			lc.trLayout = p.ShapeText(ln.Translation, altStyle, availW)
+			lc.trLayout = ui.ShapeText(ln.Translation, altStyle, availW)
 			lc.trH = lc.trLayout.Height
+			if lc.trLayout.Width > maxRowW {
+				maxRowW = lc.trLayout.Width
+			}
 		}
 	}
 
@@ -672,7 +804,22 @@ func (lc *lineLayoutCache) ensure(
 	if lc.trH > 0 {
 		h += 3 + lc.trH
 	}
+	lc.boxW = min(max(float32(math.Ceil(float64(maxRowW)))+padX*2+2, 48), maxW)
 	lc.totalH = max(h, fontSize+padY*2)
+	return lc.boxW, lc.totalH
+}
+
+func (lc *lineLayoutCache) ensure(
+	_ *ui.Painter,
+	ln Line,
+	maxW, fontSize, padX, padY float32,
+	altMask uint8,
+	font string,
+) {
+	if lc.validFor(maxW, fontSize, padX, padY, altMask, font, true) {
+		return
+	}
+	lc.populate(ln, maxW, fontSize, padX, padY, altMask, font, false)
 }
 
 func alignRowX(ln Line, availW, rowW, padX float32) float32 {
@@ -847,6 +994,16 @@ type lineSpriteAtlas struct {
 	trCell     glyphSpriteCell
 }
 
+func (a *lineSpriteAtlas) peekBlurCanvas() *ui.Canvas {
+	if a == nil {
+		return nil
+	}
+	a.blurMu.Lock()
+	cv := a.blurCanvas
+	a.blurMu.Unlock()
+	return cv
+}
+
 func (a *lineSpriteAtlas) ensureBlurCanvas(p *ui.Painter) *ui.Canvas {
 	if a == nil || a.canvas == nil || a.atlasW <= 0 || a.atlasH <= 0 || len(a.cells) == 0 {
 		return nil
@@ -893,6 +1050,21 @@ func (c *spriteAtlasCache) clear() {
 	c.mu.Lock()
 	c.entries = nil
 	c.mu.Unlock()
+}
+
+func (c *spriteAtlasCache) peek(lineIdx int, key lineSpriteKey) *lineSpriteAtlas {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i, e := range c.entries {
+		if e.lineIdx == lineIdx && e.atlas != nil && e.atlas.key == key {
+			if i != len(c.entries)-1 {
+				copy(c.entries[i:], c.entries[i+1:])
+				c.entries[len(c.entries)-1] = e
+			}
+			return e.atlas
+		}
+	}
+	return nil
 }
 
 func (c *spriteAtlasCache) get(p *ui.Painter, lineIdx int, lc *lineLayoutCache, key lineSpriteKey) *lineSpriteAtlas {
@@ -1096,6 +1268,12 @@ func View(opts ViewOptions) ui.Element {
 	lastPostedAct.primary = -1
 	lastPostedFocus := -1
 	atlases := &spriteAtlasCache{}
+	type frameBakeBudget struct {
+		frameNow   time.Time
+		atlasBuilt int
+		blurBuilt  int
+	}
+	var bakeBudget frameBakeBudget
 
 	var blurActiveMemo ui.Reader[bool]
 	if !opts.NoBlur {
@@ -1278,12 +1456,11 @@ func View(opts ViewOptions) ui.Element {
 	}
 	defaultLineGap, defaultPadX, _, _ := lyricMetricsForFont(defaultFontSize, opts.Compact)
 	var fontSizeMemo ui.Reader[float32]
-	var recenterPending *ui.Signal[bool]
+	recenterPending := ui.NewSignal(false)
 	currentFontSize := defaultFontSize
 	peekFontSize := func() float32 { return currentFontSize }
 	if opts.FontSize != nil {
 		fontSizeMemo = ui.NewMemo(func() float32 { return normalizeLyricFontSize(opts.FontSize()) })
-		recenterPending = ui.NewSignal(false)
 		currentFontSize = fontSizeMemo.Peek()
 		ui.Watch(fontSizeMemo.Get, func(next, _ float32) {
 			currentFontSize = next
@@ -1304,6 +1481,41 @@ func View(opts ViewOptions) ui.Element {
 			recenterPending.Set(true)
 		})
 	}
+	type altSnap struct {
+		videoID   string
+		activeIdx int
+		altCount  int
+		mode      domain.LyricsDisplayMode
+	}
+	ui.Watch(func() altSnap {
+		st := opts.State()
+		var mode domain.LyricsDisplayMode
+		if displayModeSig != nil {
+			mode = displayModeSig.Get()
+		} else if showTranslations.Get() {
+			mode = domain.LyricsModeBoth
+		} else {
+			mode = domain.LyricsModeOff
+		}
+		altCount := 0
+		if src := st.Active(); src != nil {
+			for _, ln := range src.Lines {
+				if ln.Transliteration != "" || ln.Translation != "" {
+					altCount++
+				}
+			}
+		}
+		return altSnap{
+			videoID:   st.VideoID,
+			activeIdx: st.ActiveIndex,
+			altCount:  altCount,
+			mode:      mode,
+		}
+	}, func(cur, prev altSnap) {
+		if prev.videoID != "" && cur.videoID == prev.videoID && cur.activeIdx == prev.activeIdx && (cur.altCount != prev.altCount || cur.mode != prev.mode) {
+			recenterPending.Set(true)
+		}
+	})
 	bottomPad := opts.BottomMargin
 	if bottomPad <= 0 {
 		bottomPad = opts.BottomPad
@@ -1608,26 +1820,24 @@ func View(opts ViewOptions) ui.Element {
 				})
 			})
 
-			if fontSizeMemo != nil {
-				ui.Show(recenterPending.Get, func() {
-					ui.AfterFrame(func() {
-						if !alive.Load() {
-							return
+			ui.Show(recenterPending.Get, func() {
+				ui.AfterFrame(func() {
+					if !alive.Load() {
+						return
+					}
+					if !userScrolling.Peek() {
+						idx := scrollFocusSig.Peek()
+						if idx < 0 {
+							idx = activeStateSig.Peek().primary
 						}
-						if !userScrolling.Peek() {
-							idx := scrollFocusSig.Peek()
-							if idx < 0 {
-								idx = activeStateSig.Peek().primary
-							}
-							st := ui.Untrack(opts.State)
-							if idx >= 0 && st.HasSynced() && st.Active() != nil {
-								scrollToLine(idx, true, false)
-							}
+						st := ui.Untrack(opts.State)
+						if idx >= 0 && st.HasSynced() && st.Active() != nil {
+							scrollToLine(idx, true, false)
 						}
-						recenterPending.Set(false)
-					})
+					}
+					recenterPending.Set(false)
 				})
-			}
+			})
 
 			ui.Dynamic(func() {
 				st := opts.State()
@@ -1845,11 +2055,11 @@ func View(opts ViewOptions) ui.Element {
 
 							textBox.Measure(func(maxW, _ float32) (float32, float32) {
 								fs := peekFontSize()
-								if measBoxH > 0 && measAltMask == altMask && measFontSize == fs && maxW >= measBoxW && maxW <= measCapW {
-									return measBoxW, measBoxH
-								}
 								_, px, py, _ := lyricMetricsForFont(fs, opts.Compact)
-								bw, bh := measureLineBox(line, maxW, fs, px, py, altMask, fontFamily)
+								if cache.validFor(maxW, fs, px, py, altMask, fontFamily, false) {
+									return cache.boxW, cache.totalH
+								}
+								bw, bh := cache.populate(line, maxW, fs, px, py, altMask, fontFamily, deferOffscreenWordMeasure)
 								measCapW = maxW
 								measBoxW = bw
 								measBoxH = bh
@@ -1862,11 +2072,29 @@ func View(opts ViewOptions) ui.Element {
 								if r.W <= 0 || r.H <= 0 {
 									return
 								}
+								if p.Now() != bakeBudget.frameNow {
+									bakeBudget = frameBakeBudget{frameNow: p.Now()}
+								}
 								rm := p.ReduceMotion()
 								pPal := resolvePalette(p.Theme(), opts.OnDarkBackdrop)
 								fs := peekFontSize()
 								_, px, py, _ := lyricMetricsForFont(fs, opts.Compact)
-								cache.ensure(p, line, r.W, fs, px, py, altMask, fontFamily)
+								wrapW := r.W
+								if measCapW > wrapW && measFontSize == fs && measAltMask == altMask {
+									wrapW = measCapW
+								}
+								wasExact := cache.exactWords
+								cache.ensure(p, line, wrapW, fs, px, py, altMask, fontFamily)
+								if !wasExact && (math.Abs(float64(cache.totalH-measBoxH)) > 1.0 || math.Abs(float64(cache.boxW-measBoxW)) > 1.0) {
+									measBoxW = cache.boxW
+									measBoxH = cache.totalH
+									measCapW = wrapW
+									c.Post(func() {
+										if alive.Load() && textBox.Valid() {
+											textBox.Relayout()
+										}
+									})
+								}
 
 								nowMs := clock.nowMs(p.Now(), rm)
 								act := activeStateSig.Peek()
@@ -1898,7 +2126,7 @@ func View(opts ViewOptions) ui.Element {
 								lineCy := r.Y + r.H*0.5
 
 								pScale := max(p.Scale(), float32(1.0))
-								rScale := snapScaleBucket(min(pScale*1.15, 3.5))
+								rScale := lyricRenderScale(pScale)
 								atlasKey := lineSpriteKey{
 									width:    r.W,
 									fontSize: fs,
@@ -1908,7 +2136,18 @@ func View(opts ViewOptions) ui.Element {
 									rScale:   rScale,
 									font:     fontFamily,
 								}
-								atlas := atlases.get(p, idx, &cache, atlasKey)
+								atlas := atlases.peek(idx, atlasKey)
+								if atlas == nil {
+									limit := maxAtlasBakesPerFrame
+									if limit <= 0 || bakeBudget.atlasBuilt < limit || (isActive && bakeBudget.atlasBuilt < limit+1) {
+										atlas = atlases.get(p, idx, &cache, atlasKey)
+										if atlas != nil {
+											bakeBudget.atlasBuilt++
+										}
+									} else {
+										p.AnimationFrame()
+									}
+								}
 								var drawBM *ui.Bitmap
 								channelMode := float32(0)
 								blurTier := uint8(0)
@@ -1918,7 +2157,19 @@ func View(opts ViewOptions) ui.Element {
 										blurTier = lineBlurTier(synced, act, idx)
 									}
 									if blurTier > 0 {
-										if bc := atlas.ensureBlurCanvas(p); bc != nil {
+										bc := atlas.peekBlurCanvas()
+										if bc == nil {
+											blurLimit := maxBlurBakesPerFrame
+											if blurLimit <= 0 || bakeBudget.blurBuilt < blurLimit {
+												bc = atlas.ensureBlurCanvas(p)
+												if bc != nil {
+													bakeBudget.blurBuilt++
+												}
+											} else {
+												p.AnimationFrame()
+											}
+										}
+										if bc != nil {
 											drawBM = bc.Bitmap()
 											channelMode = float32(blurTier)
 										}
@@ -2223,7 +2474,12 @@ func View(opts ViewOptions) ui.Element {
 											if opts.TranslationsIcon != nil {
 												ui.Icon(opts.TranslationsIcon).Style(s.Width(12), s.Height(12), s.TextColor(pal.pillText))
 											}
-											ui.Text(curMode.ShortLabel()).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pal.pillText))
+											ui.Text(func() string {
+												if opts.Translating != nil && opts.Translating() {
+													return "Translating…"
+												}
+												return curMode.ShortLabel()
+											}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pal.pillText))
 										})
 								}
 
@@ -2434,66 +2690,8 @@ func nextBoundaryDelay(lines []Line, nowMs float64, wordSynced bool) time.Durati
 }
 
 func measureLineBox(ln Line, maxW, fontSize, padX, padY float32, altMask uint8, font string) (float32, float32) {
-	availW := max(maxW-padX*2, 48)
-	var maxRowW float32
-	leadStyle := lyricTextStyle(font, s.FontSize(fontSize), s.FontWeight(s.Bold), s.LineHeight(1.22))
-	leadH := float32(0)
-	if ln.IsWordSynced && len(ln.Syllables) > 0 {
-		var rows []visualRow
-		rows, leadH = layoutWordRows(ln.Syllables, leadStyle, fontSize, availW)
-		for _, row := range rows {
-			if row.width > maxRowW {
-				maxRowW = row.width
-			}
-		}
-	} else {
-		l := ui.ShapeText(ln.Text, leadStyle, availW)
-		leadH = l.Height
-		if l.Width > maxRowW {
-			maxRowW = l.Width
-		}
-	}
-	total := padY*2 + leadH
-	if ln.BackgroundText != "" {
-		bgSize := max(fontSize*0.66, 12)
-		bgStyle := lyricTextStyle(font, s.FontSize(bgSize), s.FontWeight(s.Semibold), s.LineHeight(1.2))
-		bgH := float32(0)
-		if len(ln.BackgroundSyllables) > 0 {
-			var rows []visualRow
-			rows, bgH = layoutWordRows(ln.BackgroundSyllables, bgStyle, bgSize, availW)
-			for _, row := range rows {
-				if row.width > maxRowW {
-					maxRowW = row.width
-				}
-			}
-		} else {
-			l := ui.ShapeText(ln.BackgroundText, bgStyle, availW)
-			bgH = l.Height
-			if l.Width > maxRowW {
-				maxRowW = l.Width
-			}
-		}
-		total += 4 + bgH
-	}
-	if altMask != 0 {
-		altStyle := lyricTextStyle(font, s.FontSize(max(fontSize*0.58, 11.5)), s.FontWeight(s.Medium), s.LineHeight(1.22))
-		if altMask&altShowTL != 0 && ln.Transliteration != "" {
-			l := ui.ShapeText(ln.Transliteration, altStyle, availW)
-			total += 3 + l.Height
-			if l.Width > maxRowW {
-				maxRowW = l.Width
-			}
-		}
-		if altMask&altShowTR != 0 && ln.Translation != "" {
-			l := ui.ShapeText(ln.Translation, altStyle, availW)
-			total += 3 + l.Height
-			if l.Width > maxRowW {
-				maxRowW = l.Width
-			}
-		}
-	}
-	boxW := min(max(float32(math.Ceil(float64(maxRowW)))+padX*2+2, 48), maxW)
-	return boxW, max(total, fontSize+padY*2)
+	var lc lineLayoutCache
+	return lc.populate(ln, maxW, fontSize, padX, padY, altMask, font, false)
 }
 
 func measureLineStatic(ln Line, maxW, fontSize, padX, padY float32, showTr bool, font string) float32 {

@@ -252,8 +252,10 @@ func (c *Client) storeCachedStream(videoID string, stream *extraction.ExtractedS
 			delete(c.resolvedCache, oldestKey)
 		}
 	}
+	cached := cloneExtractedStream(stream)
+	cached.PlaybackTracking = nil
 	c.resolvedCache[videoID] = cachedResolvedStream{
-		stream:   cloneExtractedStream(stream),
+		stream:   cached,
 		cachedAt: now,
 	}
 }
@@ -887,10 +889,10 @@ func (c *Client) prefetchStartupChunk(ctx context.Context, stream *extraction.Ex
 	headers := MediaHeadersFor(stream)
 	cur := rawURL
 	var (
-		resp        *http.Response
-		redirCT     string
-		redirSrc    string
-		redirBR     int
+		resp     *http.Response
+		redirCT  string
+		redirSrc string
+		redirBR  int
 	)
 	for range probeMaxRedirects {
 		if !IsAllowedMediaURL(cur) {

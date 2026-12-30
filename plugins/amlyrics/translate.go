@@ -1,6 +1,7 @@
 package amlyrics
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -23,32 +25,40 @@ import (
 )
 
 const (
-	defaultTranslateEndpoint   = "https://translate.googleapis.com/translate_a/single"
-	defaultInputToolsEndpoint  = "https://inputtools.google.com/request"
-	translationCacheVersion    = 3
-	maxTranslationCacheBytes   = 2 << 20
-	defaultTranslationCacheTTL = 30 * 24 * time.Hour
-	maxTranslationBatchChars   = 3500
-	maxTranslationParallel     = 2
-	maxTranslationMemEntries   = 12
-	maxTranslationBodyBytes    = 2 << 20
+	defaultEdgeTranslateEndpoint = "https://edge.microsoft.com/translate/translatetext"
+	defaultTranslateEndpoint     = "https://translate.googleapis.com/translate_a/single"
+	defaultInputToolsEndpoint    = "https://inputtools.google.com/request"
+	defaultBrowserUserAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+	translationCacheVersion      = 4
+	maxTranslationCacheBytes     = 2 << 20
+	defaultTranslationCacheTTL   = 30 * 24 * time.Hour
+	googleRateLimitCooldown      = 10 * time.Minute
+	maxTranslationBatchChars     = 3500
+	maxEdgeBatchSlots            = 40
+	maxTranslationParallel       = 2
+	maxTranslationMemEntries     = 12
+	maxTranslationBodyBytes      = 2 << 20
+	maxGoogleBisectSplits        = 12
 )
 
 var (
 	// Input Tools changes ASCII digits to the destination script, and Chinese
 	// responses may replace the closing U+E001 with a second U+E000.
 	markerRegex        = regexp.MustCompile("\uE000[^\uE000\uE001]*[\uE000\uE001]")
+	strayMarkerLineRe  = regexp.MustCompile(`^[\p{Nd}]{4}$`)
 	translationSpaceRe = regexp.MustCompile(`\s+`)
 )
 
 // TranslatorConfig configures endpoints, HTTP client, and caching for Translator.
 type TranslatorConfig struct {
-	HTTPClient    *http.Client
-	TranslateURL  string
-	InputToolsURL string
-	CacheDir      string
-	MaxCacheBytes int64
-	CacheTTL      time.Duration
+	HTTPClient           *http.Client
+	EdgeTranslateURL     string
+	TranslateURL         string
+	InputToolsURL        string
+	PreferRemoteRomanize bool
+	CacheDir             string
+	MaxCacheBytes        int64
+	CacheTTL             time.Duration
 }
 
 // TranslationStatus classifies the result of a Translate call.
@@ -118,10 +128,13 @@ type batchAnswer struct {
 // Translator performs lightweight, on-demand lyric translation and romanization
 // with batching, bounded disk caching, and a small RAM LRU.
 type Translator struct {
-	hc            *http.Client
-	translateURL  string
-	inputToolsURL string
-	disk          *cache.DiskCache
+	hc                   *http.Client
+	edgeTranslateURL     string
+	translateURL         string
+	inputToolsURL        string
+	preferRemoteRomanize bool
+	disk                 *cache.DiskCache
+	googleBlockedUntil   atomic.Int64
 
 	mu    sync.Mutex
 	mem   map[string]*list.Element
@@ -129,6 +142,8 @@ type Translator struct {
 }
 
 // NewTranslator constructs a Translator with sensible defaults.
+// When a caller overrides TranslateURL or EdgeTranslateURL (e.g. in tests),
+// unspecified external default endpoints stay disabled so tests never hit the network.
 func NewTranslator(cfg TranslatorConfig) *Translator {
 	hc := cfg.HTTPClient
 	if hc == nil {
@@ -146,14 +161,17 @@ func NewTranslator(cfg TranslatorConfig) *Translator {
 			},
 		}
 	}
+	edgeURL := strings.TrimSpace(cfg.EdgeTranslateURL)
 	translateURL := strings.TrimSpace(cfg.TranslateURL)
-	if translateURL == "" {
-		translateURL = defaultTranslateEndpoint
-	}
 	inputToolsURL := strings.TrimSpace(cfg.InputToolsURL)
-	if inputToolsURL == "" {
-		inputToolsURL = defaultInputToolsEndpoint
+	if edgeURL == "" && translateURL == "" {
+		edgeURL = defaultEdgeTranslateEndpoint
+		translateURL = defaultTranslateEndpoint
+		if inputToolsURL == "" {
+			inputToolsURL = defaultInputToolsEndpoint
+		}
 	}
+	preferRemoteRomanize := cfg.PreferRemoteRomanize || (strings.TrimSpace(cfg.TranslateURL) != "" && strings.TrimSpace(cfg.EdgeTranslateURL) == "")
 	maxBytes := cfg.MaxCacheBytes
 	if maxBytes <= 0 {
 		maxBytes = maxTranslationCacheBytes
@@ -167,13 +185,24 @@ func NewTranslator(cfg TranslatorConfig) *Translator {
 		disk = cache.NewDiskCache(cfg.CacheDir, maxBytes, ttl)
 	}
 	return &Translator{
-		hc:            hc,
-		translateURL:  translateURL,
-		inputToolsURL: inputToolsURL,
-		disk:          disk,
-		mem:           make(map[string]*list.Element),
-		order:         list.New(),
+		hc:                   hc,
+		edgeTranslateURL:     edgeURL,
+		translateURL:         translateURL,
+		inputToolsURL:        inputToolsURL,
+		preferRemoteRomanize: preferRemoteRomanize,
+		disk:                 disk,
+		mem:                  make(map[string]*list.Element),
+		order:                list.New(),
 	}
+}
+
+func (t *Translator) isGoogleBlocked() bool {
+	until := t.googleBlockedUntil.Load()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+func (t *Translator) markGoogleBlocked() {
+	t.googleBlockedUntil.Store(time.Now().Add(googleRateLimitCooldown).UnixNano())
 }
 
 // PruneCache removes expired entries and enforces the disk cache size limit.
@@ -270,8 +299,36 @@ func CanonicalLanguage(tag string) string {
 		return "id"
 	case "ji":
 		return "yi"
+	case "fil":
+		return "tl"
+	case "jv":
+		return "jw"
 	default:
 		return s
+	}
+}
+
+func edgeLanguageCode(tag string) string {
+	low := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(tag, "_", "-")))
+	switch {
+	case low == "zh-cn" || low == "zh-sg" || strings.HasPrefix(low, "zh-hans"):
+		return "zh-Hans"
+	case low == "zh-tw" || low == "zh-hk" || low == "zh-mo" || strings.HasPrefix(low, "zh-hant"):
+		return "zh-Hant"
+	}
+	switch CanonicalLanguage(low) {
+	case "tl":
+		return "fil"
+	case "jw":
+		return "jv"
+	case "he":
+		return "he"
+	case "id":
+		return "id"
+	case "yi":
+		return "yi"
+	default:
+		return CanonicalLanguage(low)
 	}
 }
 
@@ -303,32 +360,69 @@ func ResolveTargetLanguage(preferred []string) string {
 	return "en"
 }
 
-// LinesHaveTransliteration reports whether any line already carries transliteration text.
+// LinesHaveTransliteration reports whether at least half of non-Latin lyric lines
+// already carry transliteration text (returning true when there are no non-Latin lines).
 func LinesHaveTransliteration(lines []Line) bool {
+	totalNonLatin := 0
+	covered := 0
 	for _, ln := range lines {
+		if !lineHasNonLatinLetters(ln) {
+			continue
+		}
+		totalNonLatin++
 		if strings.TrimSpace(ln.Transliteration) != "" {
-			return true
+			covered++
 		}
 	}
-	return false
+	if totalNonLatin == 0 {
+		return true
+	}
+	return covered*2 >= totalNonLatin
 }
 
-// LinesHaveTranslationFor reports whether lines already carry translation text matching targetLang.
+// LinesHaveTranslationFor reports whether at least half of lyric lines with letters
+// already carry translation text matching targetLang.
 func LinesHaveTranslationFor(lines []Line, providerLang, targetLang string) bool {
-	hasAny := false
+	totalText := 0
+	covered := 0
 	for _, ln := range lines {
+		if !hasAnyLetter(ln.Text) && !hasAnyLetter(ln.BackgroundText) {
+			continue
+		}
+		totalText++
 		if strings.TrimSpace(ln.Translation) != "" {
-			hasAny = true
-			break
+			covered++
 		}
 	}
-	if !hasAny {
+	if totalText == 0 || covered*2 < totalText {
 		return false
 	}
 	if strings.TrimSpace(providerLang) != "" {
 		return SameLanguage(providerLang, targetLang)
 	}
 	return SameLanguage("en", targetLang)
+}
+
+func lineHasNonLatinLetters(ln Line) bool {
+	return textHasNonLatinLetters(ln.Text) || textHasNonLatinLetters(ln.BackgroundText)
+}
+
+func textHasNonLatinLetters(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) && !unicode.In(r, unicode.Latin) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // Translate translates lyric lines into targetLanguageTag and returns a cloned slice with Translation populated.
@@ -358,10 +452,7 @@ func (t *Translator) Translate(ctx context.Context, trackID string, lines []Line
 		}
 	}
 
-	batches := buildBatches(slots)
-	answers, ok := runBatches(ctx, batches, func(bctx context.Context, b translationBatch) (*batchAnswer, bool) {
-		return t.requestTranslationBatch(bctx, b, target, "auto")
-	})
+	answers, ok := t.translateSlots(ctx, slots, target, "auto")
 	if !ok {
 		return TranslationResult{Status: TranslationUnavailable}
 	}
@@ -376,6 +467,7 @@ func (t *Translator) Translate(ctx context.Context, trackID string, lines []Line
 
 	totalRunes := slotsTotalRunes(slots)
 	if !SameLanguage(source, target) && predominantlyLatin(slots) && unchangedWeight(slots, translated)*3 >= totalRunes {
+		batches := buildBatches(slots)
 		if retried, retryOK := t.retryRomanizedTranslation(ctx, batches, source, target); retryOK &&
 			len(retried) == len(slots) &&
 			unchangedWeight(slots, retried) < unchangedWeight(slots, translated) {
@@ -402,25 +494,54 @@ func (t *Translator) Translate(ctx context.Context, trackID string, lines []Line
 	}
 }
 
+func (t *Translator) translateSlots(ctx context.Context, slots []textSlot, target, sourceLang string) ([]*batchAnswer, bool) {
+	if t.edgeTranslateURL != "" {
+		edgeBatches := buildEdgeBatches(slots)
+		if ans, ok := runBatches(ctx, edgeBatches, func(bctx context.Context, b translationBatch) (*batchAnswer, bool) {
+			return t.requestEdgeTranslationBatch(bctx, b, target, sourceLang)
+		}); ok {
+			return ans, true
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	if t.translateURL != "" && !t.isGoogleBlocked() {
+		googleBatches := buildBatches(slots)
+		if ans, ok := runBatches(ctx, googleBatches, func(bctx context.Context, b translationBatch) (*batchAnswer, bool) {
+			return t.requestGoogleBatchResilient(bctx, b, func(rctx context.Context, sb translationBatch) (*batchAnswer, bool) {
+				return t.requestTranslationBatch(rctx, sb, target, sourceLang)
+			})
+		}); ok {
+			return ans, true
+		}
+	}
+	return nil, false
+}
+
 // Romanize transliterates non-Latin lyric lines into Latin script and returns a cloned slice with Transliteration populated.
 func (t *Translator) Romanize(ctx context.Context, trackID string, lines []Line, targetLanguageTag string) RomanizationResult {
+	return t.RomanizeWithHint(ctx, trackID, lines, targetLanguageTag, "")
+}
+
+// RomanizeWithHint transliterates non-Latin lyric lines into Latin script using sourceLangHint
+// (when provided by the lyrics provider) to disambiguate shared scripts such as Han/Kanji.
+func (t *Translator) RomanizeWithHint(ctx context.Context, trackID string, lines []Line, targetLanguageTag, sourceLangHint string) RomanizationResult {
 	if t == nil || len(lines) == 0 {
 		return RomanizationResult{Status: RomanizationUnavailable}
 	}
 	slots := flattenSlots(lines)
-	if len(slots) == 0 {
-		return RomanizationResult{Status: RomanizationUnavailable}
-	}
-	if !hasNonLatinLetters(slots) {
+	nonLatinSlots := filterNonLatinSlots(slots)
+	if len(nonLatinSlots) == 0 {
 		return RomanizationResult{Status: RomanizationAlreadyRomanized}
 	}
 
 	// Romanization always produces Latin text, so exclude targetLanguageTag from cache key.
-	key := translationCacheKey(trackID, "romanize", slots)
-	if cached, ok := t.getCached(key); ok && cached.Version == translationCacheVersion && len(cached.Texts) == len(slots) {
+	key := translationCacheKey(trackID, "romanize", nonLatinSlots)
+	if cached, ok := t.getCached(key); ok && cached.Version == translationCacheVersion && len(cached.Texts) == len(nonLatinSlots) {
 		return RomanizationResult{
 			Status:         RomanizationOK,
-			Lines:          applySlots(lines, slots, cached.Texts, true),
+			Lines:          applySlots(lines, nonLatinSlots, cached.Texts, true),
 			SourceLanguage: cached.SourceLanguage,
 			FromCache:      true,
 		}
@@ -430,19 +551,53 @@ func (t *Translator) Romanize(ctx context.Context, trackID string, lines []Line,
 	if target == "" {
 		target = "en"
 	}
-	batches := buildBatches(slots)
-	answers, ok := runBatches(ctx, batches, func(bctx context.Context, b translationBatch) (*batchAnswer, bool) {
-		return t.requestRomanizationBatch(bctx, b, target)
-	})
-	if !ok {
+	tryLocal := func() ([]string, string, bool) {
+		return romanizeSlotsLocal(nonLatinSlots, sourceLangHint)
+	}
+	tryRemote := func() ([]string, string, bool) {
+		if t.translateURL == "" || t.isGoogleBlocked() {
+			return nil, "", false
+		}
+		batches := buildBatches(nonLatinSlots)
+		answers, ok := runBatches(ctx, batches, func(bctx context.Context, b translationBatch) (*batchAnswer, bool) {
+			return t.requestGoogleBatchResilient(bctx, b, func(rctx context.Context, sb translationBatch) (*batchAnswer, bool) {
+				return t.requestRomanizationBatch(rctx, sb, target)
+			})
+		})
+		if !ok {
+			return nil, "", false
+		}
+		src := dominantSourceLanguage(answers)
+		rom := flattenBatchTranslations(answers)
+		if src == "" || len(rom) != len(nonLatinSlots) {
+			return nil, "", false
+		}
+		if unchangedWeight(nonLatinSlots, rom) == slotsTotalRunes(nonLatinSlots) {
+			return nil, "", false
+		}
+		return rom, src, true
+	}
+
+	var (
+		romanized []string
+		source    string
+		ok        bool
+	)
+	if t.preferRemoteRomanize {
+		romanized, source, ok = tryRemote()
+		if !ok && ctx.Err() == nil {
+			romanized, source, ok = tryLocal()
+		}
+	} else {
+		romanized, source, ok = tryLocal()
+		if !ok && ctx.Err() == nil {
+			romanized, source, ok = tryRemote()
+		}
+	}
+	if !ok || source == "" || len(romanized) != len(nonLatinSlots) {
 		return RomanizationResult{Status: RomanizationUnavailable}
 	}
-	source := dominantSourceLanguage(answers)
-	romanized := flattenBatchTranslations(answers)
-	if source == "" || len(romanized) != len(slots) {
-		return RomanizationResult{Status: RomanizationUnavailable}
-	}
-	if unchangedWeight(slots, romanized) == slotsTotalRunes(slots) {
+	if unchangedWeight(nonLatinSlots, romanized) == slotsTotalRunes(nonLatinSlots) {
 		return RomanizationResult{Status: RomanizationUnavailable}
 	}
 
@@ -454,7 +609,7 @@ func (t *Translator) Romanize(ctx context.Context, trackID string, lines []Line,
 	})
 	return RomanizationResult{
 		Status:         RomanizationOK,
-		Lines:          applySlots(lines, slots, romanized, true),
+		Lines:          applySlots(lines, nonLatinSlots, romanized, true),
 		SourceLanguage: source,
 	}
 }
@@ -541,7 +696,7 @@ func isSectionHeader(text string) bool {
 func flattenSlots(lines []Line) []textSlot {
 	slots := make([]textSlot, 0, len(lines))
 	for i, ln := range lines {
-		if strings.TrimSpace(ln.Text) != "" {
+		if strings.TrimSpace(ln.Text) != "" && hasAnyLetter(ln.Text) {
 			header := isSectionHeader(ln.Text)
 			txt := ln.Text
 			if header {
@@ -554,7 +709,7 @@ func flattenSlots(lines []Line) []textSlot {
 				sectionHeader: header,
 			})
 		}
-		if strings.TrimSpace(ln.BackgroundText) != "" {
+		if strings.TrimSpace(ln.BackgroundText) != "" && hasAnyLetter(ln.BackgroundText) {
 			slots = append(slots, textSlot{
 				lineIndex:     i,
 				background:    true,
@@ -564,6 +719,40 @@ func flattenSlots(lines []Line) []textSlot {
 		}
 	}
 	return slots
+}
+
+func filterNonLatinSlots(slots []textSlot) []textSlot {
+	var out []textSlot
+	for _, slot := range slots {
+		if textHasNonLatinLetters(slot.text) {
+			out = append(out, slot)
+		}
+	}
+	return out
+}
+
+func buildEdgeBatches(slots []textSlot) []translationBatch {
+	var result []translationBatch
+	var cur []textSlot
+	length := 0
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		result = append(result, translationBatch{slots: slices.Clone(cur)})
+		cur = cur[:0]
+		length = 0
+	}
+	for _, slot := range slots {
+		added := utf8.RuneCountInString(slot.text)
+		if len(cur) > 0 && (len(cur) >= maxEdgeBatchSlots || length+added > maxTranslationBatchChars) {
+			flush()
+		}
+		cur = append(cur, slot)
+		length += added
+	}
+	flush()
+	return result
 }
 
 func buildBatches(slots []textSlot) []translationBatch {
@@ -619,19 +808,39 @@ func splitMarked(body string) []string {
 	return out
 }
 
+func splitNewlineFallback(body string, expected int) ([]string, bool) {
+	raw := strings.Split(body, "\n")
+	parts := make([]string, 0, len(raw))
+	for _, line := range raw {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strayMarkerLineRe.MatchString(trimmed) {
+			continue
+		}
+		parts = append(parts, trimmed)
+	}
+	if len(parts) == expected {
+		return parts, true
+	}
+	return nil, false
+}
+
 func (t *Translator) postForm(ctx context.Context, endpoint string, form url.Values) ([]byte, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, false
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Takt/1.0")
+	req.Header.Set("User-Agent", defaultBrowserUserAgent)
 	req.Header.Set("Accept", "application/json")
 	resp, err := t.hc.Do(req)
 	if err != nil {
 		return nil, false
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || (resp.Request != nil && strings.Contains(resp.Request.URL.Path, "/sorry")) {
+		t.markGoogleBlocked()
+		return nil, false
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, false
 	}
@@ -642,9 +851,146 @@ func (t *Translator) postForm(ctx context.Context, endpoint string, form url.Val
 	return data, true
 }
 
+func (t *Translator) requestEdgeTranslationBatch(ctx context.Context, batch translationBatch, target, sourceLang string) (*batchAnswer, bool) {
+	if len(batch.slots) == 0 {
+		return nil, false
+	}
+	u, err := url.Parse(t.edgeTranslateURL)
+	if err != nil {
+		return nil, false
+	}
+	q := u.Query()
+	from := ""
+	if sourceLang != "" && !strings.EqualFold(sourceLang, "auto") {
+		from = edgeLanguageCode(sourceLang)
+	}
+	q.Set("from", from)
+	q.Set("to", edgeLanguageCode(target))
+	q.Set("isEnterpriseClient", "false")
+	u.RawQuery = q.Encode()
+
+	texts := make([]string, len(batch.slots))
+	for i, slot := range batch.slots {
+		texts[i] = slot.text
+	}
+	payload, err := json.Marshal(texts)
+	if err != nil {
+		return nil, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(payload))
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", defaultBrowserUserAgent)
+	req.Header.Set("Accept", "application/json")
+	resp, err := t.hc.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTranslationBodyBytes))
+	if err != nil {
+		return nil, false
+	}
+	var items []struct {
+		DetectedLanguage *struct {
+			Language string  `json:"language"`
+			Score    float64 `json:"score"`
+		} `json:"detectedLanguage"`
+		Translations []struct {
+			Text string `json:"text"`
+		} `json:"translations"`
+	}
+	if err := json.Unmarshal(body, &items); err != nil || len(items) != len(batch.slots) {
+		return nil, false
+	}
+	out := make([]string, len(items))
+	langWeights := make(map[string]int)
+	totalWeight := 0
+	for i, it := range items {
+		if len(it.Translations) > 0 {
+			out[i] = strings.TrimSpace(it.Translations[0].Text)
+		}
+		w := utf8.RuneCountInString(batch.slots[i].text)
+		totalWeight += w
+		if from == "" && it.DetectedLanguage != nil && it.DetectedLanguage.Score > 0 {
+			if canon := CanonicalLanguage(it.DetectedLanguage.Language); canon != "" {
+				langWeights[canon] += w
+			}
+		}
+	}
+	source := CanonicalLanguage(from)
+	if source == "" {
+		bestW := -1
+		for lang, w := range langWeights {
+			if w > bestW {
+				bestW = w
+				source = lang
+			}
+		}
+	}
+	if source == "" {
+		return nil, false
+	}
+	return &batchAnswer{
+		translations:   out,
+		sourceLanguage: source,
+		sourceWeight:   totalWeight,
+	}, true
+}
+
+func (t *Translator) requestGoogleBatchResilient(
+	ctx context.Context,
+	batch translationBatch,
+	reqFn func(context.Context, translationBatch) (*batchAnswer, bool),
+) (*batchAnswer, bool) {
+	splitsLeft := maxGoogleBisectSplits
+	return t.requestGoogleBatchBisect(ctx, batch, reqFn, &splitsLeft)
+}
+
+func (t *Translator) requestGoogleBatchBisect(
+	ctx context.Context,
+	batch translationBatch,
+	reqFn func(context.Context, translationBatch) (*batchAnswer, bool),
+	splitsLeft *int,
+) (*batchAnswer, bool) {
+	if ctx.Err() != nil || t.isGoogleBlocked() {
+		return nil, false
+	}
+	if ans, ok := reqFn(ctx, batch); ok && ans != nil {
+		return ans, true
+	}
+	if ctx.Err() != nil || t.isGoogleBlocked() || len(batch.slots) <= 1 || *splitsLeft <= 0 {
+		return nil, false
+	}
+	*splitsLeft--
+	mid := len(batch.slots) / 2
+	leftSlots := batch.slots[:mid]
+	rightSlots := batch.slots[mid:]
+	leftAns, okL := t.requestGoogleBatchBisect(ctx, translationBatch{slots: leftSlots, payload: buildMarkedPayload(leftSlots)}, reqFn, splitsLeft)
+	if !okL {
+		return nil, false
+	}
+	rightAns, okR := t.requestGoogleBatchBisect(ctx, translationBatch{slots: rightSlots, payload: buildMarkedPayload(rightSlots)}, reqFn, splitsLeft)
+	if !okR {
+		return nil, false
+	}
+	combined := append(slices.Clone(leftAns.translations), rightAns.translations...)
+	src := dominantSourceLanguage([]*batchAnswer{leftAns, rightAns})
+	return &batchAnswer{
+		translations:   combined,
+		sourceLanguage: src,
+		sourceWeight:   leftAns.sourceWeight + rightAns.sourceWeight,
+	}, true
+}
+
 func (t *Translator) requestTranslationBatch(ctx context.Context, batch translationBatch, target, sourceLang string) (*batchAnswer, bool) {
 	form := url.Values{}
-	form.Set("client", "dict-chrome-ex")
+	form.Set("client", "gtx")
 	form.Set("sl", sourceLang)
 	form.Set("tl", target)
 	form.Set("dt", "t")
@@ -659,7 +1005,7 @@ func (t *Translator) requestTranslationBatch(ctx context.Context, batch translat
 
 func (t *Translator) requestRomanizationBatch(ctx context.Context, batch translationBatch, target string) (*batchAnswer, bool) {
 	form := url.Values{}
-	form.Set("client", "dict-chrome-ex")
+	form.Set("client", "gtx")
 	form.Set("sl", "auto")
 	form.Set("tl", target)
 	form.Set("dt", "rm")
@@ -691,6 +1037,12 @@ func parseTranslateBatchJSON(data []byte, batch translationBatch, segIndex int, 
 			joined.WriteString(s)
 		}
 	}
+	body := joined.String()
+	if strings.TrimSpace(body) == "" && segIndex == 3 && len(root) > 3 {
+		if s, ok := root[3].(string); ok {
+			body = s
+		}
+	}
 	var source string
 	if len(root) > 2 {
 		if s, ok := root[2].(string); ok {
@@ -700,14 +1052,23 @@ func parseTranslateBatchJSON(data []byte, batch translationBatch, segIndex int, 
 	if requireSource && strings.TrimSpace(source) == "" {
 		return nil, false
 	}
-	parts := splitMarked(joined.String())
+	parts := splitMarked(body)
 	if len(parts) != len(batch.slots) {
-		return nil, false
-	}
-	for _, part := range parts {
-		if part == "" {
+		var fallbackOK bool
+		parts, fallbackOK = splitNewlineFallback(body, len(batch.slots))
+		if !fallbackOK {
 			return nil, false
 		}
+	}
+	anyNonEmpty := false
+	for _, part := range parts {
+		if part != "" {
+			anyNonEmpty = true
+			break
+		}
+	}
+	if !anyNonEmpty {
+		return nil, false
 	}
 	return &batchAnswer{
 		translations:   parts,
@@ -718,12 +1079,31 @@ func parseTranslateBatchJSON(data []byte, batch translationBatch, segIndex int, 
 
 func (t *Translator) retryRomanizedTranslation(ctx context.Context, batches []translationBatch, sourceLanguage, target string) ([]string, bool) {
 	source := CanonicalLanguage(sourceLanguage)
-	if source == "" || source == "en" {
+	if source == "" || source == "en" || t.inputToolsURL == "" {
 		return nil, false
 	}
 	answers, ok := runBatches(ctx, batches, func(bctx context.Context, b translationBatch) (*batchAnswer, bool) {
 		nativePayload, ok := t.requestNativeScript(bctx, b.payload, source)
 		if !ok {
+			return nil, false
+		}
+		parts := splitMarked(nativePayload)
+		if len(parts) == len(b.slots) {
+			nativeSlots := slices.Clone(b.slots)
+			for i := range nativeSlots {
+				if parts[i] != "" {
+					nativeSlots[i].text = parts[i]
+				}
+			}
+			if ans, trOK := t.translateSlots(bctx, nativeSlots, target, source); trOK {
+				return &batchAnswer{
+					translations:   flattenBatchTranslations(ans),
+					sourceLanguage: source,
+					sourceWeight:   utf8.RuneCountInString(nativePayload),
+				}, true
+			}
+		}
+		if t.translateURL == "" || t.isGoogleBlocked() {
 			return nil, false
 		}
 		return t.requestTranslationBatch(bctx, translationBatch{slots: b.slots, payload: nativePayload}, target, source)

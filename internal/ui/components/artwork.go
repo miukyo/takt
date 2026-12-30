@@ -41,7 +41,7 @@ func Artwork(cache *artwork.Cache, rawURL string, size, radius float32, circular
 			})
 		})
 	}
-	return artworkFrame(cache, func() string { return rawURL }, src, size, radius, nil, circular, icons.MusicNote)
+	return artworkFrame(src, size, radius, nil, circular, icons.MusicNote)
 }
 
 // Avatar renders a cached circular account avatar with a user icon fallback.
@@ -71,69 +71,13 @@ func Avatar(cache *artwork.Cache, rawURL string, size float32) ui.Element {
 			})
 		})
 	}
-	return artworkFrame(cache, func() string { return rawURL }, src, size, size/2, nil, true, icons.User)
+	return artworkFrame(src, size, size/2, nil, true, icons.User)
 }
 
 // LiveAvatar renders a circular account avatar that updates whenever urlFn changes.
 func LiveAvatar(cache *artwork.Cache, urlFn func() string, size float32) ui.Element {
-	var initial *ui.Bitmap
-	u0 := ui.Untrack(urlFn)
-	hasInitial := false
-	if cache != nil && u0 != "" {
-		if bmp, ok := cache.Get(u0); ok {
-			initial = bmp
-			hasInitial = true
-		}
-	}
-	src := ui.NewSignal[*ui.Bitmap](initial)
-	activeURL := u0
-	c := ui.Current()
-	var alive atomic.Bool
-	alive.Store(true)
-	var reqID atomic.Uint64
-	ui.OnCleanup(func() { alive.Store(false) })
-
-	load := func(u string) {
-		id := reqID.Add(1)
-		activeURL = u
-		if cache == nil || u == "" {
-			src.Set(nil)
-			return
-		}
-		if bmp, ok := cache.Get(u); ok {
-			src.Set(bmp)
-			return
-		}
-		src.Set(nil)
-		cache.Fetch(u, func(bmp *ui.Bitmap) {
-			if !alive.Load() || reqID.Load() != id {
-				return
-			}
-			c.Post(func() {
-				if alive.Load() && reqID.Load() == id {
-					src.Set(bmp)
-				}
-			})
-		})
-	}
-	if cache != nil && u0 != "" && !hasInitial {
-		id := reqID.Add(1)
-		cache.Fetch(u0, func(bmp *ui.Bitmap) {
-			if !alive.Load() || reqID.Load() != id {
-				return
-			}
-			c.Post(func() {
-				if alive.Load() && reqID.Load() == id {
-					src.Set(bmp)
-				}
-			})
-		})
-	}
-	ui.Watch(urlFn, func(u, _ string) {
-		load(u)
-	})
-
-	return artworkFrame(cache, func() string { return activeURL }, src, size, size/2, nil, true, icons.User)
+	src := liveArtworkSource(cache, urlFn)
+	return artworkFrame(src, size, size/2, nil, true, icons.User)
 }
 
 // ArtworkDims defines the square pixel size and corner radius for a reactive artwork frame.
@@ -142,7 +86,7 @@ type ArtworkDims struct {
 	Radius float32
 }
 
-func liveArtworkSource(cache *artwork.Cache, urlFn func() string) (*ui.Signal[*ui.Bitmap], func() string) {
+func liveArtworkSource(cache *artwork.Cache, urlFn func() string) *ui.Signal[*ui.Bitmap] {
 	var initial *ui.Bitmap
 	u0 := ui.Untrack(urlFn)
 	hasInitial := false
@@ -153,7 +97,6 @@ func liveArtworkSource(cache *artwork.Cache, urlFn func() string) (*ui.Signal[*u
 		}
 	}
 	src := ui.NewSignal[*ui.Bitmap](initial)
-	activeURL := u0
 	c := ui.Current()
 	var alive atomic.Bool
 	alive.Store(true)
@@ -162,7 +105,6 @@ func liveArtworkSource(cache *artwork.Cache, urlFn func() string) (*ui.Signal[*u
 
 	load := func(u string) {
 		id := reqID.Add(1)
-		activeURL = u
 		if cache == nil || u == "" {
 			src.Set(nil)
 			return
@@ -199,22 +141,22 @@ func liveArtworkSource(cache *artwork.Cache, urlFn func() string) (*ui.Signal[*u
 	ui.Watch(urlFn, func(u, _ string) {
 		load(u)
 	})
-	return src, func() string { return activeURL }
+	return src
 }
 
 // LiveArtwork renders a squircle artwork frame that updates whenever urlFn changes.
 func LiveArtwork(cache *artwork.Cache, urlFn func() string, size, radius float32) ui.Element {
-	src, getURL := liveArtworkSource(cache, urlFn)
-	return artworkFrame(cache, getURL, src, size, radius, nil, false, icons.MusicNote)
+	src := liveArtworkSource(cache, urlFn)
+	return artworkFrame(src, size, radius, nil, false, icons.MusicNote)
 }
 
 // LiveArtworkDynamic renders a squircle artwork frame whose image and dimensions react to urlFn and dims.
 func LiveArtworkDynamic(cache *artwork.Cache, urlFn func() string, dims ui.Reader[ArtworkDims]) ui.Element {
-	src, getURL := liveArtworkSource(cache, urlFn)
-	return artworkFrame(cache, getURL, src, 0, 0, dims, false, icons.MusicNote)
+	src := liveArtworkSource(cache, urlFn)
+	return artworkFrame(src, 0, 0, dims, false, icons.MusicNote)
 }
 
-func artworkFrame(cache *artwork.Cache, getURL func() string, src *ui.Signal[*ui.Bitmap], size, radius float32, dims ui.Reader[ArtworkDims], circular bool, fallbackIcon *ui.SVG) ui.Element {
+func artworkFrame(src *ui.Signal[*ui.Bitmap], size, radius float32, dims ui.Reader[ArtworkDims], circular bool, fallbackIcon *ui.SVG) ui.Element {
 	if fallbackIcon == nil {
 		fallbackIcon = icons.MusicNote
 	}
@@ -239,17 +181,11 @@ func artworkFrame(cache *artwork.Cache, getURL func() string, src *ui.Signal[*ui
 		)
 	}
 
-	c := ui.Current()
-	var alive atomic.Bool
-	alive.Store(true)
-	ui.OnCleanup(func() { alive.Store(false) })
-
 	var (
-		initialized  bool
-		prev         *ui.Bitmap
-		lastReleased *ui.Bitmap
-		fadeStart    time.Time
-		fading       bool
+		initialized bool
+		prev        *ui.Bitmap
+		fadeStart   time.Time
+		fading      bool
 	)
 
 	frame.Draw(func(p *ui.Painter, r ui.Rect) {
@@ -284,19 +220,6 @@ func artworkFrame(cache *artwork.Cache, getURL func() string, src *ui.Signal[*ui
 		}
 		bg := p.Theme().Resolve(theme.ArtPlaceholder)
 		squircleglass.PaintImageAlpha(p, r, img, bg, drawRadius, circular, alpha)
-
-		if img != nil && cache != nil && img != lastReleased && getURL != nil {
-			lastReleased = img
-			u := getURL()
-			if u != "" {
-				bmp := img
-				c.Post(func() {
-					if alive.Load() {
-						cache.ReleaseBitmapPixels(u, bmp)
-					}
-				})
-			}
-		}
 	})
 
 	ui.Effect(func() {

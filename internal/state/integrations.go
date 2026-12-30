@@ -339,12 +339,36 @@ func (s *Store) ApplyLyricsTranslations() {
 	var preferred []string
 	if prefLang != "" {
 		preferred = []string{prefLang}
+	} else {
+		preferred = systemPreferredLanguages()
 	}
 	targetLang := amlyrics.ResolveTargetLanguage(preferred)
 
+	base := s.lyricsBaseSourceFor(cur.VideoID, cur.ActiveIndex, src.Provider, src)
+	if base == nil {
+		base = cloneLyricsSource(src)
+	}
 	needRoman := mode.ShowRomanization() && !amlyrics.LinesHaveTransliteration(src.Lines)
-	needTrans := mode.ShowTranslation() && !amlyrics.LinesHaveTranslationFor(src.Lines, src.TranslationLanguage, targetLang)
+	baseHasTargetTrans := amlyrics.LinesHaveTranslationFor(base.Lines, base.TranslationLanguage, targetLang)
+	srcHasTargetTrans := amlyrics.LinesHaveTranslationFor(src.Lines, src.TranslationLanguage, targetLang)
+	needTrans := mode.ShowTranslation() && !baseHasTargetTrans && !srcHasTargetTrans
+
 	if !needRoman && !needTrans {
+		// Restore pristine base translations if switching back to the provider's native language
+		// after previously applying an on-demand translation in a different language.
+		if mode.ShowTranslation() && baseHasTargetTrans && !srcHasTargetTrans && src.TranslationLanguage != base.TranslationLanguage {
+			s.cancelLyricsTransform()
+			restored := cloneLyricsSource(base)
+			for i := range restored.Lines {
+				if restored.Lines[i].Transliteration == "" && i < len(src.Lines) {
+					restored.Lines[i].Transliteration = src.Lines[i].Transliteration
+				}
+			}
+			sources := slices.Clone(cur.Sources)
+			sources[cur.ActiveIndex] = restored
+			cur.Sources = sources
+			s.LyricsState.Set(cur)
+		}
 		return
 	}
 
@@ -352,15 +376,18 @@ func (s *Store) ApplyLyricsTranslations() {
 	if s.lyricsTransCancel != nil {
 		s.lyricsTransCancel()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	s.lyricsTransCancel = cancel
 	gen := s.lyricsTransGen.Add(1)
 	s.cancelMu.Unlock()
 
+	s.LyricsTranslating.Set(true)
+
 	videoID := cur.VideoID
 	activeIdx := cur.ActiveIndex
 	provider := src.Provider
-	linesSnap := slices.Clone(src.Lines)
+	baseLangHint := base.Language
+	baseLinesSnap := slices.Clone(base.Lines)
 
 	go func() {
 		defer cancel()
@@ -373,27 +400,27 @@ func (s *Store) ApplyLyricsTranslations() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				romanRes = tr.Romanize(ctx, videoID, linesSnap, targetLang)
+				romanRes = tr.RomanizeWithHint(ctx, videoID, baseLinesSnap, targetLang, baseLangHint)
 			}()
 		}
 		if needTrans {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				transRes = tr.Translate(ctx, videoID, linesSnap, targetLang)
+				transRes = tr.Translate(ctx, videoID, baseLinesSnap, targetLang)
 			}()
 		}
 		wg.Wait()
-		if ctx.Err() != nil {
-			return
-		}
-		gotRoman := needRoman && romanRes.Status == amlyrics.RomanizationOK && len(romanRes.Lines) == len(linesSnap)
-		gotTrans := needTrans && transRes.Status == amlyrics.TranslationOK && len(transRes.Lines) == len(linesSnap)
-		if !gotRoman && !gotTrans {
-			return
-		}
+
+		gotRoman := ctx.Err() == nil && needRoman && romanRes.Status == amlyrics.RomanizationOK && len(romanRes.Lines) == len(baseLinesSnap)
+		gotTrans := ctx.Err() == nil && needTrans && transRes.Status == amlyrics.TranslationOK && len(transRes.Lines) == len(baseLinesSnap)
+		sameLang := ctx.Err() == nil && needTrans && transRes.Status == amlyrics.TranslationSameLanguage
 		s.Post(func() {
 			if gen != s.lyricsTransGen.Load() {
+				return
+			}
+			s.LyricsTranslating.Set(false)
+			if !gotRoman && !gotTrans && !sameLang {
 				return
 			}
 			now := s.LyricsState.Peek()
@@ -401,28 +428,47 @@ func (s *Store) ApplyLyricsTranslations() {
 				return
 			}
 			active := now.Active()
-			if active == nil || active.Provider != provider || len(active.Lines) != len(linesSnap) {
+			if active == nil || active.Provider != provider || len(active.Lines) != len(baseLinesSnap) {
 				return
 			}
-			cloned := *active
-			cloned.Lines = slices.Clone(active.Lines)
+			rebuilt := s.lyricsBaseSourceFor(videoID, activeIdx, provider, active)
+			if rebuilt == nil || len(rebuilt.Lines) != len(baseLinesSnap) {
+				rebuilt = cloneLyricsSource(active)
+			}
 			if gotRoman {
-				for i := range cloned.Lines {
-					if cloned.Lines[i].Transliteration == "" {
-						cloned.Lines[i].Transliteration = romanRes.Lines[i].Transliteration
+				for i := range rebuilt.Lines {
+					if rebuilt.Lines[i].Transliteration == "" {
+						rebuilt.Lines[i].Transliteration = romanRes.Lines[i].Transliteration
+					}
+				}
+			} else {
+				for i := range rebuilt.Lines {
+					if rebuilt.Lines[i].Transliteration == "" && i < len(active.Lines) {
+						rebuilt.Lines[i].Transliteration = active.Lines[i].Transliteration
 					}
 				}
 			}
-			if gotTrans {
-				cloned.TranslationLanguage = targetLang
-				for i := range cloned.Lines {
-					if transRes.Lines[i].Translation != "" {
-						cloned.Lines[i].Translation = transRes.Lines[i].Translation
+			switch {
+			case gotTrans:
+				rebuilt.TranslationLanguage = targetLang
+				for i := range rebuilt.Lines {
+					rebuilt.Lines[i].Translation = transRes.Lines[i].Translation
+				}
+			case sameLang:
+				// Clear any stale translation from a prior target language back to pristine base lines.
+				rebuilt.TranslationLanguage = base.TranslationLanguage
+			default:
+				if amlyrics.SameLanguage(active.TranslationLanguage, targetLang) {
+					rebuilt.TranslationLanguage = active.TranslationLanguage
+					for i := range rebuilt.Lines {
+						if i < len(active.Lines) {
+							rebuilt.Lines[i].Translation = active.Lines[i].Translation
+						}
 					}
 				}
 			}
 			sources := slices.Clone(now.Sources)
-			sources[activeIdx] = &cloned
+			sources[activeIdx] = rebuilt
 			now.Sources = sources
 			s.LyricsState.Set(now)
 		})
@@ -437,6 +483,9 @@ func (s *Store) cancelLyricsTransform() {
 	}
 	s.lyricsTransGen.Add(1)
 	s.cancelMu.Unlock()
+	if s.LyricsTranslating != nil {
+		s.LyricsTranslating.Set(false)
+	}
 }
 
 // SetLyricsProviderOrder updates preferred lyrics provider priority, re-ranks loaded sources, and persists.
@@ -456,6 +505,9 @@ func (s *Store) SetLyricsProviderOrder(order []string) {
 		s.LyricsState.Set(cur)
 		if src := cur.Active(); src != nil {
 			s.Lyrics.Set(domainLyricsFromSource(cur.VideoID, src))
+		}
+		if s.shouldAutoTranslateLyrics() {
+			s.ApplyLyricsTranslations()
 		}
 	}
 	s.persistCurrent()
@@ -510,7 +562,7 @@ func (s *Store) RefreshCacheSizes() {
 	pageDir := s.pages.Dir()
 	go func() {
 		artBytes := cache.DirSize(cache.DefaultDir("artwork"))
-		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics"))
+		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics")) + cache.DirSize(cache.DefaultDir("lyrics-translations"))
 		pageBytes := cache.DirSize(pageDir)
 		s.Post(func() {
 			s.ArtworkCacheBytes.Set(artBytes)
@@ -565,7 +617,7 @@ func (s *Store) ClearLyricsCache() {
 		} else {
 			cache.CleanDir(cache.DefaultDir("lyrics-translations"))
 		}
-		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics"))
+		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics")) + cache.DirSize(cache.DefaultDir("lyrics-translations"))
 		s.Post(func() {
 			s.LyricsCacheBytes.Set(lyrBytes)
 			s.Toast("Lyrics cache cleared")

@@ -940,6 +940,121 @@ func TestPlaybackSessionHistoryPushLifecycle(t *testing.T) {
 	}
 }
 
+type retryingHistoryReporter struct {
+	mu           sync.Mutex
+	authed       atomic.Bool
+	resolveFails int
+	startFails   int
+	atrDelay     float64
+	events       []string
+	tracking     *extraction.PlaybackTrackingData
+}
+
+func (r *retryingHistoryReporter) IsAuthenticated() bool { return r.authed.Load() }
+func (r *retryingHistoryReporter) ResolvePlaybackTracking(context.Context, string, string, *extraction.ExtractedStream) (*extraction.PlaybackTrackingData, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "resolve")
+	if r.resolveFails > 0 {
+		r.resolveFails--
+		return nil, errors.New("transient resolve error")
+	}
+	return r.tracking, nil
+}
+func (r *retryingHistoryReporter) ReportPlaybackStart(context.Context, *extraction.PlaybackTrackingData, string, int, float64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "start")
+	if r.startFails > 0 {
+		r.startFails--
+		return errors.New("transient start error")
+	}
+	return nil
+}
+func (r *retryingHistoryReporter) ReportWatchtime(context.Context, *extraction.PlaybackTrackingData, float64, float64, float64, float64, int, bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "watchtime")
+	return nil
+}
+func (r *retryingHistoryReporter) ReportWatchtimeWithState(context.Context, *extraction.PlaybackTrackingData, float64, float64, float64, float64, int, bool, string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "watchtime")
+	return nil
+}
+func (r *retryingHistoryReporter) AtrDelaySeconds(*extraction.PlaybackTrackingData) float64 {
+	return r.atrDelay
+}
+func (r *retryingHistoryReporter) ReportPlaybackAtr(context.Context, *extraction.PlaybackTrackingData) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "atr")
+	return nil
+}
+
+func TestPlaybackSessionRetriesFailedResolveAndStartLateAuthAndAtr(t *testing.T) {
+	tracking := &extraction.PlaybackTrackingData{
+		ClientPlaybackNonce: "cpn-retry",
+		PlaybackURL:         "https://s.youtube.com/api/stats/playback",
+		WatchtimeURL:        "https://s.youtube.com/api/stats/watchtime",
+	}
+
+	// 1. Transient resolve and start errors retry automatically, and ATR fires before watchtime.
+	nowTime := time.Unix(1_700_000_000, 0)
+	nowFn := func() time.Time { return nowTime }
+	syncDispatch := func(fn func()) { fn() }
+
+	rep := &retryingHistoryReporter{
+		resolveFails: 1,
+		startFails:   1,
+		atrDelay:     5,
+		tracking:     tracking,
+	}
+	rep.authed.Store(true)
+	sess := newPlaybackSession(rep, "vid11111111", &extraction.ExtractedStream{VideoID: "vid11111111", ClientName: "WEB_REMIX"}, nil, "PL1", 140, 0, nowFn, syncDispatch)
+	sess.run(sess.startTask()) // resolve fails
+	nowTime = nowTime.Add(6 * time.Second)
+	sess.run(sess.onTickTask(6)) // resolve succeeds, start fails; watchtime aborted until start succeeds
+	nowTime = nowTime.Add(31 * time.Second)
+	sess.run(sess.onTickTask(37)) // start succeeds, atr succeeds, watchtime succeeds
+	if !slices.Equal(rep.events, []string{"resolve", "resolve", "start", "start", "atr", "watchtime"}) {
+		t.Fatalf("unexpected retry/atr sequence: %v", rep.events)
+	}
+
+	// 2. Late auth recovery: session created while signed out starts reporting once authenticated.
+	lateRep := &retryingHistoryReporter{atrDelay: 3, tracking: tracking}
+	lateRep.authed.Store(false)
+	lateSess := newPlaybackSession(lateRep, "vid22222222", &extraction.ExtractedStream{VideoID: "vid22222222", ClientName: "VISIONOS"}, nil, "", 140, 0, nowFn, syncDispatch)
+	lateSess.run(lateSess.startTask())
+	if len(lateRep.events) != 0 {
+		t.Fatalf("expected 0 events before auth, got %v", lateRep.events)
+	}
+	lateRep.authed.Store(true)
+	nowTime = nowTime.Add(4 * time.Second)
+	lateSess.run(lateSess.onTickTask(4))
+	if !slices.Equal(lateRep.events, []string{"resolve", "start", "atr"}) {
+		t.Fatalf("expected late auth to send resolve/start/atr on early tick, got %v", lateRep.events)
+	}
+	nowTime = nowTime.Add(5 * time.Second)
+	lateSess.run(lateSess.finalizeTask(9))
+	if !slices.Equal(lateRep.events, []string{"resolve", "start", "atr", "watchtime"}) {
+		t.Fatalf("expected finalize watchtime after late auth, got %v", lateRep.events)
+	}
+
+	// 3. drain waits for async finalize task completion.
+	var drained atomic.Bool
+	asyncSess := newPlaybackSession(lateRep, "vid33333333", nil, tracking, "", 140, 0, nowFn, nil)
+	asyncSess.run(func() {
+		time.Sleep(40 * time.Millisecond)
+		drained.Store(true)
+	})
+	asyncSess.drain(time.Second)
+	if !drained.Load() {
+		t.Fatal("expected drain to wait until async task finished")
+	}
+}
+
 func TestEngineVolumeDebouncesPrefsAndFlushesOnClose(t *testing.T) {
 	eng := NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.5})
 	var mu sync.Mutex

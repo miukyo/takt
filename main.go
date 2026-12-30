@@ -22,6 +22,8 @@ import (
 	"takt/internal/ui/fonts"
 	"takt/internal/ui/theme"
 	"takt/internal/ytmusic"
+	"takt/plugins/amlyrics"
+	"takt/plugins/squircleglass"
 )
 
 func main() {
@@ -54,6 +56,7 @@ func main() {
 	startupCtx, cancelStartup := context.WithCancel(context.Background())
 	var timersMu sync.Mutex
 	var timers []*time.Timer
+	var offBecomeActive func()
 	after := func(d time.Duration, fn func()) {
 		if d <= 0 {
 			go fn()
@@ -75,6 +78,7 @@ func main() {
 	}
 
 	defer st.CloseIntegrations()
+	defer st.StopAuthAutoRefresh()
 	defer st.CancelPendingAuth()
 	defer eng.Close()
 	defer yt.Close()
@@ -82,14 +86,30 @@ func main() {
 	defer func() {
 		cancelStartup()
 		timersMu.Lock()
+		off := offBecomeActive
+		offBecomeActive = nil
 		for _, t := range timers {
 			t.Stop()
 		}
 		timers = nil
 		timersMu.Unlock()
+		if off != nil {
+			off()
+		}
 	}()
 
 	mygo.App.WhenReady(func() {
+		off := mygo.App.OnDidBecomeActive(st.RefreshAuthSessionOnResume)
+		timersMu.Lock()
+		if startupCtx.Err() == nil {
+			offBecomeActive = off
+			timersMu.Unlock()
+		} else {
+			timersMu.Unlock()
+			if off != nil {
+				off()
+			}
+		}
 		var winOpts mygo.WindowOptions
 		switch {
 		case isMobileOS:
@@ -143,6 +163,10 @@ func main() {
 		}
 		win := mygo.NewWindow(winOpts)
 		st.SetWindow(win)
+		after(400*time.Millisecond, func() {
+			squircleglass.PrewarmShaders()
+			amlyrics.PrewarmShaders()
+		})
 
 		hasCachedHome := st.HasCachedRoute(st.Route.Peek())
 		hasSavedAuth := authStore.HasSavedSession()
@@ -162,6 +186,7 @@ func main() {
 			eng.InitSystemControls()
 			eng.InitAndroidAudio()
 			st.RestoreSavedSession()
+			st.StartAuthAutoRefresh()
 			st.RestoreIntegrations()
 			cache.CleanDir(cache.DefaultDir("streams"))
 		}()

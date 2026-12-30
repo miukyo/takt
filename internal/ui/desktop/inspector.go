@@ -160,6 +160,7 @@ func lyricsPanel(st *state.Store) {
 				ShowTranslations:   st.LyricsShowTranslations,
 				DisplayMode:        st.LyricsDisplayMode,
 				OnCycleDisplayMode: st.CycleLyricsDisplayMode,
+				Translating:        st.LyricsTranslating.Get,
 				TopMargin:          padTop,
 				BottomMargin:       theme.ContentBottomPad + safeBottom,
 				OnSeek: func(d time.Duration) {

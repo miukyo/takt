@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/miukyo/innertubex"
@@ -31,7 +32,21 @@ type Client struct {
 	it             *innertubex.InnerTube
 	playerCfgStore *cipher.RemotePlayerConfigStore
 	cipherSvc      *cipher.Service
+	ytCfgParser    *extraction.YtConfigParserImpl
 	extractor      *extraction.InnerTubeExtractor
+
+	stsMu         sync.Mutex
+	stsInFlight   bool
+	stsWait       chan struct{}
+	cachedSTS     int
+	cachedSTSAt   time.Time
+	lastSTSFailAt time.Time
+
+	lastAuthChangedAtMs atomic.Int64
+
+	trackMetaMu sync.Mutex
+	atrByCPN    map[string]atrTrackingMeta
+	usedCPNs    map[string]time.Time
 
 	streamMu            sync.Mutex
 	signedInFailures    int
@@ -68,20 +83,22 @@ func NewClient() *Client {
 	it := innertubex.New(apiHC)
 	store := cipher.NewRemotePlayerConfigStore(apiHC, nil)
 	cipherSvc := cipher.NewService(apiHC, store)
+	cfgParser := extraction.NewYtConfigParser(apiHC, it, store, cipherSvc, nil)
 	ext := extraction.NewInnerTubeExtractor(
-		extraction.NewYtConfigParser(apiHC, it, store, cipherSvc, nil),
+		cfgParser,
 		cipherSvc,
 		it,
 	)
 	return &Client{
-		apiHC:          apiHC,
-		streamHC:       streamHC,
-		sharedTr:       tr,
-		addrFamily:     af,
-		it:             it,
-		playerCfgStore: store,
-		cipherSvc:      cipherSvc,
-		extractor:      ext,
+		apiHC:            apiHC,
+		streamHC:         streamHC,
+		sharedTr:         tr,
+		addrFamily:       af,
+		it:               it,
+		playerCfgStore:   store,
+		cipherSvc:        cipherSvc,
+		ytCfgParser:      cfgParser,
+		extractor:        ext,
 		probeEnabled:     true,
 		hedgeDelay:       defaultHedgeDelay,
 		autoScopeEnabled: true,
@@ -190,8 +207,12 @@ func doWithSessionRetry[T any](ctx context.Context, c *Client, fn func() (T, err
 }
 
 func (c *Client) newExtractorFor(it *innertubex.InnerTube) *extraction.InnerTubeExtractor {
+	cfgParser := c.ytCfgParser
+	if cfgParser == nil {
+		cfgParser = extraction.NewYtConfigParser(c.apiHC, it, c.playerCfgStore, c.cipherSvc, nil)
+	}
 	return extraction.NewInnerTubeExtractor(
-		extraction.NewYtConfigParser(c.apiHC, it, c.playerCfgStore, c.cipherSvc, nil),
+		cfgParser,
 		c.cipherSvc,
 		it,
 	)
@@ -235,6 +256,11 @@ func (c *Client) Prewarm(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			_ = c.EnsureSessionScope(ctx)
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.resolveSignatureTimestamp(ctx, "dQw4w9WgXcQ", false)
 		}()
 	}
 	if c.it != nil && strings.TrimSpace(c.it.VisitorData()) == "" {

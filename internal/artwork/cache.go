@@ -10,7 +10,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
-	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -23,18 +23,33 @@ import (
 )
 
 const (
-	defaultMaxEntries   = 36
-	defaultDiskMaxBytes = 96 << 20
-	defaultDiskTTL      = 14 * 24 * time.Hour
-	defaultMaxSide      = 1080
-	maxImageBytes       = 8 * 1024 * 1024
-	maxConcurrent       = 6
+	defaultMaxEntries          = 36
+	defaultMobileMaxEntries    = 24
+	defaultDiskMaxBytes        = 96 << 20
+	defaultDiskTTL             = 14 * 24 * time.Hour
+	defaultMaxSide             = 1080
+	defaultMobileDecodeMaxSide = 720
+	maxImageBytes              = 8 * 1024 * 1024
+	maxConcurrent              = 6
 )
 
+func maxCacheEntries() int {
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		return defaultMobileMaxEntries
+	}
+	return defaultMaxEntries
+}
+
+func decodeMaxSide() int {
+	if runtime.GOOS == "android" || runtime.GOOS == "ios" {
+		return defaultMobileDecodeMaxSide
+	}
+	return defaultMaxSide
+}
+
 type entry struct {
-	key      string
-	bitmap   *ui.Bitmap
-	released bool
+	key    string
+	bitmap *ui.Bitmap
 }
 
 // Cache downloads, disk-caches, decodes (including pure-Go WebP), and LRU-caches album artwork bitmaps.
@@ -60,7 +75,7 @@ func NewCacheWithDir(dir string) *Cache {
 	return &Cache{
 		hc:         &http.Client{Timeout: 15 * time.Second},
 		disk:       cache.NewDiskCache(dir, defaultDiskMaxBytes, defaultDiskTTL),
-		maxEntries: defaultMaxEntries,
+		maxEntries: maxCacheEntries(),
 		sem:        make(chan struct{}, maxConcurrent),
 		items:      make(map[string]*list.Element),
 		order:      list.New(),
@@ -161,8 +176,9 @@ func (c *Cache) loadAndNotify(url string) {
 }
 
 func (c *Cache) loadBitmap(ctx context.Context, url string) (*ui.Bitmap, error) {
+	maxSide := decodeMaxSide()
 	if data, ok := c.disk.Get(url); ok {
-		bmp, err := ui.DecodeBitmapScaled(data, defaultMaxSide)
+		bmp, err := ui.DecodeBitmapScaled(data, maxSide)
 		if err == nil {
 			return bmp, nil
 		}
@@ -172,7 +188,7 @@ func (c *Cache) loadBitmap(ctx context.Context, url string) (*ui.Bitmap, error) 
 	if err != nil {
 		return nil, err
 	}
-	bmp, err := ui.DecodeBitmapScaled(data, defaultMaxSide)
+	bmp, err := ui.DecodeBitmapScaled(data, maxSide)
 	if err != nil {
 		return nil, err
 	}
@@ -180,41 +196,11 @@ func (c *Cache) loadBitmap(ctx context.Context, url string) (*ui.Bitmap, error) 
 	return bmp, nil
 }
 
-// ReleaseBitmapPixels drops CPU-side pixels of bmp once it has been drawn/uploaded,
-// restoring them from the disk cache if the renderer ever requests them again.
-// Must be called on the UI thread after first paint.
-func (c *Cache) ReleaseBitmapPixels(rawURL string, bmp *ui.Bitmap) {
-	url := strings.TrimSpace(rawURL)
-	if c == nil || c.disk == nil || url == "" || bmp == nil {
-		return
-	}
-	c.mu.Lock()
-	el, ok := c.items[url]
-	if !ok {
-		c.mu.Unlock()
-		return
-	}
-	e := el.Value.(*entry)
-	if e.bitmap != bmp || e.released {
-		c.mu.Unlock()
-		return
-	}
-	e.released = true
-	disk := c.disk
-	c.mu.Unlock()
-
-	bmp.ReleasePixelsWith(func() (image.Image, error) {
-		data, ok := disk.Get(url)
-		if !ok {
-			return nil, os.ErrNotExist
-		}
-		img, _, err := image.Decode(bytes.NewReader(data))
-		if err != nil {
-			return nil, err
-		}
-		return img, nil
-	})
-}
+// ReleaseBitmapPixels is retained for API compatibility as a no-op.
+// Releasing CPU pixels with a synchronous disk+decode Restore callback caused
+// multi-second render-thread freezes on Android after sleep (SurfaceLowMemory)
+// or GPU texture sweeps. Memory is bounded by the cache's LRU limit instead.
+func (c *Cache) ReleaseBitmapPixels(_ string, _ *ui.Bitmap) {}
 
 // FetchNowPlayingBytes returns PNG or JPEG artwork bytes suitable for mygo.NowPlayingInfo.Artwork.
 // Reads from the disk cache when available and transcodes WebP to JPEG on demand without retaining bytes in RAM.
@@ -266,7 +252,6 @@ func (c *Cache) putLocked(key string, bmp *ui.Bitmap) {
 		e := el.Value.(*entry)
 		if e.bitmap != bmp {
 			e.bitmap = bmp
-			e.released = false
 		}
 		c.order.MoveToFront(el)
 		return

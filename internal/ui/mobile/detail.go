@@ -267,22 +267,22 @@ func renderMobileArtist(st *state.Store, art *domain.ArtistDetail, c *ui.Context
 				subBtn.Repaint()
 			})
 			subBtn.Children(func() {
-					ui.Icon(func() *ui.SVG {
+				ui.Icon(func() *ui.SVG {
+					if st.IsArtistSubscribed(art.ID) {
+						return icons.UserCheck
+					}
+					return icons.UserPlus
+				}).Style(
+					s.Width(20),
+					s.Height(20),
+					s.Dynamic(func() s.Attr {
 						if st.IsArtistSubscribed(art.ID) {
-							return icons.UserCheck
+							return s.TextColor(theme.AccentLink)
 						}
-						return icons.UserPlus
-					}).Style(
-						s.Width(20),
-						s.Height(20),
-						s.Dynamic(func() s.Attr {
-							if st.IsArtistSubscribed(art.ID) {
-								return s.TextColor(theme.AccentLink)
-							}
-							return s.TextColor(s.Palette.Text)
-						}),
-					)
-				})
+						return s.TextColor(s.Palette.Text)
+					}),
+				)
+			})
 		})
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {

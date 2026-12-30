@@ -32,17 +32,17 @@ import (
 )
 
 const (
-	upNextThreshold            = 3
-	upNextRetryCooldown        = 10 * time.Second
-	maxLoadRecoveryAttempts    = 3
-	loadRetryBaseDelay         = 350 * time.Millisecond
-	maxLosslessAttempts        = 3
-	maxInitialLosslessAttempts = 2
-	losslessHealthyResetWindow = 60 * time.Second
-	losslessResolveTimeout     = 3500 * time.Millisecond
-	losslessStartupHeaderTO    = 3500 * time.Millisecond
-	losslessStartupStallTO     = 4500 * time.Millisecond
-	ytFallbackHeadStart        = 250 * time.Millisecond
+	upNextThreshold                 = 3
+	upNextRetryCooldown             = 10 * time.Second
+	maxLoadRecoveryAttempts         = 3
+	loadRetryBaseDelay              = 350 * time.Millisecond
+	maxLosslessAttempts             = 3
+	maxInitialLosslessAttempts      = 2
+	losslessHealthyResetWindow      = 60 * time.Second
+	losslessResolveTimeout          = 3500 * time.Millisecond
+	losslessStartupHeaderTO         = 3500 * time.Millisecond
+	losslessStartupStallTO          = 4500 * time.Millisecond
+	ytFallbackHeadStart             = 250 * time.Millisecond
 	defaultPreloadDelay             = 3 * time.Second
 	defaultPreloadMaxAge            = 15 * time.Minute
 	defaultLosslessCacheRetainGrace = 5 * time.Second
@@ -105,15 +105,15 @@ type streamCanceler interface {
 
 // Snapshot is an immutable view of the playback engine state emitted to the UI.
 type Snapshot struct {
-	Current      *domain.Track
-	Playing      bool
-	Buffering    bool
-	Position     time.Duration
-	Duration     time.Duration
-	Volume       float64
-	Muted        bool
-	Shuffle      bool
-	Repeat       domain.RepeatMode
+	Current         *domain.Track
+	Playing         bool
+	Buffering       bool
+	Position        time.Duration
+	Duration        time.Duration
+	Volume          float64
+	Muted           bool
+	Shuffle         bool
+	Repeat          domain.RepeatMode
 	Queue           []domain.Track
 	QueueUIDs       []uint64
 	QueueIndex      int
@@ -142,7 +142,7 @@ type Engine struct {
 	yt  *ytmusic.Client
 	art *artwork.Cache
 
-	mu               sync.Mutex
+	mu                sync.Mutex
 	activePlayer      playbackPlayer
 	androidInitOnce   sync.Once
 	androidOut        *androidOutputManager
@@ -161,20 +161,20 @@ type Engine struct {
 	losslessFailed    string
 	playbackStartedAt time.Time
 	activeCancel      context.CancelFunc
-	histReporter     historyReporter
-	activeReport     *playbackSession
-	releaseNowPl     func()
-	offPlayerEnd     func()
-	loadGen          uint64
-	queueGen         uint64
-	upNextEnabled    bool
-	upNextFetching   bool
-	upNextCancel     context.CancelFunc
-	upNextCont       *pages.PageContinuation
-	upNextPlaylistID string
-	upNextLastFail   time.Time
-	upNextCooldown   time.Duration
-	fetchUpNext      upNextFetcherFunc
+	histReporter      historyReporter
+	activeReport      *playbackSession
+	releaseNowPl      func()
+	offPlayerEnd      func()
+	loadGen           uint64
+	queueGen          uint64
+	upNextEnabled     bool
+	upNextFetching    bool
+	upNextCancel      context.CancelFunc
+	upNextCont        *pages.PageContinuation
+	upNextPlaylistID  string
+	upNextLastFail    time.Time
+	upNextCooldown    time.Duration
+	fetchUpNext       upNextFetcherFunc
 	resolveStream     audioStreamResolver
 	lossless          losslessResolver
 	losslessCache     *LosslessAudioCache
@@ -193,32 +193,32 @@ type Engine struct {
 	preload           *preloadedTrack
 	preloadTimer      *time.Timer
 	loadRetryDelay    time.Duration
-	closed           bool
-	ducked           bool
-	preDuckVolume    float64
+	closed            bool
+	ducked            bool
+	preDuckVolume     float64
 
-	queue          []domain.Track
-	nextQueueUID   uint64
-	queueUIDs      []uint64
-	unshuffledUIDs []uint64
-	index          int
-	restored       bool
-	resumePos      time.Duration
-	loadingPos     time.Duration
+	queue             []domain.Track
+	nextQueueUID      uint64
+	queueUIDs         []uint64
+	unshuffledUIDs    []uint64
+	index             int
+	restored          bool
+	resumePos         time.Duration
+	loadingPos        time.Duration
 	buffering         bool
 	stalledBuffering  bool
 	stallBufferAfter  time.Duration
 	stallRecoverAfter time.Duration
 	lastErr           string
-	volume         float64
-	muted          bool
-	shuffle        bool
-	repeat         domain.RepeatMode
-	onChange       func(Snapshot)
-	onTrackNew     func(domain.Track)
-	onPrefs        func(vol float64, shuffle bool, repeat domain.RepeatMode)
-	volSaveTimer   *time.Timer
-	volSavePending bool
+	volume            float64
+	muted             bool
+	shuffle           bool
+	repeat            domain.RepeatMode
+	onChange          func(Snapshot)
+	onTrackNew        func(domain.Track)
+	onPrefs           func(vol float64, shuffle bool, repeat domain.RepeatMode)
+	volSaveTimer      *time.Timer
+	volSavePending    bool
 
 	stopTick chan struct{}
 	wakeTick chan struct{}
@@ -1551,7 +1551,7 @@ func (e *Engine) Close() {
 	}
 	e.closed = true
 	e.loadGen++
-	e.stopActiveLocked()
+	closingRep := e.stopActiveLocked()
 	stalePreload := e.clearPreloadLocked()
 	if e.cacheCleanupTimer != nil {
 		e.cacheCleanupTimer.Stop()
@@ -1580,6 +1580,7 @@ func (e *Engine) Close() {
 	e.mu.Unlock()
 
 	discardPreload(stalePreload)
+	closingRep.drain(1500 * time.Millisecond)
 	if flushPrefs != nil {
 		flushPrefs(flushVol, flushShuf, flushRep)
 	}
@@ -1796,11 +1797,12 @@ func (e *Engine) nextGenLocked() uint64 {
 	return e.loadGen
 }
 
-func (e *Engine) stopActiveLocked() {
+func (e *Engine) stopActiveLocked() *playbackSession {
 	if e.dspFlushTimer != nil {
 		e.dspFlushTimer.Stop()
 		e.dspFlushTimer = nil
 	}
+	var finalizedRep *playbackSession
 	if e.activeReport != nil {
 		pos := 0.0
 		if e.activePlayer != nil {
@@ -1808,6 +1810,7 @@ func (e *Engine) stopActiveLocked() {
 		}
 		rep := e.activeReport
 		e.activeReport = nil
+		finalizedRep = rep
 		if task := rep.finalizeTask(pos); task != nil {
 			rep.run(task)
 		}
@@ -1856,6 +1859,7 @@ func (e *Engine) stopActiveLocked() {
 	e.playbackStartedAt = time.Time{}
 	e.loadingPos = 0
 	e.stalledBuffering = false
+	return finalizedRep
 }
 
 func (e *Engine) startLoad(gen uint64, track domain.Track) {
@@ -2767,7 +2771,7 @@ func (e *Engine) startLoadAtWithLosslessAndSpec(
 		e.activeFromCache = fromCache
 		var rep *playbackSession
 		var startTask func()
-		if e.histReporter != nil && e.histReporter.IsAuthenticated() {
+		if e.histReporter != nil {
 			rep = newPlaybackSession(e.histReporter, track.ID, stream, stream.PlaybackTracking, e.upNextPlaylistID, stream.Itag, resumePos.Seconds(), nil, nil)
 			e.activeReport = rep
 			startTask = rep.startTask()
@@ -3367,9 +3371,13 @@ func (e *Engine) handleTrackEnded(gen uint64) {
 		e.restored = true
 		e.resumePos = pos
 		e.lastErr = "Playback interrupted: " + msg
+		rep := e.activeReport
+		e.activeReport = nil
+		task := rep.finalizeTask(pos.Seconds())
 		snap := e.snapshotLocked()
 		cb := e.onChange
 		e.mu.Unlock()
+		rep.run(task)
 		mygo.NowPlaying.Sync()
 		if cb != nil {
 			cb(snap)

@@ -2,11 +2,16 @@ package player
 
 import (
 	"context"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/miukyo/innertubex/extraction"
+)
+
+const (
+	maxTrackingResolveAttempts = 3
+	defaultAtrDelaySeconds     = 5.0
+	statsTaskTimeout           = 15 * time.Second
 )
 
 type historyReporter interface {
@@ -20,30 +25,41 @@ type watchtimeStateReporter interface {
 	ReportWatchtimeWithState(ctx context.Context, tracking *extraction.PlaybackTrackingData, startSec, endSec, currentSec, realElapsedSec float64, itag int, final bool, state string) error
 }
 
+type atrReporter interface {
+	ReportPlaybackAtr(ctx context.Context, tracking *extraction.PlaybackTrackingData) error
+	AtrDelaySeconds(tracking *extraction.PlaybackTrackingData) float64
+}
+
 type playbackSession struct {
-	reporter         historyReporter
-	videoID          string
-	stream           *extraction.ExtractedStream
-	trackMu          sync.Mutex
-	tracking         *extraction.PlaybackTrackingData
-	resolveAttempted bool
-	playlistID       string
-	itag             int
-	startedAt        time.Time
-	lastFlushAt      time.Time
-	startSent        bool
-	segActive        bool
-	segStartSec      float64
-	lastPosSec       float64
-	nextFlushAt      time.Time
-	flushIdx         int
-	finalized        bool
-	now              func() time.Time
-	dispatch         func(func())
+	reporter        historyReporter
+	videoID         string
+	stream          *extraction.ExtractedStream
+	trackMu         sync.Mutex
+	tracking        *extraction.PlaybackTrackingData
+	resolveAttempts int
+	resolveDone     bool
+	startDelivered  bool
+	atrSent         bool
+	playlistID      string
+	itag            int
+	initialPosSec   float64
+	startedAt       time.Time
+	lastFlushAt     time.Time
+	startSent       bool
+	atrQueued       bool
+	segActive       bool
+	segStartSec     float64
+	lastPosSec      float64
+	nextFlushAt     time.Time
+	flushIdx        int
+	finalized       bool
+	now             func() time.Time
+	dispatch        func(func())
 
 	queueMu sync.Mutex
 	pending []func()
 	running bool
+	idleCh  chan struct{}
 }
 
 func newPlaybackSession(
@@ -68,18 +84,19 @@ func newPlaybackSession(
 	}
 	t := nowFn()
 	return &playbackSession{
-		reporter:    reporter,
-		videoID:     videoID,
-		stream:      stream,
-		tracking:    tracking,
-		playlistID:  playlistID,
-		itag:        itag,
-		startedAt:   t,
-		lastFlushAt: t,
-		segStartSec: startPosSec,
-		lastPosSec:  startPosSec,
-		now:         nowFn,
-		dispatch:    dispatchFn,
+		reporter:      reporter,
+		videoID:       videoID,
+		stream:        stream,
+		tracking:      tracking,
+		playlistID:    playlistID,
+		itag:          itag,
+		initialPosSec: startPosSec,
+		startedAt:     t,
+		lastFlushAt:   t,
+		segStartSec:   startPosSec,
+		lastPosSec:    startPosSec,
+		now:           nowFn,
+		dispatch:      dispatchFn,
 	}
 }
 
@@ -96,26 +113,77 @@ func (s *playbackSession) canReport() bool {
 func (s *playbackSession) ensureTracking(ctx context.Context) *extraction.PlaybackTrackingData {
 	s.trackMu.Lock()
 	cur := s.tracking
-	attempted := s.resolveAttempted
+	attempts := s.resolveAttempts
+	done := s.resolveDone
 	stream := s.stream
 	videoID := s.videoID
 	playlistID := s.playlistID
 	s.trackMu.Unlock()
 
-	needResolve := cur == nil || (stream != nil && !strings.EqualFold(stream.ClientName, "WEB_REMIX"))
-	if !attempted && needResolve && s.reporter != nil && videoID != "" {
+	needResolve := cur == nil || stream != nil
+	if !done && attempts < maxTrackingResolveAttempts && needResolve && s.reporter != nil && videoID != "" {
 		s.trackMu.Lock()
-		s.resolveAttempted = true
+		s.resolveAttempts++
 		s.trackMu.Unlock()
 		resolved, err := s.reporter.ResolvePlaybackTracking(ctx, videoID, playlistID, stream)
-		if err == nil && resolved != nil {
-			s.trackMu.Lock()
-			s.tracking = resolved
-			cur = resolved
-			s.trackMu.Unlock()
+		s.trackMu.Lock()
+		if err == nil {
+			s.resolveDone = true
+			if resolved != nil {
+				s.tracking = resolved
+				cur = resolved
+			}
 		}
+		s.trackMu.Unlock()
 	}
 	return cur
+}
+
+func (s *playbackSession) ensureStartDelivered(ctx context.Context) (*extraction.PlaybackTrackingData, bool) {
+	s.trackMu.Lock()
+	if s.startDelivered && s.tracking != nil {
+		tr := s.tracking
+		s.trackMu.Unlock()
+		return tr, true
+	}
+	s.trackMu.Unlock()
+
+	tracking := s.ensureTracking(ctx)
+	if tracking == nil {
+		return nil, false
+	}
+	if err := s.reporter.ReportPlaybackStart(ctx, tracking, s.playlistID, s.itag, s.initialPosSec); err != nil {
+		return tracking, false
+	}
+	s.trackMu.Lock()
+	s.startDelivered = true
+	s.trackMu.Unlock()
+	return tracking, true
+}
+
+func (s *playbackSession) maybeSendAtr(ctx context.Context, tracking *extraction.PlaybackTrackingData, posSec, realSec float64) {
+	ar, ok := s.reporter.(atrReporter)
+	if !ok || tracking == nil {
+		return
+	}
+	s.trackMu.Lock()
+	sent := s.atrSent
+	s.trackMu.Unlock()
+	if sent {
+		return
+	}
+	delay := ar.AtrDelaySeconds(tracking)
+	if delay <= 0 {
+		delay = defaultAtrDelaySeconds
+	}
+	if posSec-s.initialPosSec < delay && realSec < delay {
+		return
+	}
+	if err := ar.ReportPlaybackAtr(ctx, tracking); err == nil {
+		s.trackMu.Lock()
+		s.atrSent = true
+		s.trackMu.Unlock()
+	}
 }
 
 func (s *playbackSession) startTask() func() {
@@ -131,18 +199,10 @@ func (s *playbackSession) startTask() func() {
 	if !s.canReport() {
 		return nil
 	}
-	reporter := s.reporter
-	playlistID := s.playlistID
-	itag := s.itag
-	pos := s.lastPosSec
 	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), statsTaskTimeout)
 		defer cancel()
-		tracking := s.ensureTracking(ctx)
-		if tracking == nil {
-			return
-		}
-		_ = reporter.ReportPlaybackStart(ctx, tracking, playlistID, itag, pos)
+		_, _ = s.ensureStartDelivered(ctx)
 	}
 }
 
@@ -155,7 +215,37 @@ func (s *playbackSession) onTickTask(posSec float64) func() {
 	}
 	s.lastPosSec = posSec
 	now := s.now()
-	if !s.segActive || now.Before(s.nextFlushAt) {
+	if !s.segActive {
+		return nil
+	}
+	if now.Before(s.nextFlushAt) {
+		if !s.atrQueued && s.canReport() {
+			if ar, ok := s.reporter.(atrReporter); ok {
+				s.trackMu.Lock()
+				curTracking := s.tracking
+				sent := s.atrSent
+				s.trackMu.Unlock()
+				if !sent {
+					delay := ar.AtrDelaySeconds(curTracking)
+					if delay <= 0 {
+						delay = defaultAtrDelaySeconds
+					}
+					real := now.Sub(s.startedAt).Seconds()
+					if posSec-s.initialPosSec >= delay || real >= delay {
+						s.atrQueued = true
+						return func() {
+							ctx, cancel := context.WithTimeout(context.Background(), statsTaskTimeout)
+							defer cancel()
+							tracking, ok := s.ensureStartDelivered(ctx)
+							if !ok || tracking == nil {
+								return
+							}
+							s.maybeSendAtr(ctx, tracking, posSec, real)
+						}
+					}
+				}
+			}
+		}
 		return nil
 	}
 	if posSec-s.segStartSec < 1.0 {
@@ -267,12 +357,13 @@ func (s *playbackSession) makeWatchtimeTask(startSec, endSec, curSec, realSec fl
 	reporter := s.reporter
 	itag := s.itag
 	return func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), statsTaskTimeout)
 		defer cancel()
-		tracking := s.ensureTracking(ctx)
-		if tracking == nil {
+		tracking, ok := s.ensureStartDelivered(ctx)
+		if !ok || tracking == nil {
 			return
 		}
+		s.maybeSendAtr(ctx, tracking, endSec, realSec)
 		if sr, ok := reporter.(watchtimeStateReporter); ok {
 			_ = sr.ReportWatchtimeWithState(ctx, tracking, startSec, endSec, curSec, realSec, itag, final, state)
 			return
@@ -328,12 +419,16 @@ func (s *playbackSession) run(task func()) {
 		return
 	}
 	s.running = true
+	idle := make(chan struct{})
+	s.idleCh = idle
 	s.queueMu.Unlock()
 	go func() {
 		for {
 			s.queueMu.Lock()
 			if len(s.pending) == 0 {
 				s.running = false
+				s.idleCh = nil
+				close(idle)
 				s.queueMu.Unlock()
 				return
 			}
@@ -344,4 +439,27 @@ func (s *playbackSession) run(task func()) {
 			fn()
 		}
 	}()
+}
+
+func (s *playbackSession) drain(timeout time.Duration) {
+	if s == nil {
+		return
+	}
+	s.queueMu.Lock()
+	if !s.running || s.idleCh == nil {
+		s.queueMu.Unlock()
+		return
+	}
+	ch := s.idleCh
+	s.queueMu.Unlock()
+	if timeout <= 0 {
+		<-ch
+		return
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
+	}
 }

@@ -1137,11 +1137,15 @@ func (s *Store) LoadLyricsForTrack(track domain.Track) {
 			if gen != s.lyricsGen.Load() {
 				return
 			}
+			s.setLyricsBaseSources(track.ID, res.Sources)
+			res.Sources = cloneLyricsSourcesSlice(res.Sources)
 			res.ActiveIndex = s.preferredLyricsSourceIndex(track.ID, res.Sources)
 			s.LyricsState.Set(res)
 			if src := res.Active(); src != nil {
 				s.Lyrics.Set(domainLyricsFromSource(track.ID, src))
-				s.ApplyLyricsTranslations()
+				if s.shouldAutoTranslateLyrics() {
+					s.ApplyLyricsTranslations()
+				}
 			} else {
 				errMsg := res.Err
 				if errMsg == "" {

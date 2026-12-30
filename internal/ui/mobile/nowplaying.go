@@ -744,6 +744,7 @@ func nowPlayingLyricsView(st *state.Store, mode *ui.Signal[int], fade func() s.A
 					ShowTranslations:   st.LyricsShowTranslations,
 					DisplayMode:        st.LyricsDisplayMode,
 					OnCycleDisplayMode: st.CycleLyricsDisplayMode,
+					Translating:        st.LyricsTranslating.Get,
 					TopMargin:          36,
 					BottomMargin:       44,
 					SidePadding:        0.1,

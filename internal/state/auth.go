@@ -101,6 +101,12 @@ func (s *Store) RestoreSavedSession() {
 		return
 	}
 
+	if saved.SavedAt > 0 {
+		s.resetAuthVerifyTimestamps(time.Unix(saved.SavedAt, 0))
+	} else {
+		s.resetAuthVerifyTimestamps(time.Time{})
+	}
+
 	gen := s.authGen.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
 	go func() {
@@ -108,7 +114,7 @@ func (s *Store) RestoreSavedSession() {
 		s.authVerifyMu.Lock()
 		finalSession, info, verifyErr := s.verifySessionWithRecovery(ctx, gen, false)
 		if verifyErr == nil {
-			s.lastVerifiedAt = time.Now()
+			s.markAuthVerified(time.Now())
 		}
 		s.authVerifyMu.Unlock()
 		s.Post(func() {
@@ -238,7 +244,11 @@ func (s *Store) VerifyCurrentSession() {
 	go func() {
 		defer cancel()
 		s.authVerifyMu.Lock()
+		s.markAuthWebViewSignedOut(time.Time{})
 		finalSession, info, err := s.verifySessionWithRecovery(ctx, gen, true)
+		if err == nil {
+			s.markAuthVerified(time.Now())
+		}
 		s.authVerifyMu.Unlock()
 		s.Post(func() {
 			if gen != s.authGen.Load() {
@@ -408,6 +418,12 @@ func (s *Store) activateSwitchedAccount(vault auth.SessionVault, target auth.Ses
 	if s.YT == nil {
 		return
 	}
+	if target.SavedAt > 0 {
+		s.resetAuthVerifyTimestamps(time.Unix(target.SavedAt, 0))
+	} else {
+		s.resetAuthVerifyTimestamps(time.Time{})
+	}
+
 	gen := s.authGen.Load()
 	ctx, cancel := context.WithTimeout(context.Background(), authRecoveryTimeout)
 	go func() {
@@ -415,7 +431,7 @@ func (s *Store) activateSwitchedAccount(vault auth.SessionVault, target auth.Ses
 		s.authVerifyMu.Lock()
 		finalSession, info, verifyErr := s.verifySessionWithRecovery(ctx, gen, false)
 		if verifyErr == nil {
-			s.lastVerifiedAt = time.Now()
+			s.markAuthVerified(time.Now())
 		}
 		s.authVerifyMu.Unlock()
 		if verifyErr != nil {
@@ -510,6 +526,7 @@ func (s *Store) completeCookieSignInWithScope(gen uint64, cookieHeader, source s
 		if s.YT != nil {
 			s.YT.AdoptSessionScope(saved.DataSyncID, saved.DelegatedSessionID, saved.AuthUser, vd, cv)
 		}
+		s.markAuthSignedIn(time.Now(), strings.EqualFold(source, "WebView"))
 
 		acct := saved.Account
 		acct.ID = saved.ID

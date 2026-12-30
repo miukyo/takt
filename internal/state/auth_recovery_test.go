@@ -454,3 +454,331 @@ func TestMultiAccountSwitchRemoveAndRestore(t *testing.T) {
 		t.Fatalf("expected signed out after removing last account: acct=%+v all=%+v", restored.Account.Peek(), restored.Accounts.Peek())
 	}
 }
+
+func TestAutoRefreshIntervalKeepsSessionFreshWithoutRotateCookies(t *testing.T) {
+	var rotateCalls, scopeCalls atomic.Int32
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == "accounts.youtube.com":
+			rotateCalls.Add(1)
+			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com":
+			n := scopeCalls.Add(1)
+			headers := http.Header{"Content-Type": {"text/html"}}
+			headers.Add("Set-Cookie", fmt.Sprintf("__Secure-1PSIDTS=auto-ts-%d; Domain=.youtube.com; Path=/; Max-Age=600", n))
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"acct||auto-sync","SESSION_INDEX":"0","INNERTUBE_CLIENT_VERSION":"1.20261230.00.00"});</script>`, headers), nil
+		case strings.Contains(r.URL.Path, "account/account_menu"):
+			return fakeJSONResponse(http.StatusOK, accountMenuJSON("Auto Listener", "auto@example.com"), nil), nil
+		default:
+			return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
+		}
+	})}
+
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+	authStore := auth.NewStore(filepath.Join(t.TempDir(), "session.enc"), &testSecretBackend{})
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+	st.SetAuthRefreshIntervals(40*time.Millisecond, 0)
+
+	initial := auth.SessionData{
+		CookieHeader: "SAPISID=sap-1; SID=sid-1; __Secure-1PSID=psid-1; __Secure-1PSIDTS=old-ts",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Auto Listener", Email: "auto@example.com", Source: "WebView"},
+		SavedAt:      time.Now().Unix(),
+	}
+	if err := authStore.Save(initial); err != nil {
+		t.Fatalf("authStore.Save() error: %v", err)
+	}
+	if err := yt.SetAuthSession(initial.CookieHeader, "", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession() error: %v", err)
+	}
+	st.Account.Set(&initial.Account)
+
+	st.StartAuthAutoRefresh()
+	deadline := time.Now().Add(2 * time.Second)
+	for scopeCalls.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	st.StopAuthAutoRefresh()
+
+	if scopeCalls.Load() < 2 {
+		t.Fatalf("expected >=2 periodic scope refreshes, got %d", scopeCalls.Load())
+	}
+	if rotateCalls.Load() != 0 {
+		t.Fatalf("RotateCookies must never be called, got %d", rotateCalls.Load())
+	}
+	saved, ok, err := authStore.Load()
+	if err != nil || !ok || !strings.Contains(saved.CookieHeader, "__Secure-1PSIDTS=auto-ts-") {
+		t.Fatalf("expected persisted rotated cookie, ok=%v err=%v saved=%+v", ok, err, saved)
+	}
+
+	// Verify loop stops cleanly after StopAuthAutoRefresh().
+	time.Sleep(30 * time.Millisecond) // allow any in-flight tick to finish
+	stoppedCount := scopeCalls.Load()
+	time.Sleep(120 * time.Millisecond)
+	if got := scopeCalls.Load(); got != stoppedCount {
+		t.Fatalf("auto-refresh continued after StopAuthAutoRefresh: before=%d after=%d", stoppedCount, got)
+	}
+}
+
+func TestAutoRefreshProactiveWebViewKeepAliveAndFallback(t *testing.T) {
+	var wvCalls, scopeCalls atomic.Int32
+	var wvSignedOut atomic.Bool
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com":
+			scopeCalls.Add(1)
+			headers := http.Header{"Content-Type": {"text/html"}}
+			headers.Add("Set-Cookie", "__Secure-1PSIDTS=http-ts; Domain=.youtube.com; Path=/; Max-Age=600")
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"acct||sync-1","SESSION_INDEX":"0"});</script>`, headers), nil
+		case strings.Contains(r.URL.Path, "account/account_menu"):
+			return fakeJSONResponse(http.StatusOK, accountMenuJSON("Listener", "listener@example.com"), nil), nil
+		default:
+			return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
+		}
+	})}
+
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+	authStore := auth.NewStore(filepath.Join(t.TempDir(), "session.enc"), &testSecretBackend{})
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+	st.SetAuthRefreshIntervals(25*time.Millisecond, 120*time.Millisecond)
+	st.SetWebViewRefreshFunc(func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error) {
+		n := wvCalls.Add(1)
+		if wvSignedOut.Load() {
+			return auth.WebViewLoginResult{}, auth.ErrWebViewSignedOut
+		}
+		return auth.WebViewLoginResult{
+			CookieHeader: fmt.Sprintf("SAPISID=sap-1; SID=sid-1; __Secure-1PSIDTS=wv-ts-%d", n),
+			DataSyncID:   "sync-1",
+			AuthUser:     "0",
+		}, nil
+	})
+
+	old := auth.SessionData{
+		CookieHeader: "SAPISID=sap-1; SID=sid-1; __Secure-1PSIDTS=initial-ts",
+		DataSyncID:   "sync-1",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Listener", Email: "listener@example.com", Source: "WebView"},
+		SavedAt:      time.Now().Add(-5 * time.Hour).Unix(),
+	}
+	if err := authStore.Save(old); err != nil {
+		t.Fatalf("authStore.Save() error: %v", err)
+	}
+	if err := yt.SetAuthSession(old.CookieHeader, "sync-1", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession() error: %v", err)
+	}
+	st.Account.Set(&old.Account)
+	st.AuthErr.Set("previous transient error")
+
+	// First stale refresh runs proactive WebView and clears AuthErr.
+	st.RefreshAuthSessionIfStale()
+	deadline := time.Now().Add(2 * time.Second)
+	for wvCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for st.AuthErr.Peek() != "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wvCalls.Load() != 1 || st.AuthErr.Peek() != "" {
+		t.Fatalf("expected 1 proactive WebView refresh clearing AuthErr, wv=%d err=%q", wvCalls.Load(), st.AuthErr.Peek())
+	}
+	saved, ok, err := authStore.Load()
+	if err != nil || !ok || !strings.Contains(saved.CookieHeader, "__Secure-1PSIDTS=wv-ts-1") {
+		t.Fatalf("expected WebView cookie saved, ok=%v err=%v saved=%+v", ok, err, saved)
+	}
+
+	// Next tick after scopeInterval (but before webViewInterval) uses HTTP scope only.
+	time.Sleep(40 * time.Millisecond)
+	st.RefreshAuthSessionIfStale()
+	deadline = time.Now().Add(2 * time.Second)
+	for scopeCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wvCalls.Load() != 1 || scopeCalls.Load() < 1 {
+		t.Fatalf("expected HTTP scope refresh without proactive WebView, wv=%d scope=%d", wvCalls.Load(), scopeCalls.Load())
+	}
+
+	// ErrWebViewSignedOut backs off proactive WebView and falls back to HTTP scope without signing out.
+	wvSignedOut.Store(true)
+	st.authVerifyTimestampsMu.Lock()
+	st.lastVerifiedAt = time.Now().Add(-time.Hour)
+	st.lastWebViewRefreshAt = time.Now().Add(-time.Hour)
+	st.authVerifyTimestampsMu.Unlock()
+	prevScope := scopeCalls.Load()
+	st.RefreshAuthSessionIfStale()
+	deadline = time.Now().Add(2 * time.Second)
+	for (wvCalls.Load() < 2 || scopeCalls.Load() <= prevScope) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !st.IsSignedInPeek() || wvCalls.Load() != 2 || scopeCalls.Load() <= prevScope {
+		t.Fatalf("expected fallback to HTTP scope keeping session signed in, signedIn=%v wv=%d scope=%d", st.IsSignedInPeek(), wvCalls.Load(), scopeCalls.Load())
+	}
+	st.authVerifyTimestampsMu.Lock()
+	backedOff := !st.lastWebViewSignedOutAt.IsZero()
+	st.authVerifyTimestampsMu.Unlock()
+	if !backedOff {
+		t.Fatal("expected lastWebViewSignedOutAt backoff recorded after ErrWebViewSignedOut")
+	}
+
+	// Backoff skips proactive WebView on subsequent stale refresh.
+	st.authVerifyTimestampsMu.Lock()
+	st.lastVerifiedAt = time.Now().Add(-time.Hour)
+	st.lastWebViewRefreshAt = time.Now().Add(-time.Hour)
+	st.authVerifyTimestampsMu.Unlock()
+	prevScope = scopeCalls.Load()
+	st.RefreshAuthSessionIfStale()
+	deadline = time.Now().Add(2 * time.Second)
+	for scopeCalls.Load() <= prevScope && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wvCalls.Load() != 2 {
+		t.Fatalf("expected proactive WebView skipped during signed-out backoff, got wv=%d", wvCalls.Load())
+	}
+}
+
+func TestAutoRefreshSkipsWhenSignedOutOrAuthBusyAndProtectsMultiAccount(t *testing.T) {
+	var scopeCalls, wvCalls atomic.Int32
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com":
+			scopeCalls.Add(1)
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"acct||sync-a","SESSION_INDEX":"0"});</script>`, http.Header{"Content-Type": {"text/html"}}), nil
+		case strings.Contains(r.URL.Path, "account/account_menu"):
+			ck := r.Header.Get("Cookie")
+			if strings.Contains(ck, "sap-b") {
+				return fakeJSONResponse(http.StatusOK, accountMenuJSON("Bob", "bob@example.com"), nil), nil
+			}
+			return fakeJSONResponse(http.StatusOK, accountMenuJSON("Alice", "alice@example.com"), nil), nil
+		default:
+			return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
+		}
+	})}
+
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+	authStore := auth.NewStore(filepath.Join(t.TempDir(), "session.enc"), &testSecretBackend{})
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+	st.SetAuthRefreshIntervals(30*time.Millisecond, 30*time.Millisecond)
+	st.SetWebViewRefreshFunc(func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error) {
+		wvCalls.Add(1)
+		return auth.WebViewLoginResult{CookieHeader: "SAPISID=sap-b; SID=sid-b", DataSyncID: "sync-b"}, nil
+	})
+
+	// Signed out: no-op.
+	st.RefreshAuthSessionIfStale()
+	time.Sleep(40 * time.Millisecond)
+	if scopeCalls.Load() != 0 || wvCalls.Load() != 0 {
+		t.Fatalf("expected no refresh while signed out, scope=%d wv=%d", scopeCalls.Load(), wvCalls.Load())
+	}
+
+	// Save two accounts with Alice active.
+	_, alice, err := authStore.Upsert(auth.SessionData{
+		CookieHeader: "SAPISID=sap-a; SID=sid-a",
+		DataSyncID:   "sync-a",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Alice", Email: "alice@example.com", Source: "WebView"},
+	}, "", true)
+	if err != nil {
+		t.Fatalf("upsert Alice: %v", err)
+	}
+	if _, _, err := authStore.Upsert(auth.SessionData{
+		CookieHeader: "SAPISID=sap-b; SID=sid-b",
+		DataSyncID:   "sync-b",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Bob", Email: "bob@example.com", Source: "WebView"},
+	}, "", false); err != nil {
+		t.Fatalf("upsert Bob: %v", err)
+	}
+	if err := yt.SetAuthSession(alice.CookieHeader, "sync-a", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession: %v", err)
+	}
+	st.Account.Set(&alice.Account)
+
+	// AuthBusy / AuthDialog: no-op.
+	st.AuthBusy.Set(true)
+	st.RefreshAuthSessionIfStale()
+	time.Sleep(40 * time.Millisecond)
+	if scopeCalls.Load() != 0 || wvCalls.Load() != 0 {
+		t.Fatalf("expected no refresh while AuthBusy, scope=%d wv=%d", scopeCalls.Load(), wvCalls.Load())
+	}
+	st.AuthBusy.Set(false)
+	st.AuthDialog.Set(true)
+	st.RefreshAuthSessionIfStale()
+	time.Sleep(40 * time.Millisecond)
+	if scopeCalls.Load() != 0 || wvCalls.Load() != 0 {
+		t.Fatalf("expected no refresh while AuthDialog open, scope=%d wv=%d", scopeCalls.Load(), wvCalls.Load())
+	}
+	st.AuthDialog.Set(false)
+
+	// Recent verification skips refresh.
+	st.authVerifyTimestampsMu.Lock()
+	st.lastVerifiedAt = time.Now()
+	st.authVerifyTimestampsMu.Unlock()
+	st.RefreshAuthSessionIfStale()
+	time.Sleep(40 * time.Millisecond)
+	if scopeCalls.Load() != 0 || wvCalls.Load() != 0 {
+		t.Fatalf("expected fresh session skipped, scope=%d wv=%d", scopeCalls.Load(), wvCalls.Load())
+	}
+
+	// Stale session triggers proactive WebView (mismatch rejected) and falls back to HTTP scope without overwriting Alice.
+	st.authVerifyTimestampsMu.Lock()
+	st.lastVerifiedAt = time.Now().Add(-time.Hour)
+	st.lastWebViewRefreshAt = time.Now().Add(-time.Hour)
+	st.authVerifyTimestampsMu.Unlock()
+	st.RefreshAuthSessionIfStale()
+	deadline := time.Now().Add(2 * time.Second)
+	for (wvCalls.Load() == 0 || scopeCalls.Load() == 0) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if wvCalls.Load() != 1 || scopeCalls.Load() < 1 {
+		t.Fatalf("expected mismatch WebView + HTTP scope fallback, wv=%d scope=%d", wvCalls.Load(), scopeCalls.Load())
+	}
+	vault, ok, err := authStore.LoadVault()
+	if err != nil || !ok || len(vault.Accounts) != 2 || vault.ActiveID != alice.ID {
+		t.Fatalf("vault corrupted after mismatched proactive WebView: ok=%v err=%v vault=%+v", ok, err, vault)
+	}
+	if active, _ := vault.Active(); active.Account.Name != "Alice" || !strings.Contains(active.CookieHeader, "sap-a") {
+		t.Fatalf("Alice overwritten by Bob: active=%+v", active)
+	}
+}
+
+func TestRefreshAuthSessionIfStaleAndClearAuthDoNotBlockOnUIThread(t *testing.T) {
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
+	})}
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthRefreshIntervals(30*time.Millisecond, 30*time.Millisecond)
+	st.Account.Set(&domain.AccountInfo{ID: "a1", Name: "Alice", Source: "WebView"})
+
+	// Simulate a long-running background verification/WebView call holding authVerifyMu.
+	st.authVerifyMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		st.RefreshAuthSessionIfStale()
+		st.clearAuthState(nil)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		st.authVerifyMu.Unlock()
+		t.Fatal("RefreshAuthSessionIfStale or clearAuthState blocked on authVerifyMu")
+	}
+	st.authVerifyMu.Unlock()
+	if st.IsSignedInPeek() {
+		t.Fatal("expected signed out after clearAuthState")
+	}
+}

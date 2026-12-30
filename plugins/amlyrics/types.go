@@ -33,11 +33,11 @@ type Line struct {
 
 // SourceResult holds lyrics retrieved from a single provider.
 type SourceResult struct {
-	Provider     string
-	Lines        []Line
-	PlainText    string
-	IsWordSynced bool
-	IsLineSynced bool
+	Provider            string
+	Lines               []Line
+	PlainText           string
+	IsWordSynced        bool
+	IsLineSynced        bool
 	Songwriters         []string
 	Language            string
 	TranslationLanguage string
