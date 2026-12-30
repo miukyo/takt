@@ -58,6 +58,9 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 	defer lib.Close()
 	st := NewStore(nil, nil, nil, lib, domain.LibrarySnapshot{Volume: 0.7})
 	defer st.CloseIntegrations()
+	if !st.FullCoverArtwork.Peek() {
+		t.Fatal("full-screen Now Playing artwork should be enabled by default")
+	}
 
 	integPath := filepath.Join(t.TempDir(), "integrations.enc")
 	sec := &memIntegSecrets{}
@@ -94,6 +97,7 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 
 	// SetAppearance, SetLyricsBlur, and lyrics provider order persist into library.json.
 	st.SetAppearance("dark")
+	st.SetFullCoverArtwork(false)
 	st.SetLyricsBlur(false)
 	st.SetLyricsShowTranslations(false)
 	st.LyricsState.Set(amlyrics.State{
@@ -114,6 +118,7 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 	if err := lib.SaveSync(domain.LibrarySnapshot{
 		Volume:                 st.Volume.Peek(),
 		Appearance:             st.Appearance.Peek(),
+		InsetNowPlayingArtwork: !st.FullCoverArtwork.Peek(),
 		DisableLyricsBlur:      !st.LyricsBlur.Peek(),
 		HideLyricsTranslations: !st.LyricsShowTranslations.Peek(),
 		LyricsProviderOrder:    st.LyricsProviderOrder.Peek(),
@@ -121,7 +126,7 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 		t.Fatalf("SaveSync: %v", err)
 	}
 	loaded := lib.Load()
-	if loaded.Appearance != "dark" || !loaded.DisableLyricsBlur || !loaded.HideLyricsTranslations ||
+	if loaded.Appearance != "dark" || !loaded.InsetNowPlayingArtwork || !loaded.DisableLyricsBlur || !loaded.HideLyricsTranslations ||
 		len(loaded.LyricsProviderOrder) == 0 || loaded.LyricsProviderOrder[0] != "betterlyrics" {
 		t.Fatalf("persisted preferences mismatch: %+v", loaded)
 	}

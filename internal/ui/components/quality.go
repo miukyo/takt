@@ -26,7 +26,7 @@ type AudioQualityBadgeOptions struct {
 var (
 	qualityBadgeLosslessLightDark = s.LightDark(s.Hex("#b01835"), s.Hex("#ff8095"))
 	qualityBadgeLossyBgLightDark  = s.LightDark(s.RGBA(0, 0, 0, 0.055), s.RGBA(255, 255, 255, 0.085))
-	qualityPopoverDarkBg          = s.RGBA(24, 24, 30, 0.95)
+	qualityPopoverDarkBg          = s.RGBA(11, 11, 13, 0.96)
 	qualityPopoverDarkBorder      = s.RGBA(255, 255, 255, 0.14)
 	qualityPopoverDarkDivider     = s.RGBA(255, 255, 255, 0.10)
 	qualityPopoverLightDivider    = s.LightDark(s.RGBA(0, 0, 0, 0.08), s.RGBA(255, 255, 255, 0.10))
@@ -89,48 +89,59 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 					}
 					return s.Opacity(1)
 				}),
-				s.Dynamic(func() s.Attr {
+			)
+			if !theme.DisableHover {
+				btnAttrs = append(btnAttrs, s.Dynamic(func() s.Attr {
 					q := st.AudioQuality.Get()
 					if !q.Lossless && canUpgrade() {
 						return s.Hover(s.Opacity(0.95))
 					}
 					return s.Hover(s.Opacity(1))
-				}),
-			)
+				}))
+			}
 		} else {
 			btnAttrs = append(btnAttrs,
 				s.Height(22),
 				s.Padding(0, 9),
-				s.Radius(7),
 				s.Gap(4),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Cursor(s.CursorPointer),
 				theme.IconBtnMotion,
-				s.Dynamic(func() s.Attr {
-					if opts.OnDark {
-						return s.Hover(s.Background(s.RGBA(255, 255, 255, 0.19)))
-					}
-					return s.Hover(s.Background(theme.ControlHover))
-				}),
 			)
 		}
 		btn := ui.ButtonBase().
 			Style(btnAttrs...).
 			Label(label).
-			Tooltip(func() string {
-				q := st.AudioQuality.Get()
-				if !q.Lossless && canUpgrade() {
-					return "Lossless available — click to upgrade"
-				}
-				return q.Tooltip()
-			}).
 			OnClick(func() {
 				open.Set(!open.Peek())
 			})
+		theme.ApplyTooltip(btn, func() string {
+			q := st.AudioQuality.Get()
+			if !q.Lossless && canUpgrade() {
+				return "Lossless available — click to upgrade"
+			}
+			return q.Tooltip()
+		})
+		if !opts.Compact {
+			hoverBg := theme.ControlHover
+			if opts.OnDark {
+				hoverBg = s.RGBA(255, 255, 255, 0.19)
+			}
+			btn.Material(squircleglass.Surface{
+				CornerRadius: 7,
+				Fill:         s.Transparent,
+				HoverFill:    hoverBg,
+				Border:       s.Transparent,
+				BottomGlow:   0,
+			})
+		}
 
 		fgAttr := func() s.Attr {
 			q := st.AudioQuality.Get()
+			if opts.OnDark {
+				return s.TextColor(s.RGBA(255, 255, 255, 0.62))
+			}
 			if !q.Lossless && canUpgrade() {
 				return s.TextColor(s.Palette.TextMuted)
 			}
@@ -173,10 +184,21 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 
 		ui.PopoverBase(btn, open, func(panel ui.Element) {
 			panel.Label("Audio Quality Details")
-			panel.Material(squircleglass.Glass{
-				CornerRadius:  theme.RadiusControl,
-				BorderOpacity: 1.0,
-			}).Style(
+			if opts.OnDark {
+				panel.Material(squircleglass.Surface{
+					CornerRadius: theme.RadiusControl,
+					Fill:         qualityPopoverDarkBg,
+					Border:       qualityPopoverDarkBorder,
+					BottomGlow:   0,
+					Shadow:       true,
+				})
+			} else {
+				panel.Material(squircleglass.Glass{
+					CornerRadius:  theme.RadiusControl,
+					BorderOpacity: 1.0,
+				})
+			}
+			panel.Style(
 				s.Direction(s.Vertical),
 				s.Width(256),
 				s.Padding(14, 16),
@@ -190,7 +212,7 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 				if !q.Valid() {
 					return
 				}
-				renderAudioQualityDetails(q, opts.OnDark)
+				renderAudioQualityDetails(q, st.AudioOutputStatus.Get(), opts.OnDark)
 				dividerColor := qualityPopoverLightDivider
 				if opts.OnDark {
 					dividerColor = qualityPopoverDarkDivider
@@ -213,7 +235,7 @@ func AudioQualityBadge(st *state.Store, opts AudioQualityBadgeOptions) {
 	})
 }
 
-func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
+func renderAudioQualityDetails(q domain.AudioQuality, outStatus domain.AudioOutputStatus, onDark bool) {
 	titleColor := s.Palette.Text
 	mutedColor := s.Palette.TextMuted
 	dividerColor := qualityPopoverLightDivider
@@ -243,12 +265,15 @@ func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
 		ui.Box().Style(
 			s.Width(30),
 			s.Height(30),
-			s.Radius(9),
 			s.NoShrink(true),
 			s.Align(s.Center),
 			s.Justify(s.Center),
-			s.Background(iconTileBg),
-		).Children(func() {
+		).Material(squircleglass.Surface{
+			CornerRadius: 9,
+			Fill:         iconTileBg,
+			Border:       s.Transparent,
+			BottomGlow:   0,
+		}).Children(func() {
 			ui.Icon(icon).Style(s.Width(iconWidth), s.Height(iconHeight), s.TextColor(iconColor))
 		})
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
@@ -284,7 +309,15 @@ func renderAudioQualityDetails(q domain.AudioQuality, onDark bool) {
 	if q.Itag > 0 {
 		addRow("Stream", fmt.Sprintf("itag %d", q.Itag))
 	}
-	if outRate := audio.OutputRate(); outRate > 0 {
+	if outStatus.Active {
+		if outStatus.DeviceName != "" {
+			addRow("Output Device", outStatus.DeviceName)
+		}
+		addRow("Output", outStatus.PipelineSummary())
+		if outStatus.DSPBypassed {
+			addRow("DSP", "Bypassed (Bit-Perfect)")
+		}
+	} else if outRate := audio.OutputRate(); outRate > 0 {
 		addRow("Output", domain.FormatSampleRate(outRate))
 	}
 

@@ -2,11 +2,9 @@ package auth
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -155,112 +153,135 @@ func TestBuildYouTubeCookieHeader(t *testing.T) {
 	}
 }
 
-func TestClassifyBrowserCookieError(t *testing.T) {
-	v20Err := ClassifyBrowserCookieError("Google Chrome · Default", errors.New("unsupported v20 App-Bound Encryption"))
-	if !strings.Contains(strings.ToLower(v20Err.Error()), "app-bound") || !strings.Contains(strings.ToLower(v20Err.Error()), "webview") {
-		t.Fatalf("unexpected v20 message: %v", v20Err)
+func TestNormalizeAndResolveDataSyncIDAndStripAccountsCookies(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{"SYNC_PERSONAL||SESSION_A", "SESSION_A"},
+		{"SYNC_PERSONAL||", "SYNC_PERSONAL"},
+		{"PLAIN", "PLAIN"},
+		{"", ""},
+		{"  SYNC_BRAND ||  SESSION_B  ", "SESSION_B"},
+	}
+	for _, tt := range tests {
+		if got := NormalizeDataSyncID(tt.raw); got != tt.want {
+			t.Errorf("NormalizeDataSyncID(%q) = %q, want %q", tt.raw, got, tt.want)
+		}
+	}
+	if got := ResolveDataSyncID("113355", "SYNC_BRAND||SESSION_B"); got != "113355" {
+		t.Fatalf("ResolveDataSyncID with pageID = %q, want 113355", got)
+	}
+	if got := ResolveDataSyncID("", "SYNC_BRAND||SESSION_B"); got != "SESSION_B" {
+		t.Fatalf("ResolveDataSyncID without pageID = %q, want SESSION_B", got)
 	}
 
-	lockErr := ClassifyBrowserCookieError("Microsoft Edge", errors.New("The process cannot access the file because it is being used by another process"))
-	if !strings.Contains(strings.ToLower(lockErr.Error()), "locked") || !strings.Contains(strings.ToLower(lockErr.Error()), "close") {
-		t.Fatalf("unexpected lock message: %v", lockErr)
+	stripped := StripAccountsHostCookies("SAPISID=sap; LSID=secret-lsid; SID=sid; osid=secret-osid; PREF=hl=en")
+	if stripped != "SAPISID=sap; SID=sid; PREF=hl=en" {
+		t.Fatalf("StripAccountsHostCookies() = %q, want SAPISID=sap; SID=sid; PREF=hl=en", stripped)
 	}
 
-	missingErr := ClassifyBrowserCookieError("Firefox · default", nil)
-	if !strings.Contains(strings.ToLower(missingErr.Error()), "no signed-in youtube music session") {
-		t.Fatalf("unexpected missing message: %v", missingErr)
+	now := time.Unix(1_700_000_000, 0)
+	header, ok := BuildYouTubeCookieHeader([]Cookie{
+		{Name: "SAPISID", Value: "sap", Domain: ".youtube.com", Expires: now.Add(time.Hour)},
+		{Name: "SID", Value: "sid", Domain: ".youtube.com", Expires: now.Add(time.Hour)},
+		{Name: "LSID", Value: "lsid", Domain: "accounts.youtube.com", Expires: now.Add(time.Hour)},
+		{Name: "OSID", Value: "osid", Domain: "accounts.youtube.com", Expires: now.Add(time.Hour)},
+	}, now)
+	if !ok || strings.Contains(header, "LSID") || strings.Contains(header, "OSID") {
+		t.Fatalf("BuildYouTubeCookieHeader must exclude accounts.youtube.com LSID/OSID, got ok=%v header=%q", ok, header)
 	}
 }
 
-func TestNormalizeBrowserProfilesDeduplicates(t *testing.T) {
-	base := time.Unix(1_700_000_000, 0)
-	candidates := []browserCandidate{
-		{
-			Browser:          "chrome",
-			Profile:          "Person 1",
-			FilePath:         `C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Cookies`,
-			IsDefaultProfile: true,
-			Size:             500,
-			ModTime:          base.Add(time.Hour),
-			IsModernNetwork:  false,
-		},
-		{
-			Browser:          "chrome",
-			Profile:          "Person 1",
-			FilePath:         `C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies`,
-			IsDefaultProfile: true,
-			Size:             400,
-			ModTime:          base,
-			IsModernNetwork:  true,
-		},
-		{
-			Browser:          "chrome",
-			Profile:          "Person 1",
-			FilePath:         `C:\Users\u\AppData\Local\Google\Chrome\User Data\Profile 2\Network\Cookies`,
-			IsDefaultProfile: false,
-			Size:             800,
-			ModTime:          base.Add(2 * time.Hour),
-			IsModernNetwork:  true,
-		},
-		{
-			Browser:          "edge",
-			Profile:          "",
-			FilePath:         `C:\Users\u\AppData\Local\Microsoft\Windows\WebCache\WebCacheV01.dat`,
-			IsDefaultProfile: true,
-			Size:             9999,
-			ModTime:          base.Add(3 * time.Hour),
-		},
-		{
-			Browser:          "edge",
-			Profile:          "Default",
-			FilePath:         `C:\Users\u\AppData\Local\Microsoft\Edge\User Data\Default\Network\Cookies`,
-			IsDefaultProfile: true,
-			Size:             1200,
-			ModTime:          base,
-			IsModernNetwork:  true,
-		},
+func TestStoreMultiAccountAndV1Migration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.enc")
+	secrets := newMemSecretBackend()
+
+	// Seed a legacy v1 single-session encrypted payload.
+	type legacyV1Session struct {
+		Version      int                `json:"version"`
+		CookieHeader string             `json:"cookieHeader"`
+		DataSyncID   string             `json:"dataSyncID,omitempty"`
+		AuthUser     string             `json:"authUser,omitempty"`
+		Source       string             `json:"source,omitempty"`
+		Account      domain.AccountInfo `json:"account"`
+		SavedAt      int64              `json:"savedAt"`
+	}
+	legacyStore := NewEncryptedStore[legacyV1Session](path, secrets, masterKeyName, sessionFileMagic, sessionAAD, "auth", ErrCorruptSession)
+	if err := legacyStore.Save(legacyV1Session{
+		Version:      1,
+		CookieHeader: "SAPISID=sap-a; SID=sid-a",
+		DataSyncID:   "sync-a",
+		AuthUser:     "0",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Alice", Email: "alice@example.com", Source: "WebView"},
+		SavedAt:      1700000000,
+	}); err != nil {
+		t.Fatalf("seed v1 session: %v", err)
 	}
 
-	got := normalizeBrowserProfiles(candidates)
-	if len(got) != 2 {
-		t.Fatalf("len(normalizeBrowserProfiles) = %d, want 2 (%+v)", len(got), got)
+	store := NewStore(path, secrets)
+	vault, ok, err := store.LoadVault()
+	if err != nil || !ok {
+		t.Fatalf("LoadVault() migrated ok=%v err=%v", ok, err)
 	}
-	if got[0].Browser != "edge" || got[0].Profile != "Default" || !got[0].IsDefaultProfile {
-		t.Fatalf("expected default Chromium Edge profile first and legacy WebCache dropped, got %+v", got[0])
+	if len(vault.Accounts) != 1 || vault.Accounts[0].Account.Name != "Alice" || vault.ActiveID != vault.Accounts[0].ID {
+		t.Fatalf("unexpected migrated vault: %+v", vault)
 	}
-	if got[1].Browser != "chrome" || !strings.Contains(got[1].FilePath, `Profile 2\Network\Cookies`) {
-		t.Fatalf("expected newest modern chrome profile second, got %+v", got[1])
-	}
-}
+	idA := vault.Accounts[0].ID
 
-func TestCloseBrowserProcessesWithMockRunner(t *testing.T) {
-	var calls [][]string
-	waitedPath := ""
-	err := closeBrowserProcessesWith(
-		context.Background(),
-		"windows",
-		"chrome",
-		`C:\tmp\Cookies`,
-		func(_ context.Context, name string, args ...string) ([]byte, error) {
-			calls = append(calls, append([]string{name}, args...))
-			return []byte(`ERROR: The process "chrome.exe" not found.`), errors.New("exit status 128")
-		},
-		func(_ context.Context, path string, _ time.Duration) {
-			waitedPath = path
-		},
-	)
+	// Upsert a second account without overwriting Alice.
+	vault, acctB, err := store.Upsert(SessionData{
+		CookieHeader: "SAPISID=sap-b; SID=sid-b",
+		DataSyncID:   "sync-b",
+		AuthUser:     "1",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Bob", Email: "bob@example.com", Source: "WebView"},
+	}, "", true)
 	if err != nil {
-		t.Fatalf("expected benign taskkill not-found to succeed, got %v", err)
+		t.Fatalf("Upsert(Bob) error: %v", err)
 	}
-	wantCall := []string{"cmd", "/C", "taskkill", "/F", "/IM", "chrome.exe", "/T"}
-	if len(calls) != 1 || !reflect.DeepEqual(calls[0], wantCall) {
-		t.Fatalf("calls = %q, want [%q]", calls, wantCall)
-	}
-	if waitedPath != `C:\tmp\Cookies` {
-		t.Fatalf("waitedPath = %q, want %q", waitedPath, `C:\tmp\Cookies`)
+	idB := acctB.ID
+	if len(vault.Accounts) != 2 || vault.ActiveID != idB {
+		t.Fatalf("expected 2 accounts with Bob active, got %+v", vault)
 	}
 
-	if err := closeBrowserProcessesWith(context.Background(), "windows", "unknown-browser", "", nil, nil); err == nil {
-		t.Fatal("expected unsupported browser error")
+	// Switch active back to Alice.
+	vault, active, found, err := store.SetActive(idA)
+	if err != nil || !found || active.ID != idA || vault.ActiveID != idA {
+		t.Fatalf("SetActive(Alice) = found:%v active:%+v err:%v", found, active, err)
+	}
+
+	// Remove inactive Bob; Alice stays active.
+	vault, next, removed, err := store.Remove(idB)
+	if err != nil || !removed || next == nil || next.ID != idA || len(vault.Accounts) != 1 {
+		t.Fatalf("Remove(Bob) = removed:%v next:%+v vault:%+v err:%v", removed, next, vault, err)
+	}
+
+	// Add Bob again, then remove active Alice; Bob is promoted.
+	_, _, err = store.Upsert(SessionData{
+		CookieHeader: "SAPISID=sap-b; SID=sid-b",
+		DataSyncID:   "sync-b",
+		Account:      domain.AccountInfo{Name: "Bob", Email: "bob@example.com"},
+	}, "", false)
+	if err != nil {
+		t.Fatalf("re-Upsert(Bob) error: %v", err)
+	}
+	vault, next, removed, err = store.Remove(idA)
+	if err != nil || !removed || next == nil || next.ID != idB || vault.ActiveID != idB {
+		t.Fatalf("Remove(Alice) = removed:%v next:%+v vault:%+v err:%v", removed, next, vault, err)
+	}
+
+	// Remove final account Bob; file and key are cleared.
+	_, next, removed, err = store.Remove(idB)
+	if err != nil || !removed || next != nil {
+		t.Fatalf("Remove(last) = removed:%v next:%+v err:%v", removed, next, err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected session file removed after removing last account, err=%v", err)
+	}
+	if _, err := secrets.Get(masterKeyName); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected master key deleted after removing last account, err=%v", err)
 	}
 }

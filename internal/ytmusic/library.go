@@ -34,7 +34,9 @@ func NormalizeArtistID(id string) string {
 }
 
 func (c *Client) fetchLibrarySections(ctx context.Context, browseID string) ([]pages.Section, error) {
-	page, err := pages.GetBrowsePage(ctx, c.it, browseID, "", true)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.BrowsePage, error) {
+		return pages.GetBrowsePage(ctx, c.it, browseID, "", true)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +201,7 @@ func (c *Client) SubscribeArtist(ctx context.Context, channelID string) error {
 	if id == "" {
 		return errors.New("artist channel ID is required")
 	}
-	_, err := checkMutationResp("subscribeArtist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "subscribeArtist", func() (*http.Response, error) {
 		return c.it.SubscribeChannel(ctx, models.ClientWebRemix, id, "")
 	})
 	return err
@@ -214,7 +216,7 @@ func (c *Client) UnsubscribeArtist(ctx context.Context, channelID string) error 
 	if id == "" {
 		return errors.New("artist channel ID is required")
 	}
-	_, err := checkMutationResp("unsubscribeArtist", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "unsubscribeArtist", func() (*http.Response, error) {
 		return c.it.UnsubscribeChannel(ctx, models.ClientWebRemix, id, "")
 	})
 	return err
@@ -239,7 +241,7 @@ func (c *Client) EditSongLibraryStatus(ctx context.Context, token string) error 
 	if tok == "" {
 		return errors.New("library feedback token is required")
 	}
-	_, err := checkMutationResp("editSongLibraryStatus", func() (*http.Response, error) {
+	_, err := c.checkMutationResp(ctx, "editSongLibraryStatus", func() (*http.Response, error) {
 		return c.it.Feedback(ctx, models.ClientWebRemix, []string{tok})
 	})
 	return err
@@ -255,7 +257,9 @@ func (c *Client) ResolveSongLibraryTokens(ctx context.Context, videoID string) (
 	if vID == "" {
 		return "", "", errors.New("video ID is required")
 	}
-	if resp, nErr := c.it.Next(ctx, models.ClientWebRemix, vID, "", "", nil, "", "", ""); nErr == nil && resp != nil {
+	if resp, nErr := doWithSessionRetry(ctx, c, func() (*http.Response, error) {
+		return c.it.Next(ctx, models.ClientWebRemix, vID, "", "", nil, "", "", "")
+	}); nErr == nil && resp != nil {
 		if body, rErr := innertubex.ReadTextLimited(resp, maxLibraryQueueRespBytes); rErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			addToken, removeToken = parseLibraryTokensJSON([]byte(body), vID)
 			if addToken != "" || removeToken != "" {
@@ -263,7 +267,9 @@ func (c *Client) ResolveSongLibraryTokens(ctx context.Context, videoID string) (
 			}
 		}
 	}
-	if resp, qErr := c.it.GetQueue(ctx, models.ClientWebRemix, []string{vID}, ""); qErr == nil && resp != nil {
+	if resp, qErr := doWithSessionRetry(ctx, c, func() (*http.Response, error) {
+		return c.it.GetQueue(ctx, models.ClientWebRemix, []string{vID}, "")
+	}); qErr == nil && resp != nil {
 		if body, rErr := innertubex.ReadTextLimited(resp, maxLibraryQueueRespBytes); rErr == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			addToken, removeToken = parseLibraryTokensJSON([]byte(body), vID)
 			if addToken != "" || removeToken != "" {

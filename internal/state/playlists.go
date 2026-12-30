@@ -9,13 +9,10 @@ import (
 	"time"
 
 	"takt/internal/domain"
-	"takt/internal/ytmusic"
 )
 
 // SidebarPlaylistPrefix namespaces synced/saved playlist items inside ui.Sidebar.
 const SidebarPlaylistPrefix = "pl:"
-
-const playlistAutoSyncCooldown = 60 * time.Second
 
 // SidebarPlaylists returns synced YouTube Music playlists to render in the sidebar reactively
 // (excluding LM, since Favorites IS Liked Music).
@@ -61,13 +58,12 @@ func (s *Store) EditablePlaylists() []domain.PlaylistSummary {
 	return out
 }
 
-// IsPlaylistInLibrary reports reactively whether playlistID is in the synced YouTube Music library.
-func (s *Store) IsPlaylistInLibrary(playlistID string) bool {
+func containsPlaylistSummary(list []domain.PlaylistSummary, playlistID string) bool {
 	norm := domain.NormalizePlaylistID(playlistID)
-	if norm == "" || !s.IsSignedIn() {
+	if norm == "" {
 		return false
 	}
-	for _, pl := range s.UserPlaylists.Get() {
+	for _, pl := range list {
 		if domain.NormalizePlaylistID(pl.PlaylistID) == norm || domain.NormalizePlaylistID(pl.ID) == norm {
 			return true
 		}
@@ -75,18 +71,14 @@ func (s *Store) IsPlaylistInLibrary(playlistID string) bool {
 	return false
 }
 
+// IsPlaylistInLibrary reports reactively whether playlistID is in the synced YouTube Music library.
+func (s *Store) IsPlaylistInLibrary(playlistID string) bool {
+	return s.IsSignedIn() && containsPlaylistSummary(s.UserPlaylists.Get(), playlistID)
+}
+
 // IsPlaylistInLibraryPeek checks library membership without reactive tracking.
 func (s *Store) IsPlaylistInLibraryPeek(playlistID string) bool {
-	norm := domain.NormalizePlaylistID(playlistID)
-	if norm == "" || !s.IsSignedInPeek() {
-		return false
-	}
-	for _, pl := range s.UserPlaylists.Peek() {
-		if domain.NormalizePlaylistID(pl.PlaylistID) == norm || domain.NormalizePlaylistID(pl.ID) == norm {
-			return true
-		}
-	}
-	return false
+	return s.IsSignedInPeek() && containsPlaylistSummary(s.UserPlaylists.Peek(), playlistID)
 }
 
 // ResolvePlaylistEditable determines whether pl can be edited/deleted by the signed-in user.
@@ -132,15 +124,7 @@ func (s *Store) ResolvePlaylistEditable(pl *domain.PlaylistDetail) bool {
 
 // MaybeSyncPlaylists refreshes synced user playlists when signed in, throttling non-forced calls.
 func (s *Store) MaybeSyncPlaylists(force bool) {
-	if !s.IsSignedInPeek() || s.PlaylistsSyncing.Peek() {
-		return
-	}
-	if !force {
-		if last := s.PlaylistsSyncedAt.Peek(); last > 0 && time.Since(time.Unix(last, 0)) < playlistAutoSyncCooldown {
-			return
-		}
-	}
-	s.SyncPlaylists()
+	s.maybeSync(force, s.PlaylistsSyncing, s.PlaylistsSyncedAt, s.SyncPlaylists)
 }
 
 // SyncPlaylists fetches the signed-in user's YouTube Music playlists (FEmusic_liked_playlists).
@@ -162,37 +146,21 @@ func (s *Store) SyncPlaylists() {
 		s.playlistMu.Unlock()
 		return
 	}
-	if s.playlistCancel != nil {
-		s.playlistCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	s.playlistCancel = cancel
-	gen := s.playlistGen.Add(1)
+	gen, ctx, cancel := s.playlistSync.begin(20 * time.Second)
 	s.playlistMu.Unlock()
 
 	s.PlaylistsSyncing.Set(true)
 	s.PlaylistsSyncErr.Set("")
 
+	epoch := s.pages.Epoch()
 	go func() {
 		defer cancel()
 		items, err := fetcher(ctx, acctName)
 		if ctx.Err() != nil && err != nil {
 			return
 		}
-		s.Post(func() {
-			if gen != s.playlistGen.Load() {
-				return
-			}
-			s.PlaylistsSyncing.Set(false)
-			if err != nil {
-				if errors.Is(err, ytmusic.ErrNotAuthenticated) {
-					s.PlaylistsSyncErr.Set("Sign in again to sync YouTube Music playlists.")
-					s.maybeRecoverAuth()
-				} else {
-					s.PlaylistsSyncErr.Set("Could not sync YouTube Music playlists.")
-				}
-				return
-			}
+		var next []domain.PlaylistSummary
+		if err == nil && s.playlistSync.current(gen) {
 			s.playlistMu.Lock()
 			owned := make(map[string]struct{}, len(s.ownedPlaylistIDs))
 			for k := range s.ownedPlaylistIDs {
@@ -200,7 +168,7 @@ func (s *Store) SyncPlaylists() {
 			}
 			s.playlistMu.Unlock()
 
-			next := make([]domain.PlaylistSummary, 0, len(items))
+			next = make([]domain.PlaylistSummary, 0, len(items))
 			for _, pl := range items {
 				norm := domain.NormalizePlaylistID(pl.PlaylistID)
 				if norm == "" {
@@ -211,6 +179,19 @@ func (s *Store) SyncPlaylists() {
 					pl.Editable = true
 				}
 				next = append(next, pl)
+			}
+			s.pages.PutEpoch(epoch, libPlaylistsCacheKey, next, nil)
+		}
+		s.Post(func() {
+			if !s.playlistSync.current(gen) {
+				return
+			}
+			s.PlaylistsSyncing.Set(false)
+			if err != nil {
+				s.handleSyncErr(err, s.PlaylistsSyncErr,
+					"Sign in again to sync YouTube Music playlists.",
+					"Could not sync YouTube Music playlists.")
+				return
 			}
 			s.UserPlaylists.Set(next)
 			s.PlaylistsSyncErr.Set("")
@@ -233,14 +214,9 @@ func (s *Store) SyncPlaylists() {
 // ResetPlaylistSync cancels pending playlist syncs and clears synced playlist state on sign-out.
 func (s *Store) ResetPlaylistSync() {
 	s.playlistMu.Lock()
-	cancel := s.playlistCancel
-	s.playlistCancel = nil
 	clear(s.ownedPlaylistIDs)
-	s.playlistGen.Add(1)
 	s.playlistMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	s.playlistSync.reset()
 	s.UserPlaylists.Set([]domain.PlaylistSummary{})
 	s.PlaylistsSyncing.Set(false)
 	s.PlaylistsSyncErr.Set("")
@@ -513,8 +489,9 @@ func (s *Store) AddPickerTargetToPlaylist(dest domain.PlaylistSummary) {
 			}
 			s.PlaylistPickerOpen.Set(false)
 			s.Toast("Added to " + dest.Title)
+			s.pages.Delete(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: destID}))
 			if cur := s.Route.Peek(); cur.Kind == domain.RoutePlaylist && domain.NormalizePlaylistID(cur.ID) == destID {
-				s.loadDetail(cur)
+				s.loadDetail(cur, true)
 			}
 		})
 	}()
@@ -552,6 +529,7 @@ func (s *Store) TogglePlaylistLibrary(pl domain.PlaylistSummary) {
 			}
 			if inLib {
 				s.removeUserPlaylist(plID)
+				s.pages.Delete(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: plID}))
 				s.Toast("Removed from Library")
 			} else {
 				entry := pl
@@ -640,11 +618,15 @@ func (s *Store) SavePlaylistEdit(playlistID, title, desc string) {
 				}
 			}
 			s.UserPlaylists.Set(list)
+			s.pages.Put(libPlaylistsCacheKey, list, nil)
 			if cur := s.PlaylistData.Peek(); cur != nil && domain.NormalizePlaylistID(cur.PlaylistID) == plID {
 				cp := *cur
 				cp.Title = trimmedTitle
 				cp.Description = trimmedDesc
 				s.PlaylistData.Set(&cp)
+				s.pages.Put(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: plID}), &cp, nil)
+			} else {
+				s.pages.Delete(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: plID}))
 			}
 			s.PlaylistEditOpen.Set(false)
 			s.Toast("Playlist updated")
@@ -687,6 +669,7 @@ func (s *Store) DeletePlaylistByID(playlistID string) {
 			delete(s.ownedPlaylistIDs, plID)
 			s.playlistMu.Unlock()
 			s.removeUserPlaylist(plID)
+			s.pages.Delete(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: plID}))
 			s.PlaylistEditOpen.Set(false)
 			s.PlaylistEditConfirmDelete.Set(false)
 			if cur := s.Route.Peek(); cur.Kind == domain.RoutePlaylist && domain.NormalizePlaylistID(cur.ID) == plID {
@@ -739,6 +722,7 @@ func (s *Store) RemoveTrackFromActivePlaylist(index int) {
 				s.Toast("Could not remove track: " + err.Error())
 				return
 			}
+			s.pages.Put(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: plID}), &cp, nil)
 			s.Toast("Removed from playlist")
 		})
 	}()
@@ -779,7 +763,9 @@ func (s *Store) MoveTrackInActivePlaylist(index, delta int) {
 					s.PlaylistData.Set(&rb)
 				}
 				s.Toast("Could not reorder track: " + err.Error())
+				return
 			}
+			s.pages.Put(detailCacheKey(domain.Route{Kind: domain.RoutePlaylist, ID: plID}), &cp, nil)
 		})
 	}()
 }
@@ -839,6 +825,7 @@ func (s *Store) prependUserPlaylist(pl domain.PlaylistSummary) {
 		}
 	}
 	s.UserPlaylists.Set(next)
+	s.pages.Put(libPlaylistsCacheKey, next, nil)
 }
 
 func (s *Store) removeUserPlaylist(plID string) {
@@ -855,5 +842,6 @@ func (s *Store) removeUserPlaylist(plID string) {
 	}
 	if changed {
 		s.UserPlaylists.Set(next)
+		s.pages.Put(libPlaylistsCacheKey, next, nil)
 	}
 }

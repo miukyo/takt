@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"slices"
 	"strings"
 	"time"
@@ -11,7 +13,7 @@ import (
 	"takt/internal/domain"
 )
 
-// Cookie is a browser or WebView cookie candidate for YouTube Music authentication.
+// Cookie is a WebView cookie candidate for YouTube Music authentication.
 type Cookie struct {
 	Name     string
 	Value    string
@@ -22,18 +24,125 @@ type Cookie struct {
 	HTTPOnly bool
 }
 
-// SessionData is the encrypted session payload persisted on disk via Store.
+// SessionData is the encrypted session payload for a single YouTube Music account.
 type SessionData struct {
+	ID                 string             `json:"id,omitempty"`
 	Version            int                `json:"version"`
 	CookieHeader       string             `json:"cookieHeader"`
 	DataSyncID         string             `json:"dataSyncID,omitempty"`
 	DelegatedSessionID string             `json:"delegatedSessionID,omitempty"`
 	AuthUser           string             `json:"authUser,omitempty"`
 	Source             string             `json:"source,omitempty"`
-	SourceProfileID    string             `json:"sourceProfileID,omitempty"`
-	SourceBrowser      string             `json:"sourceBrowser,omitempty"`
 	Account            domain.AccountInfo `json:"account"`
 	SavedAt            int64              `json:"savedAt"`
+}
+
+// SessionVault stores one or more encrypted YouTube Music account sessions and
+// decodes legacy v1 single-session payloads seamlessly.
+type SessionVault struct {
+	Version  int           `json:"version"`
+	ActiveID string        `json:"activeId,omitempty"`
+	Accounts []SessionData `json:"accounts,omitempty"`
+
+	// Legacy v1 single-session fields read during transparent migration.
+	CookieHeader       string             `json:"cookieHeader,omitempty"`
+	DataSyncID         string             `json:"dataSyncID,omitempty"`
+	DelegatedSessionID string             `json:"delegatedSessionID,omitempty"`
+	AuthUser           string             `json:"authUser,omitempty"`
+	Source             string             `json:"source,omitempty"`
+	Account            domain.AccountInfo `json:"account,omitempty"`
+	SavedAt            int64              `json:"savedAt,omitempty"`
+}
+
+// AccountSessionID derives a deterministic identifier for a YouTube Music session.
+func AccountSessionID(data SessionData) string {
+	if syncID := ResolveDataSyncID(data.DelegatedSessionID, data.DataSyncID); syncID != "" {
+		return "sync:" + syncID
+	}
+	if email := strings.ToLower(strings.TrimSpace(data.Account.Email)); email != "" {
+		return "email:" + email
+	}
+	if handle := strings.ToLower(strings.TrimSpace(data.Account.ChannelHandle)); handle != "" {
+		return "handle:" + handle
+	}
+	if sap := innertubex.ResolveSapisidValue(data.CookieHeader); sap != "" {
+		sum := sha256.Sum256([]byte(sap))
+		return "sap:" + hex.EncodeToString(sum[:8])
+	}
+	if name := strings.ToLower(strings.TrimSpace(data.Account.Name)); name != "" {
+		return "name:" + name
+	}
+	return "default"
+}
+
+// Normalize migrates legacy v1 fields, ensures every entry has a valid ID,
+// deduplicates entries by ID, validates ActiveID, and clears legacy fields.
+func (v *SessionVault) Normalize() {
+	if len(v.Accounts) == 0 && strings.TrimSpace(v.CookieHeader) != "" {
+		v.Accounts = []SessionData{{
+			Version:            v.Version,
+			CookieHeader:       v.CookieHeader,
+			DataSyncID:         v.DataSyncID,
+			DelegatedSessionID: v.DelegatedSessionID,
+			AuthUser:           v.AuthUser,
+			Source:             v.Source,
+			Account:            v.Account,
+			SavedAt:            v.SavedAt,
+		}}
+	}
+	v.CookieHeader = ""
+	v.DataSyncID = ""
+	v.DelegatedSessionID = ""
+	v.AuthUser = ""
+	v.Source = ""
+	v.Account = domain.AccountInfo{}
+	v.SavedAt = 0
+
+	if len(v.Accounts) == 0 {
+		v.ActiveID = ""
+		return
+	}
+
+	deduped := make([]SessionData, 0, len(v.Accounts))
+	indexByID := make(map[string]int, len(v.Accounts))
+	for _, entry := range v.Accounts {
+		if strings.TrimSpace(entry.CookieHeader) == "" {
+			continue
+		}
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			id = AccountSessionID(entry)
+		}
+		entry.ID = id
+		entry.Account.ID = id
+		if idx, exists := indexByID[id]; exists {
+			deduped[idx] = entry
+		} else {
+			indexByID[id] = len(deduped)
+			deduped = append(deduped, entry)
+		}
+	}
+	v.Accounts = deduped
+	if len(v.Accounts) == 0 {
+		v.ActiveID = ""
+		return
+	}
+	if _, ok := indexByID[v.ActiveID]; !ok {
+		v.ActiveID = v.Accounts[0].ID
+	}
+}
+
+// Active returns the currently active account session from the vault.
+func (v SessionVault) Active() (SessionData, bool) {
+	if len(v.Accounts) == 0 {
+		return SessionData{}, false
+	}
+	for _, entry := range v.Accounts {
+		if entry.ID == v.ActiveID {
+			return entry, true
+		}
+	}
+	return v.Accounts[0], true
 }
 
 var sessionCookieNames = []string{
@@ -43,6 +152,58 @@ var sessionCookieNames = []string{
 	"LOGIN_INFO",
 }
 
+// NormalizeDataSyncID returns the active identity half of YouTube's DATASYNC_ID
+// ("account||delegated"). The delegated half after "||" is used when non-empty;
+// otherwise the account half before "||" is returned (matching BitChord).
+func NormalizeDataSyncID(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	before, after, hasSep := strings.Cut(val, "||")
+	if !hasSep {
+		return val
+	}
+	if after = strings.TrimSpace(after); after != "" {
+		return after
+	}
+	return strings.TrimSpace(before)
+}
+
+// ResolveDataSyncID prefers an explicit delegated page ID over DATASYNC_ID when
+// populating context.user.onBehalfOfUser (matching BitChord).
+func ResolveDataSyncID(pageID, rawDataSyncID string) string {
+	if p := strings.TrimSpace(pageID); p != "" {
+		return p
+	}
+	return NormalizeDataSyncID(rawDataSyncID)
+}
+
+// StripAccountsHostCookies removes accounts.youtube.com host-only cookies
+// (LSID, OSID) from a music.youtube.com Cookie header while preserving order.
+func StripAccountsHostCookies(cookieHeader string) string {
+	if strings.TrimSpace(cookieHeader) == "" {
+		return ""
+	}
+	parts := strings.Split(cookieHeader, ";")
+	kept := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		part := strings.TrimSpace(raw)
+		if part == "" {
+			continue
+		}
+		name, _, hasEq := strings.Cut(part, "=")
+		if hasEq {
+			n := strings.TrimSpace(name)
+			if strings.EqualFold(n, "LSID") || strings.EqualFold(n, "OSID") {
+				continue
+			}
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "; ")
+}
+
 // BuildYouTubeCookieHeader filters, deduplicates, sorts, and formats cookies valid
 // for YouTube Music. It returns the normalized Cookie header and whether it contains
 // the required YouTube Music authentication cookies.
@@ -50,14 +211,14 @@ func BuildYouTubeCookieHeader(cookies []Cookie, now time.Time) (string, bool) {
 	chosen := make(map[string]Cookie)
 	for _, c := range cookies {
 		host := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Domain)), ".")
+		name := strings.TrimSpace(c.Name)
+		val := strings.TrimSpace(c.Value)
 		if host != "youtube.com" && host != "music.youtube.com" {
 			continue
 		}
 		if !c.Expires.IsZero() && !c.Expires.After(now) {
 			continue
 		}
-		name := strings.TrimSpace(c.Name)
-		val := strings.TrimSpace(c.Value)
 		if name == "" || val == "" {
 			continue
 		}

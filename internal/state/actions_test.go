@@ -5,10 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/miukyo/innertubex/pages"
 
 	"takt/internal/auth"
@@ -116,6 +120,8 @@ func TestArtistSeeAllAndDetailSidebarHighlights(t *testing.T) {
 
 func TestHomeFeedCache(t *testing.T) {
 	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	st.InitPageCache(t.TempDir())
+	defer st.ClosePageCache()
 	homeData := domain.BrowseData{
 		Title: "Home",
 		Sections: []domain.Section{
@@ -212,35 +218,27 @@ func TestAuthSignInRestoreAndSignOut(t *testing.T) {
 	authStore := auth.NewStore(sessionPath, secrets)
 
 	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	st.InitPageCache(t.TempDir())
+	defer st.ClosePageCache()
 	st.SetPoster(func(fn func()) { fn() }, nil)
 	st.SetAuthStore(authStore)
 	st.setCachedHomeEntry("", domain.BrowseData{Title: "Home"}, nil)
 
-	profile := domain.BrowserProfile{
-		ID:               "firefox-default",
-		Browser:          "firefox",
-		Profile:          "default-release",
-		FilePath:         "firefox-default",
-		IsDefaultProfile: true,
-		Label:            "Firefox · default-release",
-	}
-	st.SetBrowserReaders(
-		func(context.Context) []domain.BrowserProfile { return []domain.BrowserProfile{profile} },
-		func(context.Context, string) (string, string, error) {
-			return "SAPISID=test-sap; SID=test-sid", profile.Label, nil
-		},
-	)
+	st.SetWebViewLoginFunc(func(_ *mygo.Window, _ func(string), onDone func(auth.WebViewLoginResult, error)) func() {
+		go onDone(auth.WebViewLoginResult{CookieHeader: "SAPISID=test-sap; SID=test-sid"}, nil)
+		return func() {}
+	})
 
-	st.ImportBrowserCookies(profile)
+	st.SignInWithWebView()
 	deadline := time.Now().Add(2 * time.Second)
 	for !st.IsSignedInPeek() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if !st.IsSignedInPeek() {
-		t.Fatalf("expected signed-in state after ImportBrowserCookies, err=%q", st.AuthErr.Peek())
+		t.Fatalf("expected signed-in state after SignInWithWebView, err=%q", st.AuthErr.Peek())
 	}
-	if acct := st.Account.Peek(); acct == nil || acct.Source != profile.Label {
-		t.Fatalf("unexpected account after import: %+v", acct)
+	if acct := st.Account.Peek(); acct == nil || acct.Source != "WebView" {
+		t.Fatalf("unexpected account after sign-in: %+v", acct)
 	}
 	if _, ok := st.GetCachedHome(""); ok {
 		t.Fatal("expected homeCache cleared after sign-in")
@@ -248,12 +246,14 @@ func TestAuthSignInRestoreAndSignOut(t *testing.T) {
 
 	// Restore into a fresh Store backed by the same encrypted store and secret backend.
 	restored := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	restored.InitPageCache(t.TempDir())
+	defer restored.ClosePageCache()
 	restored.SetAuthStore(auth.NewStore(sessionPath, secrets))
 	restored.RestoreSavedSession()
 	if !restored.IsSignedInPeek() {
 		t.Fatal("expected RestoreSavedSession to restore signed-in account")
 	}
-	if got := restored.Account.Peek(); got == nil || got.Source != profile.Label {
+	if got := restored.Account.Peek(); got == nil || got.Source != "WebView" {
 		t.Fatalf("unexpected restored account: %+v", got)
 	}
 
@@ -268,57 +268,6 @@ func TestAuthSignInRestoreAndSignOut(t *testing.T) {
 	}
 	if _, ok, err := authStore.Load(); err != nil || ok {
 		t.Fatalf("expected encrypted session cleared after SignOut, ok=%v err=%v", ok, err)
-	}
-}
-
-func TestImportBrowserCloseAndRetryFlow(t *testing.T) {
-	sessionPath := filepath.Join(t.TempDir(), "session.enc")
-	authStore := auth.NewStore(sessionPath, &testSecretBackend{})
-	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
-	st.SetPoster(func(fn func()) { fn() }, nil)
-	st.SetAuthStore(authStore)
-
-	profile := domain.BrowserProfile{
-		ID:       `C:\chrome\Default\Network\Cookies`,
-		Browser:  "chrome",
-		Profile:  "Default",
-		FilePath: `C:\chrome\Default\Network\Cookies`,
-		Label:    "Google Chrome · Default",
-	}
-
-	var closedBrowser string
-	closed := false
-	st.SetCloseBrowserFunc(func(_ context.Context, browser, _ string) error {
-		closedBrowser = browser
-		closed = true
-		return nil
-	})
-	st.SetBrowserReaders(
-		func(context.Context) []domain.BrowserProfile { return []domain.BrowserProfile{profile} },
-		func(context.Context, string) (string, string, error) {
-			if !closed {
-				return "", profile.Label, fmt.Errorf("Google Chrome · Default's cookie database is currently locked. Close Google Chrome · Default completely and try again.")
-			}
-			return "SAPISID=sap-1; SID=sid-1", profile.Label, nil
-		},
-	)
-
-	st.ImportBrowserCookies(profile)
-	deadline := time.Now().Add(2 * time.Second)
-	for st.LockedBrowserProfile.Peek() == nil && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if st.LockedBrowserProfile.Peek() == nil {
-		t.Fatalf("expected LockedBrowserProfile set on lock error, err=%q", st.AuthErr.Peek())
-	}
-
-	st.ImportBrowserCookiesClosingProcess(profile)
-	deadline = time.Now().Add(2 * time.Second)
-	for !st.IsSignedInPeek() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !st.IsSignedInPeek() || closedBrowser != "chrome" {
-		t.Fatalf("expected sign-in after closing chrome; signedIn=%v closedBrowser=%q err=%q", st.IsSignedInPeek(), closedBrowser, st.AuthErr.Peek())
 	}
 }
 
@@ -696,5 +645,67 @@ func TestLibrarySyncAndMutations(t *testing.T) {
 	st.SignOut()
 	if len(st.LibraryAlbums.Peek()) != 0 || len(st.LibraryArtists.Peek()) != 0 || len(st.LibrarySongs.Peek()) != 0 || st.LibrarySyncedAt.Peek() != 0 {
 		t.Fatal("expected library collections cleared on SignOut")
+	}
+}
+
+func TestLoadBrowseDeadlineExceededClearsSpinnerAndSetsError(t *testing.T) {
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.navTimeout = 40 * time.Millisecond
+	st.SetPoster(func(fn func()) { fn() }, nil)
+
+	st.loadBrowse(domain.Route{Kind: domain.RouteHome, Title: "Home"}, true)
+	deadline := time.Now().Add(2 * time.Second)
+	for st.BrowseLoading.Peek() && time.Now().Before(deadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if st.BrowseLoading.Peek() {
+		t.Fatal("expected BrowseLoading=false on DeadlineExceeded")
+	}
+	if !strings.Contains(st.BrowseErr.Peek(), "Unable to load content") {
+		t.Fatalf("BrowseErr = %q, want Unable to load content", st.BrowseErr.Peek())
+	}
+
+	// Verify Canceled does not overwrite BrowseErr for a superseded load.
+	startedCh := make(chan struct{})
+	var startOnce, blockOnce sync.Once
+	blockCh := make(chan struct{})
+	hc2 := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if !strings.Contains(r.URL.Path, "youtubei/v1/browse") {
+			return fakeJSONResponse(http.StatusOK, ")]}'\n[]", nil), nil
+		}
+		startOnce.Do(func() { close(startedCh) })
+		<-r.Context().Done()
+		blockOnce.Do(func() { close(blockCh) })
+		return nil, r.Context().Err()
+	})}
+	yt2 := ytmusic.NewClientWithHTTP(hc2)
+	defer yt2.Close()
+	st2 := NewStore(yt2, nil, nil, nil, domain.LibrarySnapshot{})
+	st2.SetPoster(func(fn func()) { fn() }, nil)
+	st2.loadBrowse(domain.Route{Kind: domain.RouteHome, Title: "Home"}, true)
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for request start")
+	}
+	st2.cancelMu.Lock()
+	cancel := st2.navCancel
+	st2.cancelMu.Unlock()
+	cancel()
+	select {
+	case <-blockCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled request")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if st2.BrowseErr.Peek() != "" {
+		t.Fatalf("expected silent return on context.Canceled, got BrowseErr=%q", st2.BrowseErr.Peek())
 	}
 }

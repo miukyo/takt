@@ -2,6 +2,7 @@ package amlyrics
 
 import (
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -10,7 +11,13 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"takt/plugins/squircleglass"
 )
+
+// DisableHover suppresses hover fills and hover-unblur interactions on lyric rows and pills.
+// Enabled by default on Android where touch interaction should not trigger hover states.
+var DisableHover = runtime.GOOS == "android"
 
 const (
 	lyricBlurNearSigma = float32(1.0)
@@ -29,6 +36,7 @@ type ViewOptions struct {
 	NoBlur           bool
 	BlurEnabled      func() bool      // Optional reactive override controlling unfocused-line blur.
 	ShowTranslations *ui.Signal[bool] // Optional shared signal for translation/romanization visibility.
+	SidePadding      float32          // Optional horizontal padding around lyrics; zero uses the compact/default value.
 	BottomPad        float32
 	TopMargin        float32
 	BottomMargin     float32
@@ -52,6 +60,13 @@ type lyricPalette struct {
 	pillText    s.Color
 	dot         s.Color
 	emptyIconBg s.Color
+}
+
+func lyricHoverColor(c s.Color) s.Color {
+	if DisableHover {
+		return s.Transparent
+	}
+	return c
 }
 
 func resolvePalette(t *ui.Theme, onDark bool) lyricPalette {
@@ -103,98 +118,21 @@ func resolvePalette(t *ui.Theme, onDark bool) lyricPalette {
 	}
 }
 
-type lyricClock struct {
-	mu            sync.Mutex
-	videoID       string
-	reportedPosMs float64
-	anchorPosMs   float64
-	anchorWall    time.Time
-	playing       bool
-	hasAnchor     bool
-	dirty         bool
-	hardSnap      bool
-}
-
-func (ck *lyricClock) sync(videoID string, posMs float64, playing bool) {
-	ck.mu.Lock()
-	defer ck.mu.Unlock()
-	if !ck.hasAnchor || ck.videoID != videoID || ck.playing != playing {
-		ck.videoID = videoID
-		ck.reportedPosMs = posMs
-		ck.playing = playing
-		ck.dirty = true
-		ck.hardSnap = true
-		return
-	}
-	prevReported := ck.reportedPosMs
-	ck.reportedPosMs = posMs
-	ck.dirty = true
-	if !playing || math.Abs(posMs-prevReported) > 450 || posMs < prevReported-50 {
-		ck.hardSnap = true
-	}
-}
-
-func (ck *lyricClock) nowMs(wall time.Time, reduceMotion bool) float64 {
-	ck.mu.Lock()
-	defer ck.mu.Unlock()
-	if ck.dirty {
-		if !ck.hasAnchor || ck.hardSnap || !ck.playing || reduceMotion {
-			ck.anchorPosMs = ck.reportedPosMs
-		} else {
-			elapsed := float64(wall.Sub(ck.anchorWall).Microseconds()) / 1000.0
-			if elapsed < 0 {
-				elapsed = 0
-			} else if elapsed > 1500 {
-				elapsed = 1500
-			}
-			cur := ck.anchorPosMs + elapsed
-			if math.Abs(ck.reportedPosMs-cur) > 250 {
-				ck.anchorPosMs = ck.reportedPosMs
-			} else {
-				ck.anchorPosMs = cur + (ck.reportedPosMs-cur)*0.35
-			}
-		}
-		ck.anchorWall = wall
-		ck.hasAnchor = true
-		ck.dirty = false
-		ck.hardSnap = false
-	}
-	if !ck.hasAnchor {
-		return 0
-	}
-	if !ck.playing || reduceMotion {
-		return ck.anchorPosMs
-	}
-	elapsed := float64(wall.Sub(ck.anchorWall).Microseconds()) / 1000.0
-	if elapsed < 0 {
-		elapsed = 0
-	} else if elapsed > 1500 {
-		elapsed = 1500
-	}
-	return ck.anchorPosMs + elapsed
-}
-
-func (ck *lyricClock) isPlaying() bool {
-	ck.mu.Lock()
-	defer ck.mu.Unlock()
-	return ck.playing
-}
-
-type wordRiseReturnState struct {
-	offset    float32
-	from      float32
-	started   time.Time
-	returning bool
+type placedSubSyllable struct {
+	syl Syllable
+	x0  float32
+	x1  float32
 }
 
 type placedSyllable struct {
-	syl    Syllable
-	layout *ui.TextLayout
-	x      float32
-	y      float32
-	w      float32
-	h      float32
-	isCJK  bool
+	syl     Syllable
+	layout  *ui.TextLayout
+	subSyls []placedSubSyllable
+	x       float32
+	y       float32
+	w       float32
+	h       float32
+	isCJK   bool
 }
 
 type visualRow struct {
@@ -266,11 +204,12 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 			h = max(fontSize*1.2, 20)
 		}
 		ps := placedSyllable{
-			syl:    sy,
-			layout: l,
-			w:      w,
-			h:      h,
-			isCJK:  ContainsCJK(drawText),
+			syl:     sy,
+			layout:  l,
+			subSyls: []placedSubSyllable{{syl: sy, x0: 0, x1: w}},
+			w:       w,
+			h:       h,
+			isCJK:   ContainsCJK(drawText),
 		}
 		cur.items = append(cur.items, ps)
 		cur.w += w
@@ -330,11 +269,12 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 					h = max(fontSize*1.2, 20)
 				}
 				sub := placedSyllable{
-					syl:    it.syl,
-					layout: l,
-					w:      w,
-					h:      h,
-					isCJK:  ContainsCJK(string(r)),
+					syl:     it.syl,
+					layout:  l,
+					subSyls: []placedSubSyllable{{syl: it.syl, x0: 0, x1: w}},
+					w:       w,
+					h:       h,
+					isCJK:   ContainsCJK(string(r)),
 				}
 				wrapGroups = append(wrapGroups, wordGroup{
 					items: []placedSyllable{sub},
@@ -372,13 +312,23 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 			gap = 0
 		}
 		row.width += gap
-		for _, it := range g.items {
-			it.x = row.width
-			row.width += it.w
-			if it.h > row.h {
-				row.h = it.h
+		if len(g.items) > 1 && !groupHasCJK(g.items) {
+			glued := glueWordGroup(g.items, st, fontSize)
+			glued.x = row.width
+			row.width += glued.w
+			if glued.h > row.h {
+				row.h = glued.h
 			}
-			row.items = append(row.items, it)
+			row.items = append(row.items, glued)
+		} else {
+			for _, it := range g.items {
+				it.x = row.width
+				row.width += it.w
+				if it.h > row.h {
+					row.h = it.h
+				}
+				row.items = append(row.items, it)
+			}
 		}
 		prevSpace = g.spaceAfter
 	}
@@ -387,6 +337,241 @@ func layoutWordRows(syls []Syllable, st s.Attr, fontSize, maxW float32) ([]visua
 		totalH += row.h
 	}
 	return rows, totalH
+}
+
+func groupHasCJK(items []placedSyllable) bool {
+	for _, it := range items {
+		if it.isCJK {
+			return true
+		}
+	}
+	return false
+}
+
+func glueWordGroup(items []placedSyllable, st s.Attr, fontSize float32) placedSyllable {
+	var sb strings.Builder
+	maxH := float32(0)
+	firstStart := items[0].syl.StartMs
+	lastEnd := items[0].syl.EndMs
+	for _, it := range items {
+		sb.WriteString(strings.TrimSpace(it.syl.Text))
+		if it.h > maxH {
+			maxH = it.h
+		}
+		if it.syl.StartMs < firstStart {
+			firstStart = it.syl.StartMs
+		}
+		if it.syl.EndMs > lastEnd {
+			lastEnd = it.syl.EndMs
+		}
+	}
+	fullText := sb.String()
+	fullLayout := ui.ShapeText(fullText, st, 0)
+	h := max(fullLayout.Height, maxH)
+	if h <= 0 {
+		h = max(fontSize*1.2, 20)
+	}
+	subs := make([]placedSubSyllable, 0, len(items))
+	var prefix strings.Builder
+	prevX := float32(0)
+	for i, it := range items {
+		prefix.WriteString(strings.TrimSpace(it.syl.Text))
+		x1 := fullLayout.Width
+		if i < len(items)-1 {
+			x1 = ui.ShapeText(prefix.String(), st, 0).Width
+			if x1 < prevX {
+				x1 = prevX
+			} else if x1 > fullLayout.Width {
+				x1 = fullLayout.Width
+			}
+		}
+		subs = append(subs, placedSubSyllable{
+			syl: it.syl,
+			x0:  prevX,
+			x1:  x1,
+		})
+		prevX = x1
+	}
+	return placedSyllable{
+		syl: Syllable{
+			Text:    fullText,
+			StartMs: firstStart,
+			EndMs:   lastEnd,
+		},
+		layout:  fullLayout,
+		subSyls: subs,
+		w:       fullLayout.Width,
+		h:       h,
+	}
+}
+
+func rowIsMostlyCJK(row visualRow) bool {
+	if len(row.items) == 0 {
+		return false
+	}
+	cjk := 0
+	for _, it := range row.items {
+		if it.isCJK {
+			cjk++
+		}
+	}
+	return cjk*2 > len(row.items)
+}
+
+func rowWavefrontX(row visualRow, nowMs float64) float32 {
+	if len(row.items) == 0 {
+		return 0
+	}
+	var (
+		hasPrev       bool
+		prevVisualEnd float64
+		prevEndX      float32
+	)
+	for _, ps := range row.items {
+		subs := ps.subSyls
+		if len(subs) == 0 {
+			subs = []placedSubSyllable{{syl: ps.syl, x0: 0, x1: ps.w}}
+		}
+		firstStart := float64(subs[0].syl.StartMs)
+		if hasPrev && nowMs < firstStart {
+			gapW := ps.x - prevEndX
+			if gapW > 0 && firstStart > prevVisualEnd {
+				prog := min(1.0, max(0.0, (nowMs-prevVisualEnd)/(firstStart-prevVisualEnd)))
+				return prevEndX + float32(prog)*gapW
+			}
+			return prevEndX
+		}
+		for _, sub := range subs {
+			sMs := float64(sub.syl.StartMs)
+			eMs := float64(sub.syl.EndMs)
+			effStart := sMs
+			minDur := minVisualWipeMs
+			if hasPrev && prevVisualEnd > effStart {
+				effStart = prevVisualEnd
+				minDur = minVisualWipeMs * 0.5
+			}
+			effEnd := max(eMs, effStart+minDur)
+			if nowMs < effStart {
+				return ps.x + sub.x0
+			}
+			if nowMs < effEnd {
+				prog := (nowMs - effStart) / (effEnd - effStart)
+				return ps.x + sub.x0 + float32(prog)*(sub.x1-sub.x0)
+			}
+			prevVisualEnd = effEnd
+			hasPrev = true
+		}
+		prevEndX = ps.x + ps.w
+	}
+	return row.width
+}
+
+type staggerLayer struct {
+	anchorIdx  int
+	delta      float32
+	durationMs float32
+	spanMs     float32
+}
+
+type staggerRunInfo struct {
+	id          uint64
+	cur         staggerLayer
+	hasPrev     bool
+	prev        staggerLayer
+	prevElapsed float32
+	totalSpanMs float32
+}
+
+func rowInStaggerRange(layer staggerLayer, idx int) bool {
+	if layer.durationMs <= 0 || math.Abs(float64(layer.delta)) < 0.5 {
+		return false
+	}
+	behind := idx - layer.anchorIdx
+	if layer.delta < 0 {
+		behind = layer.anchorIdx - idx
+	}
+	return behind > 0 && behind <= maxStaggerRows
+}
+
+func rowStaggerLayerOffset(layer staggerLayer, idx int, elapsedMs float32) float32 {
+	if !rowInStaggerRange(layer, idx) {
+		return 0
+	}
+	behind := idx - layer.anchorIdx
+	if layer.delta < 0 {
+		behind = layer.anchorIdx - idx
+	}
+	return StaggerOffsetY(layer.delta, layer.durationMs, behind, elapsedMs)
+}
+
+func staggerWaveAnchor(idx int, delta float32, btns []ui.Element, footer ui.Element, viewport ui.Rect, curRun staggerRunInfo, curElapsed float32) int {
+	anchor := idx
+	if delta > 0 {
+		for k := idx - 1; k >= 0 && idx-k <= maxStaggerLeadAbove; k-- {
+			if k >= len(btns) || btns[k] == (ui.Element{}) {
+				break
+			}
+			b := btns[k].Bounds()
+			if b.H <= 0 {
+				break
+			}
+			if b.Y+b.H-rowStaggerOffset(curRun, k, curElapsed) > viewport.Y {
+				anchor = k
+			} else {
+				break
+			}
+		}
+	} else if delta < 0 {
+		for k := idx + 1; k < len(btns) && k-idx <= maxStaggerLeadAbove; k++ {
+			if btns[k] == (ui.Element{}) {
+				break
+			}
+			b := btns[k].Bounds()
+			if b.H <= 0 {
+				break
+			}
+			if b.Y-rowStaggerOffset(curRun, k, curElapsed) < viewport.Y+viewport.H {
+				anchor = k
+			} else {
+				break
+			}
+		}
+		if anchor == len(btns)-1 && len(btns)-idx <= maxStaggerLeadAbove && footer != (ui.Element{}) {
+			b := footer.Bounds()
+			if b.H > 0 && b.Y-rowStaggerOffset(curRun, len(btns), curElapsed) < viewport.Y+viewport.H {
+				anchor = len(btns)
+			}
+		}
+	}
+	return anchor
+}
+
+func rowStaggerOffset(run staggerRunInfo, idx int, elapsedMs float32) float32 {
+	if run.id == 0 {
+		return 0
+	}
+	dy := rowStaggerLayerOffset(run.cur, idx, elapsedMs)
+	if run.hasPrev {
+		dy += rowStaggerLayerOffset(run.prev, idx, run.prevElapsed+elapsedMs)
+	}
+	return dy
+}
+
+func makeRowStaggerPose(idx int, runSig *ui.Signal[staggerRunInfo], elapsed *ui.Animated) func() s.Transform {
+	return func() s.Transform {
+		run := runSig.Get()
+		if run.id == 0 {
+			return s.Transform{}
+		}
+		if !rowInStaggerRange(run.cur, idx) && !(run.hasPrev && rowInStaggerRange(run.prev, idx)) {
+			return s.Transform{}
+		}
+		dy := rowStaggerOffset(run, idx, elapsed.Get())
+		if dy == 0 {
+			return s.Transform{}
+		}
+		return s.Transform{Y: dy}
+	}
 }
 
 func lyricTextStyle(font string, attrs ...s.Attr) s.Attr {
@@ -519,6 +704,13 @@ func (a activeState) isActive(idx int) bool {
 	return ok
 }
 
+func (a activeState) first() int {
+	if len(a.indices) > 0 {
+		return a.indices[0]
+	}
+	return a.primary
+}
+
 func sameActiveState(a, b activeState) bool {
 	return a.primary == b.primary && slices.Equal(a.indices, b.indices)
 }
@@ -532,7 +724,8 @@ func findActiveLines(lines []Line, posMs float64, wordSynced bool) activeState {
 	for i, ln := range lines {
 		startMs, endMs := lineTimeBounds(ln)
 		overlapping := endMs > startMs && posMs >= float64(startMs) && posMs < float64(endMs)
-		if i == primary || overlapping {
+		sameStart := primary >= 0 && ln.StartMs == lines[primary].StartMs
+		if i == primary || overlapping || sameStart {
 			active = append(active, i)
 		}
 	}
@@ -543,8 +736,20 @@ func findActiveLineIndex(lines []Line, posMs float64, wordSynced bool) int {
 	if len(lines) == 0 {
 		return -1
 	}
+	cur := -1
+	for i, ln := range lines {
+		if posMs >= float64(ln.StartMs) {
+			cur = i
+		} else {
+			break
+		}
+	}
 	lookAhead := 0.0
-	if len(lines) > 1 {
+	if cur >= 0 && cur+1 < len(lines) {
+		_, curEnd := lineTimeBounds(lines[cur])
+		gap := float64(max(lines[cur+1].StartMs-curEnd, 0)) / 1000.0
+		lookAhead = LineChangeLookAheadMs(gap, wordSynced)
+	} else if cur < 0 && len(lines) > 1 {
 		gap := float64(max(lines[1].StartMs-lines[0].EndMs, 0)) / 1000.0
 		lookAhead = LineChangeLookAheadMs(gap, wordSynced)
 	}
@@ -578,14 +783,258 @@ func normalizeLyricFontSize(sz float32) float32 {
 
 func lyricMetricsForFont(fontSize float32, compact bool) (lineGap, padX, padY, maxRisePx float32) {
 	if compact {
-		return 8, 8, 5, 1.6
+		maxRisePx = 1.6
+		padY = max(float32(math.Ceil(float64(maxRisePx+fontSize*0.09+3))), 7)
+		return 8, 8, padY, maxRisePx
 	}
 	scale := fontSize / 30.0
 	lineGap = float32(math.Round(float64(18 * scale)))
 	padX = float32(math.Round(float64(12 * scale)))
-	padY = float32(math.Round(float64(7 * scale)))
 	maxRisePx = 2.4 * scale
+	padY = max(float32(math.Ceil(float64(maxRisePx+fontSize*0.09+4))), float32(math.Round(float64(9*scale))))
 	return lineGap, padX, padY, maxRisePx
+}
+
+const (
+	maxLineSpriteAtlases = 24
+	maxSpriteAtlasDim    = 4096
+	spritePadDIP         = float32(9)
+)
+
+type lineSpriteKey struct {
+	width    float32
+	fontSize float32
+	showTr   bool
+	padX     float32
+	padY     float32
+	rScale   float32
+	font     string
+}
+
+type lineSpriteAtlas struct {
+	key        lineSpriteKey
+	atlasW     int
+	atlasH     int
+	padPx      float32
+	cells      []glyphSpriteCell
+	canvas     *ui.Canvas
+	blurMu     sync.Mutex
+	blurCanvas *ui.Canvas
+	leadCells  [][]glyphSpriteCell
+	leadPlain  glyphSpriteCell
+	bgCells    [][]glyphSpriteCell
+	bgPlain    glyphSpriteCell
+	tlCell     glyphSpriteCell
+	trCell     glyphSpriteCell
+}
+
+func (a *lineSpriteAtlas) ensureBlurCanvas(p *ui.Painter) *ui.Canvas {
+	if a == nil || a.canvas == nil || a.atlasW <= 0 || a.atlasH <= 0 || len(a.cells) == 0 {
+		return nil
+	}
+	a.blurMu.Lock()
+	if a.blurCanvas != nil {
+		cv := a.blurCanvas
+		a.blurMu.Unlock()
+		return cv
+	}
+	a.blurMu.Unlock()
+
+	sigmaNear := (lyricBlurNearSigma / 0.955) * a.key.rScale
+	sigmaFar := (lyricBlurFarSigma / 0.955) * a.key.rScale
+	tmpH := ui.NewCanvas(a.atlasW, a.atlasH)
+	tmpH.Draw(p, func(cp *ui.Painter) {
+		BlurGlyphAtlas1D(cp, a.canvas.Bitmap(), a.cells, 1, 0, sigmaNear, sigmaFar, 0)
+	})
+	blurCv := ui.NewCanvas(a.atlasW, a.atlasH)
+	blurCv.Draw(p, func(cp *ui.Painter) {
+		BlurGlyphAtlas1D(cp, tmpH.Bitmap(), a.cells, 0, 1, sigmaNear, sigmaFar, 1)
+	})
+	a.blurMu.Lock()
+	if a.blurCanvas == nil {
+		a.blurCanvas = blurCv
+	} else {
+		blurCv = a.blurCanvas
+	}
+	a.blurMu.Unlock()
+	return blurCv
+}
+
+type spriteAtlasEntry struct {
+	lineIdx int
+	atlas   *lineSpriteAtlas
+}
+
+type spriteAtlasCache struct {
+	mu      sync.Mutex
+	entries []*spriteAtlasEntry
+}
+
+func (c *spriteAtlasCache) clear() {
+	c.mu.Lock()
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+func (c *spriteAtlasCache) get(p *ui.Painter, lineIdx int, lc *lineLayoutCache, key lineSpriteKey) *lineSpriteAtlas {
+	c.mu.Lock()
+	for i, e := range c.entries {
+		if e.lineIdx == lineIdx && e.atlas != nil && e.atlas.key == key {
+			if i != len(c.entries)-1 {
+				copy(c.entries[i:], c.entries[i+1:])
+				c.entries[len(c.entries)-1] = e
+			}
+			atlas := e.atlas
+			c.mu.Unlock()
+			return atlas
+		}
+	}
+	c.mu.Unlock()
+
+	atlas := buildLineSpriteAtlas(p, lc, key)
+	if atlas == nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	for i, e := range c.entries {
+		if e.lineIdx == lineIdx {
+			c.entries = append(c.entries[:i], c.entries[i+1:]...)
+			break
+		}
+	}
+	if len(c.entries) >= maxLineSpriteAtlases {
+		copy(c.entries, c.entries[1:])
+		c.entries[len(c.entries)-1] = nil
+		c.entries = c.entries[:len(c.entries)-1]
+	}
+	c.entries = append(c.entries, &spriteAtlasEntry{lineIdx: lineIdx, atlas: atlas})
+	c.mu.Unlock()
+	return atlas
+}
+
+func snapScaleBucket(target float32) float32 {
+	k := math.Round(math.Log2(float64(max(target, 1.0))) * 8.0)
+	return float32(math.Exp2(k / 8.0))
+}
+
+func buildLineSpriteAtlas(p *ui.Painter, lc *lineLayoutCache, key lineSpriteKey) *lineSpriteAtlas {
+	type packItem struct {
+		layout *ui.TextLayout
+		cell   *glyphSpriteCell
+	}
+	atlas := &lineSpriteAtlas{key: key}
+	var items []packItem
+	add := func(l *ui.TextLayout, dst *glyphSpriteCell) {
+		if l == nil || l.Width <= 0 || l.Height <= 0 {
+			return
+		}
+		items = append(items, packItem{layout: l, cell: dst})
+	}
+	if len(lc.leadRows) > 0 {
+		atlas.leadCells = make([][]glyphSpriteCell, len(lc.leadRows))
+		for ri, row := range lc.leadRows {
+			atlas.leadCells[ri] = make([]glyphSpriteCell, len(row.items))
+			for ii, ps := range row.items {
+				add(ps.layout, &atlas.leadCells[ri][ii])
+			}
+		}
+	} else {
+		add(lc.leadPlain, &atlas.leadPlain)
+	}
+	if len(lc.bgRows) > 0 {
+		atlas.bgCells = make([][]glyphSpriteCell, len(lc.bgRows))
+		for ri, row := range lc.bgRows {
+			atlas.bgCells[ri] = make([]glyphSpriteCell, len(row.items))
+			for ii, ps := range row.items {
+				add(ps.layout, &atlas.bgCells[ri][ii])
+			}
+		}
+	} else {
+		add(lc.bgPlain, &atlas.bgPlain)
+	}
+	if key.showTr {
+		add(lc.tlLayout, &atlas.tlCell)
+		add(lc.trLayout, &atlas.trCell)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
+	rScale := key.rScale
+	padPx := float32(math.Ceil(float64(spritePadDIP * rScale)))
+	maxCellW := float32(0)
+	for _, it := range items {
+		cw := float32(math.Ceil(float64(it.layout.Width*rScale))) + padPx*2
+		if cw > maxCellW {
+			maxCellW = cw
+		}
+	}
+	targetW := max(maxCellW, min(float32(2048), float32(math.Ceil(float64(key.width*rScale)))+64))
+	if targetW > maxSpriteAtlasDim {
+		return nil
+	}
+
+	curX, curY, rowH, usedW := float32(0), float32(0), float32(0), float32(0)
+	for _, it := range items {
+		cw := float32(math.Ceil(float64(it.layout.Width*rScale))) + padPx*2
+		ch := float32(math.Ceil(float64(it.layout.Height*rScale))) + padPx*2
+		if cw > maxSpriteAtlasDim || ch > maxSpriteAtlasDim {
+			return nil
+		}
+		if curX > 0 && curX+cw > targetW {
+			curX = 0
+			curY += rowH + 1
+			rowH = 0
+		}
+		*it.cell = glyphSpriteCell{
+			sx:       curX,
+			sy:       curY,
+			sw:       cw,
+			sh:       ch,
+			padPx:    padPx,
+			contentW: it.layout.Width,
+			contentH: it.layout.Height,
+			texScale: rScale,
+		}
+		curX += cw + 1
+		if curX > usedW {
+			usedW = curX
+		}
+		if ch > rowH {
+			rowH = ch
+		}
+	}
+	atlasW := int(math.Ceil(float64(max(usedW, 1))))
+	atlasH := int(math.Ceil(float64(max(curY+rowH, 1))))
+	if atlasW > maxSpriteAtlasDim || atlasH > maxSpriteAtlasDim {
+		return nil
+	}
+
+	rawCv := ui.NewCanvas(atlasW, atlasH)
+	white := s.RGBA(255, 255, 255, 255)
+	cells := make([]glyphSpriteCell, len(items))
+	rawCv.Draw(p, func(cp *ui.Painter) {
+		for i, it := range items {
+			c := *it.cell
+			cells[i] = c
+			cp.Clip(ui.Rect{X: c.sx, Y: c.sy, W: c.sw, H: c.sh}, 0, func() {
+				cp.Transform(ui.Matrix{A: rScale, D: rScale, X: c.sx + c.padPx, Y: c.sy + c.padPx}, func() {
+					cp.Text(it.layout, 0, 0, white)
+				})
+			})
+		}
+	})
+	cv := ui.NewCanvas(atlasW, atlasH)
+	cv.Draw(p, func(cp *ui.Painter) {
+		BakeGlyphAtlas(cp, rawCv.Bitmap(), cells, rScale)
+	})
+	atlas.atlasW = atlasW
+	atlas.atlasH = atlasH
+	atlas.padPx = padPx
+	atlas.cells = cells
+	atlas.canvas = cv
+	return atlas
 }
 
 // View renders an Apple Music-style word- and line-synced lyrics view ported from binimum/am-lyrics.
@@ -594,7 +1043,9 @@ func View(opts ViewOptions) ui.Element {
 	fontFamily := ui.Untrack(func() string { return c.Theme().Font })
 	ss := ui.NewScrollState()
 	activeIdxSig := ui.NewSignal(-1)
-	hasPrimaryMemo := ui.NewMemo(func() bool { return activeIdxSig.Get() >= 0 })
+	scrollFocusSig := ui.NewSignal(-1)
+	staggerRun := ui.NewSignal(staggerRunInfo{})
+	staggerElapsed := ui.NewAnimated(0, ui.Animation{Duration: time.Millisecond, Ease: ui.Linear})
 	activeStateSig := ui.NewSignalFunc(activeState{primary: -1}, sameActiveState)
 	userScrolling := ui.NewSignal(false)
 	showTranslations := opts.ShowTranslations
@@ -612,8 +1063,8 @@ func View(opts ViewOptions) ui.Element {
 	var lineHeightsMu sync.Mutex
 	var lineBtns []ui.Element
 	var linePaintEls []ui.Element
-	var lineTiers []*ui.Signal[uint8]
 	var gapEls []ui.Element
+	var footerEl ui.Element
 	var clockProbeEl ui.Element
 	var activeLinesMu sync.Mutex
 	var activeLines []Line
@@ -621,6 +1072,32 @@ func View(opts ViewOptions) ui.Element {
 	var activeSynced bool
 	var lastPostedAct activeState
 	lastPostedAct.primary = -1
+	lastPostedFocus := -1
+	atlases := &spriteAtlasCache{}
+
+	var blurActiveMemo ui.Reader[bool]
+	if !opts.NoBlur {
+		hasPrimaryMemo := ui.NewMemo(func() bool { return activeIdxSig.Get() >= 0 })
+		blurActiveMemo = ui.NewMemo(func() bool {
+			scrolling := userScrolling.Get()
+			hasPrimary := hasPrimaryMemo.Get()
+			blurOn := true
+			if opts.BlurEnabled != nil && !opts.BlurEnabled() {
+				blurOn = false
+			}
+			return hasPrimary && blurOn && !scrolling && !c.Preferences().ReduceMotion
+		})
+		ui.Watch(blurActiveMemo.Get, func(_, _ bool) {
+			lineHeightsMu.Lock()
+			paintEls := slices.Clone(linePaintEls)
+			lineHeightsMu.Unlock()
+			for _, el := range paintEls {
+				if el.Valid() {
+					el.Repaint()
+				}
+			}
+		})
+	}
 
 	repaintClockAndActive := func(act activeState) {
 		lineHeightsMu.Lock()
@@ -659,16 +1136,9 @@ func View(opts ViewOptions) ui.Element {
 	repaintActiveElements := func(prev, next activeState) {
 		lineHeightsMu.Lock()
 		paintEls := linePaintEls
-		sigs := lineTiers
 		gaps := gapEls
 		probe := clockProbeEl
 		lineHeightsMu.Unlock()
-
-		activeLinesMu.Lock()
-		synced := activeSynced
-		activeLinesMu.Unlock()
-
-		syncLineTiersSlice(sigs, synced, prev, next)
 
 		if probe != (ui.Element{}) {
 			probe.Repaint()
@@ -717,16 +1187,21 @@ func View(opts ViewOptions) ui.Element {
 		lineHeightsMu.Lock()
 		lineBtns = nil
 		linePaintEls = nil
-		lineTiers = nil
 		gapEls = nil
+		footerEl = ui.Element{}
 		clockProbeEl = ui.Element{}
 		lineHeightsMu.Unlock()
 		activeLinesMu.Lock()
 		activeLines = nil
 		activeLinesMu.Unlock()
+		atlases.clear()
 	})
 
 	pauseAutoScroll := func() {
+		if staggerRun.Peek().id != 0 {
+			staggerRun.Set(staggerRunInfo{})
+			staggerElapsed.Jump(0)
+		}
 		if !userScrolling.Peek() {
 			userScrolling.Set(true)
 		}
@@ -776,15 +1251,20 @@ func View(opts ViewOptions) ui.Element {
 		topPad = 16
 		sidePad = 10
 	}
+	if opts.SidePadding > 0 {
+		sidePad = opts.SidePadding
+	}
 	defaultLineGap, defaultPadX, _, _ := lyricMetricsForFont(defaultFontSize, opts.Compact)
 	var fontSizeMemo ui.Reader[float32]
 	var recenterPending *ui.Signal[bool]
-	peekFontSize := func() float32 { return defaultFontSize }
+	currentFontSize := defaultFontSize
+	peekFontSize := func() float32 { return currentFontSize }
 	if opts.FontSize != nil {
 		fontSizeMemo = ui.NewMemo(func() float32 { return normalizeLyricFontSize(opts.FontSize()) })
 		recenterPending = ui.NewSignal(false)
-		peekFontSize = fontSizeMemo.Peek
-		ui.Watch(fontSizeMemo.Get, func(_, _ float32) {
+		currentFontSize = fontSizeMemo.Peek()
+		ui.Watch(fontSizeMemo.Get, func(next, _ float32) {
+			currentFontSize = next
 			lineHeightsMu.Lock()
 			paintEls := slices.Clone(linePaintEls)
 			gaps := slices.Clone(gapEls)
@@ -848,29 +1328,45 @@ func View(opts ViewOptions) ui.Element {
 		hasLastSnap bool
 	)
 	applySnap := func(sn clockSnap) {
-		clock.sync(sn.videoID, sn.posMs, sn.playing)
+		trackOrSourceChanged := !hasLastSnap || lastSnap.videoID != sn.videoID || lastSnap.active != sn.active
+		playingChanged := !hasLastSnap || lastSnap.playing != sn.playing
+		jumped := !hasLastSnap || math.Abs(sn.posMs-lastSnap.posMs) > 1200 || sn.posMs < lastSnap.posMs-250
+		if hasLastSnap && trackOrSourceChanged && staggerRun.Peek().id != 0 {
+			staggerRun.Set(staggerRunInfo{})
+			staggerElapsed.Jump(0)
+		}
+		clock.syncAt(sn.videoID, sn.posMs, sn.playing, c.Now(), jumped)
+		evalMs := sn.posMs
+		if !trackOrSourceChanged && !jumped && !c.Preferences().ReduceMotion {
+			if curMs, ok := clock.currentMs(c.Now()); ok {
+				evalMs = curMs
+			}
+		}
 		prevAct := activeStateSig.Peek()
 		nextAct := activeState{primary: -1}
+		nextFocus := -1
 		st := ui.Untrack(opts.State)
 		if st.HasSynced() {
 			if src := st.Active(); src != nil {
-				nextAct = findActiveLines(src.Lines, sn.posMs, src.IsWordSynced)
+				nextAct = findActiveLines(src.Lines, evalMs, src.IsWordSynced)
+				nextFocus = FindScrollFocusIndex(src.Lines, evalMs)
 			}
 		}
-		trackOrSourceChanged := !hasLastSnap || lastSnap.videoID != sn.videoID || lastSnap.active != sn.active
-		playingChanged := !hasLastSnap || lastSnap.playing != sn.playing
-		jumped := !hasLastSnap || math.Abs(sn.posMs-lastSnap.posMs) > 450 || sn.posMs < lastSnap.posMs-50
 		lastSnap = sn
 		hasLastSnap = true
 
 		if nextAct.primary != activeIdxSig.Peek() {
 			activeIdxSig.Set(nextAct.primary)
 		}
+		if nextFocus != scrollFocusSig.Peek() {
+			scrollFocusSig.Set(nextFocus)
+		}
 		if !sameActiveState(prevAct, nextAct) {
 			activeStateSig.Set(nextAct)
 		}
 		activeLinesMu.Lock()
 		lastPostedAct = nextAct
+		lastPostedFocus = nextFocus
 		activeLinesMu.Unlock()
 		switch {
 		case trackOrSourceChanged || !sameActiveState(prevAct, nextAct):
@@ -904,7 +1400,7 @@ func View(opts ViewOptions) ui.Element {
 	if opts.Compact {
 		scrollRatio = 0.38
 	}
-	scrollToLine := func(idx int, reduceMotion bool) bool {
+	scrollToLine := func(idx int, reduceMotion bool, animateStagger bool) bool {
 		if idx < 0 || userScrolling.Peek() || root == (ui.Element{}) {
 			return false
 		}
@@ -917,28 +1413,77 @@ func View(opts ViewOptions) ui.Element {
 			lineHeightsMu.Unlock()
 			return false
 		}
-		btn := lineBtns[idx]
+		btns := slices.Clone(lineBtns)
+		ftr := footerEl
 		lineHeightsMu.Unlock()
+		btn := btns[idx]
 
 		line := btn.Bounds()
 		if line.H <= 0 {
 			return false
 		}
-		delta := line.Center().Y - (viewport.Y + viewport.H*scrollRatio)
-		target := max(ss.Y()+delta, 0)
-		if reduceMotion {
+		curRun := staggerRun.Peek()
+		curElapsed := staggerElapsed.Peek()
+		activeShift := rowStaggerOffset(curRun, idx, curElapsed)
+		delta := (line.Center().Y - activeShift) - (viewport.Y + viewport.H*scrollRatio)
+		curY := ss.Y()
+		target := max(curY+delta, 0)
+		if maxY := ss.MaxY(); maxY > 0 && target > maxY {
+			target = maxY
+		}
+		actualDelta := target - curY
+		if reduceMotion || !animateStagger {
+			if curRun.id != 0 {
+				staggerRun.Set(staggerRunInfo{})
+				staggerElapsed.Jump(0)
+			}
 			ss.ScrollTo(0, target)
 			return true
 		}
-		ss.ScrollTo(0, target, ui.Animation{
-			Spring: ui.SpringOptions{Duration: 760 * time.Millisecond, Bounce: 0.0},
+		if math.Abs(float64(actualDelta)) < 1.0 {
+			if curRun.id != 0 {
+				staggerRun.Set(staggerRunInfo{})
+				staggerElapsed.Jump(0)
+			}
+			root.ScrollTo(0, target)
+			return true
+		}
+		activeLinesMu.Lock()
+		ls := activeLines
+		activeLinesMu.Unlock()
+		spanMs := ScrollDurationMs(ScrollLeadMs(ls, clock.nowMs(c.Now(), false)), actualDelta)
+		dur := time.Duration(math.Round(float64(spanMs))) * time.Millisecond
+		root.ScrollTo(0, target, ui.Animation{Duration: dur, Ease: LyricEasing})
+		curSpan := StaggerSpanMs(spanMs)
+		anchorIdx := staggerWaveAnchor(idx, actualDelta, btns, ftr, viewport, curRun, curElapsed)
+		nextRun := staggerRunInfo{
+			id: curRun.id + 1,
+			cur: staggerLayer{
+				anchorIdx:  anchorIdx,
+				delta:      actualDelta,
+				durationMs: spanMs,
+				spanMs:     curSpan,
+			},
+			totalSpanMs: curSpan,
+		}
+		if curRun.id != 0 && curElapsed < curRun.cur.spanMs {
+			nextRun.hasPrev = true
+			nextRun.prev = curRun.cur
+			nextRun.prevElapsed = curElapsed
+			nextRun.totalSpanMs = max(curSpan, curRun.cur.spanMs-curElapsed)
+		}
+		staggerRun.Set(nextRun)
+		staggerElapsed.Jump(0)
+		staggerElapsed.Animate(nextRun.totalSpanMs, ui.Animation{
+			Duration: time.Duration(math.Round(float64(nextRun.totalSpanMs))) * time.Millisecond,
+			Ease:     ui.Linear,
 		})
 		return true
 	}
 
 	initialScrollPending := ui.NewSignal(true)
 	ui.Effect(func() {
-		idx := activeIdxSig.Get()
+		idx := scrollFocusSig.Get()
 		if idx < 0 || userScrolling.Get() || ui.Untrack(initialScrollPending.Get) {
 			return
 		}
@@ -951,7 +1496,9 @@ func View(opts ViewOptions) ui.Element {
 			return
 		}
 		rm := c.Preferences().ReduceMotion
-		scrollToLine(idx, rm)
+		ui.Untrack(func() bool {
+			return scrollToLine(idx, rm, true)
+		})
 	})
 
 	host.Children(func() {
@@ -970,15 +1517,18 @@ func View(opts ViewOptions) ui.Element {
 			ws := activeWordSynced
 			ls := activeLines
 			prevAct := lastPostedAct
+			prevFocus := lastPostedFocus
 			activeLinesMu.Unlock()
 			if !isSynced || p.ReduceMotion() || !clock.isPlaying() {
 				return
 			}
 			nowMs := clock.nowMs(p.Now(), false)
 			nextAct := findActiveLines(ls, nowMs, ws)
-			if !sameActiveState(prevAct, nextAct) {
+			nextFocus := FindScrollFocusIndex(ls, nowMs)
+			if !sameActiveState(prevAct, nextAct) || nextFocus != prevFocus {
 				activeLinesMu.Lock()
 				lastPostedAct = nextAct
+				lastPostedFocus = nextFocus
 				activeLinesMu.Unlock()
 				c.Post(func() {
 					if !alive.Load() {
@@ -988,10 +1538,15 @@ func View(opts ViewOptions) ui.Element {
 					if nextAct.primary != activeIdxSig.Peek() {
 						activeIdxSig.Set(nextAct.primary)
 					}
+					if nextFocus != scrollFocusSig.Peek() {
+						scrollFocusSig.Set(nextFocus)
+					}
 					if !sameActiveState(oldAct, nextAct) {
 						activeStateSig.Set(nextAct)
 					}
-					repaintActiveElements(oldAct, nextAct)
+					if !sameActiveState(oldAct, nextAct) {
+						repaintActiveElements(oldAct, nextAct)
+					}
 				})
 			}
 			p.RepaintAfter(nextBoundaryDelay(ls, nowMs, ws))
@@ -1011,159 +1566,175 @@ func View(opts ViewOptions) ui.Element {
 			)
 
 		root.Children(func() {
-		ui.Show(initialScrollPending.Get, func() {
-			ui.AfterFrame(func() {
-				if userScrolling.Peek() {
-					return
-				}
-				idx := activeIdxSig.Peek()
-				st := ui.Untrack(opts.State)
-				if idx < 0 || !st.HasSynced() {
-					return
-				}
-				src := st.Active()
-				if src != nil && scrollToLine(idx, c.Preferences().ReduceMotion) {
-					initialScrollPending.Set(false)
-				}
-			})
-		})
-
-		if fontSizeMemo != nil {
-			ui.Show(recenterPending.Get, func() {
+			ui.Show(initialScrollPending.Get, func() {
 				ui.AfterFrame(func() {
-					if !alive.Load() {
+					if userScrolling.Peek() {
 						return
 					}
-					if !userScrolling.Peek() {
-						idx := activeIdxSig.Peek()
-						st := ui.Untrack(opts.State)
-						if idx >= 0 && st.HasSynced() && st.Active() != nil {
-							scrollToLine(idx, true)
-						}
+					idx := scrollFocusSig.Peek()
+					if idx < 0 {
+						idx = activeStateSig.Peek().primary
 					}
-					recenterPending.Set(false)
+					st := ui.Untrack(opts.State)
+					if idx < 0 || !st.HasSynced() {
+						return
+					}
+					src := st.Active()
+					if src != nil && scrollToLine(idx, c.Preferences().ReduceMotion, false) {
+						initialScrollPending.Set(false)
+					}
 				})
 			})
-		}
 
-		ui.Dynamic(func() {
-			st := opts.State()
-			pal := resolvePalette(c.Theme(), opts.OnDarkBackdrop)
-
-			switch {
-			case st.Loading:
-				activeLinesMu.Lock()
-				activeSynced = false
-				activeLines = nil
-				activeLinesMu.Unlock()
-				lineHeightsMu.Lock()
-				lineBtns = nil
-				linePaintEls = nil
-				lineTiers = nil
-				gapEls = nil
-				lineHeightsMu.Unlock()
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Margin(topPad+48, 0, bottomPad, 0),
-					s.Padding(0, sidePad),
-					s.Gap(10),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).Children(func() {
-					ui.Spinner().Label("Loading lyrics")
-					ui.Text("Loading lyrics…").Style(s.FontSize(13), s.TextColor(pal.muted))
+			if fontSizeMemo != nil {
+				ui.Show(recenterPending.Get, func() {
+					ui.AfterFrame(func() {
+						if !alive.Load() {
+							return
+						}
+						if !userScrolling.Peek() {
+							idx := scrollFocusSig.Peek()
+							if idx < 0 {
+								idx = activeStateSig.Peek().primary
+							}
+							st := ui.Untrack(opts.State)
+							if idx >= 0 && st.HasSynced() && st.Active() != nil {
+								scrollToLine(idx, true, false)
+							}
+						}
+						recenterPending.Set(false)
+					})
 				})
+			}
 
-			case st.Active() == nil:
-				activeLinesMu.Lock()
-				activeSynced = false
-				activeLines = nil
-				activeLinesMu.Unlock()
-				lineHeightsMu.Lock()
-				lineBtns = nil
-				linePaintEls = nil
-				lineTiers = nil
-				gapEls = nil
-				lineHeightsMu.Unlock()
-				msg := st.Err
-				if msg == "" {
-					msg = "Play a song to view synced or plain lyrics."
-				}
-				title := "No Lyrics"
-				if st.Err != "" {
-					title = "Lyrics Unavailable"
-				}
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Margin(topPad+40, 0, bottomPad, 0),
-					s.Padding(0, sidePad+12),
-					s.Gap(10),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).Children(func() {
-					if opts.EmptyIcon != nil {
-						ui.Box().Style(
-							s.Width(48),
-							s.Height(48),
-							s.Radius(14),
-							s.Background(pal.emptyIconBg),
-							s.Align(s.Center),
-							s.Justify(s.Center),
-						).Children(func() {
-							ui.Icon(opts.EmptyIcon).Style(s.Width(22), s.Height(22), s.TextColor(pal.muted))
+			ui.Dynamic(func() {
+				st := opts.State()
+				pal := resolvePalette(c.Theme(), opts.OnDarkBackdrop)
+
+				switch {
+				case st.Loading:
+					activeLinesMu.Lock()
+					activeSynced = false
+					activeLines = nil
+					activeLinesMu.Unlock()
+					lineHeightsMu.Lock()
+					lineBtns = nil
+					linePaintEls = nil
+					gapEls = nil
+					footerEl = ui.Element{}
+					lineHeightsMu.Unlock()
+					atlases.clear()
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Margin(topPad+48, 0, bottomPad, 0),
+						s.Padding(0, sidePad),
+						s.Gap(10),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						ui.Spinner().Label("Loading lyrics")
+						ui.Text("Loading lyrics…").Style(s.FontSize(13), s.TextColor(pal.muted))
+					})
+
+				case st.Active() == nil:
+					activeLinesMu.Lock()
+					activeSynced = false
+					activeLines = nil
+					activeLinesMu.Unlock()
+					lineHeightsMu.Lock()
+					lineBtns = nil
+					linePaintEls = nil
+					gapEls = nil
+					footerEl = ui.Element{}
+					lineHeightsMu.Unlock()
+					atlases.clear()
+					msg := st.Err
+					if msg == "" {
+						msg = "Play a song to view synced or plain lyrics."
+					}
+					title := "No Lyrics"
+					if st.Err != "" {
+						title = "Lyrics Unavailable"
+					}
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Margin(topPad+40, 0, bottomPad, 0),
+						s.Padding(0, sidePad+12),
+						s.Gap(10),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+					).Children(func() {
+						if opts.EmptyIcon != nil {
+							ui.Box().Style(
+								s.Width(48),
+								s.Height(48),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+							).Material(squircleglass.Surface{
+								CornerRadius: 14,
+								Fill:         pal.emptyIconBg,
+								Border:       s.Transparent,
+								BottomGlow:   0,
+							}).Children(func() {
+								ui.Icon(opts.EmptyIcon).Style(s.Width(22), s.Height(22), s.TextColor(pal.muted))
+							})
+						}
+						ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(pal.active))
+						ui.Text(msg).Style(s.FontSize(13), s.TextColor(pal.muted), s.TextAlign(s.Center))
+					})
+
+				default:
+					src := st.Active()
+					lines := src.Lines
+					synced := src.IsWordSynced || src.IsLineSynced
+					gaps := []InstrumentalGap(nil)
+					if synced {
+						gaps = FindInstrumentalGaps(lines)
+					}
+					gapByLine := make(map[int]int, len(gaps))
+					for gi, g := range gaps {
+						gapByLine[g.InsertBeforeIndex] = gi
+					}
+					initAct := activeStateSig.Peek()
+					lineHeightsMu.Lock()
+					lineBtns = make([]ui.Element, len(lines))
+					linePaintEls = make([]ui.Element, len(lines))
+					gapEls = make([]ui.Element, len(gaps))
+					footerEl = ui.Element{}
+					lineHeightsMu.Unlock()
+
+					activeLinesMu.Lock()
+					activeSynced = synced
+					activeWordSynced = src.IsWordSynced
+					activeLines = lines
+					lastPostedAct = initAct
+					lastPostedFocus = scrollFocusSig.Peek()
+					activeLinesMu.Unlock()
+					atlases.clear()
+
+					hasAlt := hasAnyTranslations(lines)
+					trShown := showTranslations.Get()
+
+					colGapAttr := s.Gap(defaultLineGap)
+					if fontSizeMemo != nil {
+						colGapAttr = s.Dynamic(func() s.Attr {
+							lg, _, _, _ := lyricMetricsForFont(fontSizeMemo.Get(), opts.Compact)
+							return s.Gap(lg)
 						})
 					}
-					ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(pal.active))
-					ui.Text(msg).Style(s.FontSize(13), s.TextColor(pal.muted), s.TextAlign(s.Center))
-				})
-
-			default:
-				src := st.Active()
-				lines := src.Lines
-				synced := src.IsWordSynced || src.IsLineSynced
-				gaps := []InstrumentalGap(nil)
-				if synced {
-					gaps = FindInstrumentalGaps(lines)
-				}
-				gapByLine := make(map[int]int, len(gaps))
-				for gi, g := range gaps {
-					gapByLine[g.InsertBeforeIndex] = gi
-				}
-				initAct := activeStateSig.Peek()
-				lineHeightsMu.Lock()
-				lineBtns = make([]ui.Element, len(lines))
-				linePaintEls = make([]ui.Element, len(lines))
-				lineTiers = make([]*ui.Signal[uint8], len(lines))
-				gapEls = make([]ui.Element, len(gaps))
-				lineHeightsMu.Unlock()
-
-				activeLinesMu.Lock()
-				activeSynced = synced
-				activeWordSynced = src.IsWordSynced
-				activeLines = lines
-				lastPostedAct = initAct
-				activeLinesMu.Unlock()
-
-				hasAlt := hasAnyTranslations(lines)
-				trShown := showTranslations.Get()
-
-				colGapAttr := s.Gap(defaultLineGap)
-				if fontSizeMemo != nil {
-					colGapAttr = s.Dynamic(func() s.Attr {
-						lg, _, _, _ := lyricMetricsForFont(fontSizeMemo.Get(), opts.Compact)
-						return s.Gap(lg)
-					})
-				}
-				ui.Column().Style(
-					s.Width(s.Fill),
-					s.Margin(topPad, 0, bottomPad, 0),
-					s.Padding(0, sidePad),
-					colGapAttr,
-				).Children(func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.Margin(topPad, 0, bottomPad, 0),
+						s.Padding(0, sidePad),
+						colGapAttr,
+					).OnScroll(func(_ ui.ScrollEvent) bool {
+						pauseAutoScroll()
+						return false
+					}).Children(func() {
 						for i, ln := range lines {
 							if gi, hasGap := gapByLine[i]; hasGap {
 								var gapEl ui.Element
-								ui.Box().Style(s.Width(s.Fill), s.Overflow(s.Clip)).Children(func() {
+								ui.Box().Style(s.Width(s.Fill), s.Overflow(s.Clip), ui.LivePose(makeRowStaggerPose(i, staggerRun, staggerElapsed))).Children(func() {
 									gapEl = renderInstrumentalGap(gaps[gi], clock, opts.OnDarkBackdrop, opts.Compact, peekFontSize)
 								})
 								lineHeightsMu.Lock()
@@ -1181,23 +1752,17 @@ func View(opts ViewOptions) ui.Element {
 								originX = 1
 								btnAlign = s.End
 							}
-							tierSig := ui.NewSignal(lineBlurTier(synced, initAct, idx))
-							lineHeightsMu.Lock()
-							if idx < len(lineTiers) {
-								lineTiers[idx] = tierSig
-							}
-							lineHeightsMu.Unlock()
 
 							var cache lineLayoutCache
 							var focus focusTween
-							riseStates := make(map[int64]*wordRiseReturnState)
 							var measCapW float32
 							var measBoxW float32
 							var measBoxH float32
 							var measTr bool
 							var measFontSize float32
+							var rowHovered atomic.Bool
 
-							rowStyle := []s.Attr{s.Width(s.Fill), s.Overflow(s.Clip)}
+							rowStyle := []s.Attr{s.Width(s.Fill), s.Overflow(s.Clip), ui.LivePose(makeRowStaggerPose(idx, staggerRun, staggerElapsed))}
 							if line.ParagraphBreak {
 								if fontSizeMemo != nil {
 									rowStyle = append(rowStyle, s.Dynamic(func() s.Attr {
@@ -1211,55 +1776,39 @@ func View(opts ViewOptions) ui.Element {
 							var btn ui.Element
 							var textBox ui.Element
 							ui.Box().Style(rowStyle...).Children(func() {
-								btn = ui.ButtonBase().Group().
+								btn = ui.ButtonBase().
 									Style(
 										s.Direction(s.Vertical),
 										s.Width(s.Fill),
 										s.Align(btnAlign),
 										s.Cursor(s.CursorPointer),
-										s.Radius(14),
-										s.Hover(s.Background(pal.hoverBg)),
 										ui.Animate(lyricLineTransition),
 										s.Pressed(s.Scale(0.95)),
 									).
+									Material(squircleglass.Surface{
+										CornerRadius: 14,
+										Fill:         s.Transparent,
+										HoverFill:    lyricHoverColor(pal.hoverBg),
+										Border:       s.Transparent,
+										BottomGlow:   0,
+									}).
 									Label(line.Text).
 									OnClick(func() {
 										if synced && opts.OnSeek != nil {
 											resumeAutoScrollNow()
 											opts.OnSeek(time.Duration(line.StartMs) * time.Millisecond)
 										}
-									}).
-									Children(func() {
-										// Keep s.Blur on a wrapper element so Repaint/AnimationFrame
-										// on the child textBox marks dirtyPaint<<16 on the blur layer.
-										ui.Box().Style(
-											s.Direction(s.Vertical),
-											s.MaxWidth(s.Fill),
-											s.GroupHover(s.Blur(0)),
-											s.Dynamic(func() s.Attr {
-												tier := tierSig.Get()
-												scrolling := userScrolling.Get()
-												hasPrimary := hasPrimaryMemo.Get()
-												blurOn := !opts.NoBlur
-												if opts.BlurEnabled != nil && !opts.BlurEnabled() {
-													blurOn = false
-												}
-												rm := c.Preferences().ReduceMotion
-												sigma := float32(0)
-												if synced && hasPrimary && blurOn && !scrolling && !rm {
-													switch tier {
-													case 1:
-														sigma = lyricBlurNearSigma
-													case 2:
-														sigma = lyricBlurFarSigma
-													}
-												}
-												return s.Blur(sigma)
-											}),
-										).Children(func() {
-											textBox = ui.Box()
-										})
 									})
+								if !DisableHover {
+									btn.OnHover(func(h bool) {
+										if rowHovered.Swap(h) != h && textBox.Valid() {
+											textBox.Repaint()
+										}
+									})
+								}
+								btn.Children(func() {
+									textBox = ui.Box()
+								})
 							})
 
 							textBox.Measure(func(maxW, _ float32) (float32, float32) {
@@ -1284,18 +1833,19 @@ func View(opts ViewOptions) ui.Element {
 								rm := p.ReduceMotion()
 								pPal := resolvePalette(p.Theme(), opts.OnDarkBackdrop)
 								fs := peekFontSize()
-								_, px, py, risePx := lyricMetricsForFont(fs, opts.Compact)
+								_, px, py, _ := lyricMetricsForFont(fs, opts.Compact)
 								cache.ensure(p, line, r.W, fs, px, py, trShown, fontFamily)
 
 								nowMs := clock.nowMs(p.Now(), rm)
 								act := activeStateSig.Peek()
 								isActive := !synced || act.isActive(idx)
-								isPast := synced && !isActive && act.primary >= 0 && idx < act.primary
+								isPast := synced && !isActive && act.primary >= 0 && idx < act.first()
 								target := float32(0)
 								if isActive {
 									target = 1
 								}
-								focusV := focus.at(target, 280*time.Millisecond, p.Now(), rm)
+								focusV := focus.at(target, 900*time.Millisecond, p.Now(), rm)
+								focusClamped := min(max(focusV, 0), 1)
 								if focus.moving() {
 									p.AnimationFrame()
 								}
@@ -1307,162 +1857,268 @@ func View(opts ViewOptions) ui.Element {
 								bgCol := lerpColor(p.Theme().Resolve(pPal.inactive), p.Theme().Resolve(pPal.bgVocal), focusV)
 
 								availW := max(r.W-px*2, 48)
-								returningRise := false
-								drawLineText := func(tp *ui.Painter, baseX, baseY float32) {
-									y := baseY + py
+								playing := clock.isPlaying()
+								lineScale := float32(1)
+								if synced {
+									lineScale = 0.955 + 0.045*focusV
+								}
+								lineCx := r.X + originX*r.W
+								lineCy := r.Y + r.H*0.5
+
+								pScale := max(p.Scale(), float32(1.0))
+								rScale := snapScaleBucket(min(pScale*1.15, 3.5))
+								atlasKey := lineSpriteKey{
+									width:    r.W,
+									fontSize: fs,
+									showTr:   trShown,
+									padX:     px,
+									padY:     py,
+									rScale:   rScale,
+									font:     fontFamily,
+								}
+								atlas := atlases.get(p, idx, &cache, atlasKey)
+								var drawBM *ui.Bitmap
+								channelMode := float32(0)
+								blurTier := uint8(0)
+								if atlas != nil && atlas.canvas != nil {
+									drawBM = atlas.canvas.Bitmap()
+									if synced && blurActiveMemo != nil && blurActiveMemo.Peek() && !rm && !rowHovered.Load() {
+										blurTier = lineBlurTier(synced, act, idx)
+									}
+									if blurTier > 0 {
+										if bc := atlas.ensureBlurCanvas(p); bc != nil {
+											drawBM = bc.Bitmap()
+											channelMode = float32(blurTier)
+										}
+									}
+								}
+
+								var batchRects []ui.Rect
+								var batchData []float32
+								appendSprite := func(
+									cell glyphSpriteCell,
+									wx, wy float32,
+									wordScale float32,
+									waveX, feather float32,
+									glow float32,
+								) {
+									totalScale := lineScale * wordScale
+									p1x := wx + cell.contentW*0.5*(1-wordScale)
+									p1y := wy + cell.contentH*0.5*(1-wordScale)
+									dstX := lineCx + (p1x-lineCx)*lineScale
+									dstY := lineCy + (p1y-lineCy)*lineScale
+									margin := float32(2)
+									if glow > 0.001 || blurTier > 0 {
+										margin = spritePadDIP
+									}
+									snapX := float32(math.Floor(float64((dstX-margin)*pScale))) / pScale
+									snapY := float32(math.Floor(float64((dstY-margin)*pScale))) / pScale
+									snapR := float32(math.Ceil(float64((dstX+cell.contentW*totalScale+margin)*pScale))) / pScale
+									snapB := float32(math.Ceil(float64((dstY+cell.contentH*totalScale+margin)*pScale))) / pScale
+									drawRect := ui.Rect{X: snapX, Y: snapY, W: snapR - snapX, H: snapB - snapY}
+									batchRects = append(batchRects, drawRect)
+									batchData = append(batchData,
+										cell.sx, cell.sy, cell.sw, cell.sh,
+										cell.contentW, cell.contentH,
+										dstX-drawRect.X, dstY-drawRect.Y,
+										totalScale, waveX, feather, glow,
+									)
+								}
+								flushSprites := func(actC, inactC s.Color) {
+									if len(batchRects) == 0 {
+										return
+									}
+									PaintAtlasSprites(p, drawBM, batchRects, batchData, atlas.padPx, rScale, line.RTL, channelMode, actC, inactC)
+									batchRects = batchRects[:0]
+									batchData = batchData[:0]
+								}
+
+								darkSurface := opts.OnDarkBackdrop || p.Theme().Dark
+								if drawBM != nil {
+									y := r.Y + py
 									leadTint := fadedCol
 									bgTint := bgCol
 									trTint := p.Theme().Resolve(pPal.translation)
 
-									if line.IsWordSynced && len(cache.leadRows) > 0 {
-										for _, row := range cache.leadRows {
-											rowX := baseX + alignRowX(line, availW, row.width, px)
-											for _, ps := range row.items {
+									if line.IsWordSynced && len(cache.leadRows) > 0 && len(atlas.leadCells) == len(cache.leadRows) {
+										actCol := p.Theme().Resolve(pPal.active)
+										inactCol := p.Theme().Resolve(pPal.inactive)
+										for ri, row := range cache.leadRows {
+											rowX := r.X + alignRowX(line, availW, row.width, px)
+											waveX := float32(0)
+											effFeather := float32(0)
+											if isActive {
+												waveX = rowWavefrontX(row, nowMs)
+												featherEm := float32(BaseWipeGradientEm)
+												if rowIsMostlyCJK(row) {
+													featherEm = float32(CJKWipeGradientEm)
+												}
+												effFeather = min(fs*featherEm, max(waveX, 0))
+											}
+											for ii, ps := range row.items {
+												cell := atlas.leadCells[ri][ii]
 												wx := rowX + ps.x
 												wy := y
 												if isActive {
+													wordWaveX := waveX - ps.x
 													durMs := max(ps.syl.EndMs-ps.syl.StartMs, 1)
-													elapsedMs := nowMs - float64(ps.syl.StartMs)
-													prog := float32(min(max(elapsedMs/float64(durMs), 0.0), 1.0))
-													featherEm := float32(BaseWipeGradientEm)
-													if ps.isCJK {
-														featherEm = float32(CJKWipeGradientEm)
-													}
-													featherPx := fs * featherEm
-													elapsedSec := elapsedMs / 1000.0
-													dy := float32(0)
+													elapsedSec := (nowMs - float64(ps.syl.StartMs)) / 1000.0
 													scale := float32(1)
-													glow := float32(0)
-													if !rm && elapsedSec > 0 {
-														dy = WordRiseOffset(elapsedSec, risePx)
-														if IsEmphasisEligible(ps.syl.Text, durMs) {
-															scale, glow = EmphasisEnvelope(elapsedSec, float64(durMs)/1000.0)
+													empGlow := float32(0)
+													if !rm {
+														if elapsedSec > 0 && IsEmphasisEligible(ps.syl.Text, durMs) {
+															scale, empGlow = EmphasisEnvelope(elapsedSec, float64(durMs)/1000.0)
 														}
 													}
-													riseState := riseStates[ps.syl.StartMs]
-													if riseState == nil {
-														riseState = &wordRiseReturnState{}
-														riseStates[ps.syl.StartMs] = riseState
-													}
-													riseState.offset = dy
-													riseState.returning = false
-													actCol := p.Theme().Resolve(pPal.active)
-													inactCol := p.Theme().Resolve(pPal.inactive)
-													drawWord := func() {
-														PaintWipeText(tp, ps.layout, wx, wy, prog, featherPx, line.RTL, actCol, inactCol, glow)
-													}
-													if dy != 0 || scale != 1 {
-														cx := wx + ps.w*0.5
-														cy := wy + ps.h*0.5
-														m := ui.Matrix{
-															A: scale,
-															D: scale,
-															X: cx * (1 - scale),
-															Y: cy*(1-scale) + dy,
-														}
-														tp.Transform(m, drawWord)
-													} else {
-														drawWord()
-													}
-												} else {
-													dy := float32(0)
-													if riseState := riseStates[ps.syl.StartMs]; riseState != nil && riseState.offset != 0 {
-														now := p.Now()
-														if !riseState.returning {
-															riseState.from = riseState.offset
-															riseState.started = now
-															riseState.returning = true
-														}
-														progress := min(max(float32(now.Sub(riseState.started))/float32(240*time.Millisecond), 0), 1)
-														dy = riseState.from * (1 - ui.EaseOut(progress))
-														if progress >= 1 {
-															delete(riseStates, ps.syl.StartMs)
+													glow := empGlow
+													if darkSurface && !rm {
+														if wordWaveX+effFeather > 0.5 {
+															glow = min(float32(1.0), 0.68*focusClamped+empGlow*0.32)
 														} else {
-															returningRise = true
+															glow = 0
 														}
 													}
-													if dy != 0 {
-														m := ui.Matrix{A: 1, D: 1, Y: dy}
-														tp.Transform(m, func() { tp.Text(ps.layout, wx, wy, leadTint) })
-													} else {
-														tp.Text(ps.layout, wx, wy, leadTint)
+													appendSprite(cell, wx, wy, scale, wordWaveX, effFeather, glow)
+												} else {
+													glow := float32(0)
+													if !rm && isPast && darkSurface && focusClamped > 0.01 {
+														glow = 0.42 * focusClamped
 													}
+													appendSprite(cell, wx, wy, 1, cell.contentW+10, 1, glow)
 												}
 											}
 											y += row.h
 										}
-									} else if cache.leadPlain != nil {
-										lx := baseX + alignRowX(line, availW, cache.leadPlain.Width, px)
-										tp.Text(cache.leadPlain, lx, y, leadTint)
+										if isActive {
+											flushSprites(actCol, inactCol)
+										} else {
+											flushSprites(leadTint, leadTint)
+										}
+									} else if cache.leadPlain != nil && atlas.leadPlain.sw > 0 {
+										lx := r.X + alignRowX(line, availW, cache.leadPlain.Width, px)
+										plainGlow := float32(0)
+										if synced && darkSurface && !rm && focusClamped > 0.01 {
+											plainGlow = 0.45 * focusClamped
+										}
+										appendSprite(atlas.leadPlain, lx, y, 1, atlas.leadPlain.contentW+10, 1, plainGlow)
+										flushSprites(leadTint, leadTint)
 										y += cache.leadH
 									}
 
 									if cache.bgH > 0 {
 										y += 4
-										if len(cache.bgRows) > 0 {
-											for _, row := range cache.bgRows {
-												rx := baseX + alignRowX(line, availW, row.width, px)
-												for _, ps := range row.items {
+										if len(cache.bgRows) > 0 && len(atlas.bgCells) == len(cache.bgRows) {
+											bgActCol := p.Theme().Resolve(pPal.bgVocal)
+											bgInactCol := p.Theme().Resolve(pPal.inactive)
+											for ri, row := range cache.bgRows {
+												rx := r.X + alignRowX(line, availW, row.width, px)
+												bgWaveX := float32(0)
+												bgFeather := float32(0)
+												if isActive {
+													bgWaveX = rowWavefrontX(row, nowMs)
+													bgFeather = min(max(fs*0.45, 6), max(bgWaveX, 0))
+												}
+												for ii, ps := range row.items {
+													cell := atlas.bgCells[ri][ii]
 													if isActive {
-														durMs := max(ps.syl.EndMs-ps.syl.StartMs, 1)
-														prog := float32(min(max((nowMs-float64(ps.syl.StartMs))/float64(durMs), 0.0), 1.0))
-														PaintWipeText(
-															tp,
-															ps.layout,
-															rx+ps.x,
-															y,
-															prog,
-															max(fs*0.45, 6),
-															line.RTL,
-															p.Theme().Resolve(pPal.bgVocal),
-															p.Theme().Resolve(pPal.inactive),
-															0,
-														)
+														bgWordWaveX := bgWaveX - ps.x
+														bgGlow := float32(0)
+														if darkSurface && !rm && bgWordWaveX+bgFeather > 0.5 {
+															bgGlow = 0.38 * focusClamped
+														}
+														appendSprite(cell, rx+ps.x, y, 1, bgWordWaveX, bgFeather, bgGlow)
 													} else {
-														tp.Text(ps.layout, rx+ps.x, y, bgTint)
+														appendSprite(cell, rx+ps.x, y, 1, cell.contentW+10, 1, 0)
 													}
 												}
 												y += row.h
 											}
-										} else if cache.bgPlain != nil {
-											bx := baseX + alignRowX(line, availW, cache.bgPlain.Width, px)
-											tp.Text(cache.bgPlain, bx, y, bgTint)
+											if isActive {
+												flushSprites(bgActCol, bgInactCol)
+											} else {
+												flushSprites(bgTint, bgTint)
+											}
+										} else if cache.bgPlain != nil && atlas.bgPlain.sw > 0 {
+											bx := r.X + alignRowX(line, availW, cache.bgPlain.Width, px)
+											appendSprite(atlas.bgPlain, bx, y, 1, atlas.bgPlain.contentW+10, 1, 0)
+											flushSprites(bgTint, bgTint)
 											y += cache.bgH
 										}
 									}
 
+									if trShown && cache.tlLayout != nil && atlas.tlCell.sw > 0 {
+										y += 3
+										tx := r.X + alignRowX(line, availW, cache.tlLayout.Width, px)
+										appendSprite(atlas.tlCell, tx, y, 1, atlas.tlCell.contentW+10, 1, 0)
+										y += cache.tlH
+									}
+									if trShown && cache.trLayout != nil && atlas.trCell.sw > 0 {
+										y += 3
+										tx := r.X + alignRowX(line, availW, cache.trLayout.Width, px)
+										appendSprite(atlas.trCell, tx, y, 1, atlas.trCell.contentW+10, 1, 0)
+									}
+									flushSprites(trTint, trTint)
+								} else {
+									// Fallback for extreme lines exceeding maxSpriteAtlasDim.
+									y := r.Y + py
+									leadTint := fadedCol
+									bgTint := bgCol
+									trTint := p.Theme().Resolve(pPal.translation)
+									if line.IsWordSynced && len(cache.leadRows) > 0 {
+										actCol := p.Theme().Resolve(pPal.active)
+										inactCol := p.Theme().Resolve(pPal.inactive)
+										for _, row := range cache.leadRows {
+											rowX := r.X + alignRowX(line, availW, row.width, px)
+											waveX := float32(0)
+											effFeather := float32(0)
+											if isActive {
+												waveX = rowWavefrontX(row, nowMs)
+												featherEm := float32(BaseWipeGradientEm)
+												if rowIsMostlyCJK(row) {
+													featherEm = float32(CJKWipeGradientEm)
+												}
+												effFeather = min(fs*featherEm, max(waveX, 0))
+											}
+											for _, ps := range row.items {
+												if isActive {
+													wordWaveX := waveX - ps.x
+													glow := float32(0)
+													if darkSurface && !rm && wordWaveX+effFeather > 0.5 {
+														glow = 0.68 * focusClamped
+													}
+													PaintWipeTextAt(p, ps.layout, rowX+ps.x, y, wordWaveX, effFeather, line.RTL, actCol, inactCol, glow)
+												} else {
+													p.Text(ps.layout, rowX+ps.x, y, leadTint)
+												}
+											}
+											y += row.h
+										}
+									} else if cache.leadPlain != nil {
+										lx := r.X + alignRowX(line, availW, cache.leadPlain.Width, px)
+										p.Text(cache.leadPlain, lx, y, leadTint)
+										y += cache.leadH
+									}
+									if cache.bgH > 0 {
+										y += 4
+										if cache.bgPlain != nil {
+											bx := r.X + alignRowX(line, availW, cache.bgPlain.Width, px)
+											p.Text(cache.bgPlain, bx, y, bgTint)
+											y += cache.bgH
+										}
+									}
 									if trShown && cache.tlLayout != nil {
 										y += 3
-										tx := baseX + alignRowX(line, availW, cache.tlLayout.Width, px)
-										tp.Text(cache.tlLayout, tx, y, trTint)
+										tx := r.X + alignRowX(line, availW, cache.tlLayout.Width, px)
+										p.Text(cache.tlLayout, tx, y, trTint)
 										y += cache.tlH
 									}
 									if trShown && cache.trLayout != nil {
 										y += 3
-										tx := baseX + alignRowX(line, availW, cache.trLayout.Width, px)
-										tp.Text(cache.trLayout, tx, y, trTint)
+										tx := r.X + alignRowX(line, availW, cache.trLayout.Width, px)
+										p.Text(cache.trLayout, tx, y, trTint)
 									}
 								}
-
-								lineScale := float32(1)
-								if synced {
-									lineScale = 0.97 + 0.03*focusV
-								}
-								if synced && lineScale < 0.999 {
-									cx := r.X + originX*r.W
-									cy := r.Y + r.H*0.5
-									m := ui.Matrix{
-										A: lineScale,
-										D: lineScale,
-										X: cx * (1 - lineScale),
-										Y: cy * (1 - lineScale),
-									}
-									p.Transform(m, func() { drawLineText(p, r.X, r.Y) })
-								} else {
-									drawLineText(p, r.X, r.Y)
-								}
-								if line.IsWordSynced && synced && !rm &&
-									((isActive && clock.isPlaying()) || returningRise) {
+								if line.IsWordSynced && synced && !rm && playing && isActive {
 									p.AnimationFrame()
 								}
 							})
@@ -1484,11 +2140,16 @@ func View(opts ViewOptions) ui.Element {
 								return s.Padding(20, px, 6, px)
 							})
 						}
-						ui.Column().Style(
+						footer := ui.Column().Style(
 							s.Width(s.Fill),
 							footerPadAttr,
 							s.Gap(8),
-						).Children(func() {
+							ui.LivePose(makeRowStaggerPose(len(lines), staggerRun, staggerElapsed)),
+						)
+						lineHeightsMu.Lock()
+						footerEl = footer
+						lineHeightsMu.Unlock()
+						footer.Children(func() {
 							if len(src.Songwriters) > 0 {
 								ui.Text("Written by "+strings.Join(src.Songwriters, ", ")).
 									Style(s.FontSize(11.5), s.TextColor(pal.muted))
@@ -1505,13 +2166,17 @@ func View(opts ViewOptions) ui.Element {
 										Style(
 											s.Height(26),
 											s.Padding(0, 10),
-											s.Radius(13),
-											s.Background(pal.pillBg),
-											s.Hover(s.Background(pal.pillHoverBg)),
 											s.Gap(5),
 											s.Align(s.Center),
 											s.Cursor(s.CursorPointer),
 										).
+										Material(squircleglass.Surface{
+											CornerRadius: 13,
+											Fill:         pal.pillBg,
+											HoverFill:    lyricHoverColor(pal.pillHoverBg),
+											Border:       s.Transparent,
+											BottomGlow:   0,
+										}).
 										Label("Toggle Translations").
 										OnClick(func() {
 											showTranslations.Set(!showTranslations.Peek())
@@ -1534,13 +2199,17 @@ func View(opts ViewOptions) ui.Element {
 										Style(
 											s.Height(26),
 											s.Padding(0, 10),
-											s.Radius(13),
-											s.Background(pal.pillBg),
-											s.Hover(s.Background(pal.pillHoverBg)),
 											s.Gap(5),
 											s.Align(s.Center),
 											s.Cursor(s.CursorPointer),
 										).
+										Material(squircleglass.Surface{
+											CornerRadius: 13,
+											Fill:         pal.pillBg,
+											HoverFill:    lyricHoverColor(pal.pillHoverBg),
+											Border:       s.Transparent,
+											BottomGlow:   0,
+										}).
 										Label("Switch Lyrics Source").
 										OnClick(opts.OnSwitchSource).
 										Children(func() {
@@ -1553,8 +2222,8 @@ func View(opts ViewOptions) ui.Element {
 							})
 						})
 					})
-			}
-		})
+				}
+			})
 		})
 	})
 
@@ -1562,7 +2231,7 @@ func View(opts ViewOptions) ui.Element {
 }
 
 var lyricLineTransition = &ui.Transition{
-	Animation: ui.Animation{Spring: ui.SpringOptions{Duration: 340 * time.Millisecond, Bounce: 0.0}},
+	Animation: ui.Animation{Spring: ui.SpringOptions{Duration: 700 * time.Millisecond, Bounce: 0.30}},
 	Pose:      true,
 	Colors:    true,
 }
@@ -1582,7 +2251,7 @@ func (t *focusTween) at(target float32, d time.Duration, now time.Time, jump boo
 		t.from, t.to, t.start = t.v, target, now
 	}
 	k := min(max(float32(now.Sub(t.start))/float32(d), 0), 1)
-	t.v = t.from + (t.to-t.from)*ui.EaseOut(k)
+	t.v = t.from + (t.to-t.from)*float32(LyricEase(float64(k)))
 	if k >= 1 {
 		t.v, t.from = t.to, t.to
 	}
@@ -1682,8 +2351,20 @@ func syncLineTiersSlice(sigs []*ui.Signal[uint8], synced bool, prev, next active
 }
 
 func nextBoundaryDelay(lines []Line, nowMs float64, wordSynced bool) time.Duration {
+	cur := -1
+	for i, ln := range lines {
+		if nowMs >= float64(ln.StartMs) {
+			cur = i
+		} else {
+			break
+		}
+	}
 	lookAhead := 0.0
-	if len(lines) > 1 {
+	if cur >= 0 && cur+1 < len(lines) {
+		_, curEnd := lineTimeBounds(lines[cur])
+		gap := float64(max(lines[cur+1].StartMs-curEnd, 0)) / 1000.0
+		lookAhead = LineChangeLookAheadMs(gap, wordSynced)
+	} else if cur < 0 && len(lines) > 1 {
 		gap := float64(max(lines[1].StartMs-lines[0].EndMs, 0)) / 1000.0
 		lookAhead = LineChangeLookAheadMs(gap, wordSynced)
 	}
@@ -1694,12 +2375,18 @@ func nextBoundaryDelay(lines []Line, nowMs float64, wordSynced bool) time.Durati
 			nextMs = delta
 		}
 	}
+	scrollLead := ScrollLeadMs(lines, nowMs)
 	for _, ln := range lines {
 		consider(float64(ln.StartMs) - lookAhead)
+		consider(float64(ln.StartMs) - scrollLead)
 		startMs, endMs := lineTimeBounds(ln)
 		consider(float64(startMs))
 		consider(float64(endMs))
+		consider(float64(endMs) - scrollLead)
 	}
+	forEachMainScrollTrigger(lines, func(_ int, trigMs float64) {
+		consider(trigMs)
+	})
 	if nextMs < 0 {
 		return 250 * time.Millisecond
 	}

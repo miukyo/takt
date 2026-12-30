@@ -130,38 +130,11 @@ func (c *DiskCache) Put(key string, data []byte) error {
 		return io.ErrShortWrite
 	}
 	c.writeMu.RLock()
-	if err := os.MkdirAll(c.dir, 0o755); err != nil {
-		c.writeMu.RUnlock()
-		return err
-	}
-	tmp, err := os.CreateTemp(c.dir, ".tmp-*")
-	if err != nil {
-		c.writeMu.RUnlock()
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(payload); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		c.writeMu.RUnlock()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		c.writeMu.RUnlock()
-		return err
-	}
-	dst := c.KeyPath(key)
-	if err := os.Rename(tmpName, dst); err != nil {
-		// Windows rejects Rename over an existing file in some cases.
-		_ = os.Remove(dst)
-		if err2 := os.Rename(tmpName, dst); err2 != nil {
-			_ = os.Remove(tmpName)
-			c.writeMu.RUnlock()
-			return err2
-		}
-	}
+	err := WriteAtomic(c.KeyPath(key), payload, 0o755, 0o644)
 	c.writeMu.RUnlock()
+	if err != nil {
+		return err
+	}
 	if c.writes.Add(1)%pruneIntervalWrites == 0 {
 		c.schedulePrune()
 	}
@@ -367,8 +340,7 @@ func (c *DiskCache) compressLegacyFile(path string, modTime time.Time) (int64, b
 		return 0, false
 	}
 	_ = os.Chtimes(tmpName, modTime, modTime)
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
+	if err := ReplaceFile(tmpName, path); err != nil {
 		return 0, false
 	}
 	return int64(len(encoded)), true

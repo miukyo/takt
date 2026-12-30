@@ -2,12 +2,17 @@ package squircleglass
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/shader"
 )
+
+// DisableHover suppresses hover visuals across Glass and Surface materials.
+// Enabled by default on Android where touch interaction should not trigger hover states.
+var DisableHover = runtime.GOOS == "android"
 
 // Surface is a fast, non-backdrop squircle ui.Material for inputs, tabs, buttons,
 // cards, banners, and chips. It shares the same continuous squircle SDF, bottom
@@ -28,6 +33,10 @@ type Surface struct {
 	GlowColor  style.Color
 	// Shadow draws a subtle elevation shadow underneath the surface.
 	Shadow bool
+	// StripeFrac optionally fills the leading fraction (0..1) of the squircle
+	// with StripeFill using an anti-aliased vertical split in the same GPU pass.
+	StripeFrac float32
+	StripeFill style.Color
 	// Focused reports whether the control is focused; always read with .Peek().
 	Focused func() bool
 }
@@ -44,6 +53,8 @@ var GlowColor vec4
 var GlowStrength float
 var GlowDepth float
 var BorderWidth float
+var StripeFrac float
+var StripeColor vec4
 
 func squircleSDF(pos vec2, sz vec2, r float, expn float) float {
 	half := sz * 0.5
@@ -52,6 +63,9 @@ func squircleSDF(pos vec2, sz vec2, r float, expn float) float {
 	t := clamp(cr/max(minHalf, 1.0), 0.0, 1.0)
 	ss := t * t * (3.0 - 2.0*t)
 	e := expn + (2.2-expn)*ss*ss
+	if r > minHalf {
+		e = 2.0
+	}
 	p := abs(pos - half) - (half - vec2(cr))
 	if cr > 0.5 && p.x > 0.0 && p.y > 0.0 {
 		nx := max(p.x/cr, 0.0001)
@@ -81,6 +95,15 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	// Start with straight fill color and alpha.
 	rgb := FillColor.rgb
 	alpha := FillColor.a
+
+	if StripeFrac > 0.001 && StripeColor.a > 0.001 {
+		sx := sz.x * StripeFrac
+		sMask := 1.0 - smoothstep(sx-px*0.5, sx+px*0.5, pos.x)
+		if sMask > 0.001 {
+			rgb = mix(rgb, StripeColor.rgb, sMask)
+			alpha = mix(alpha, StripeColor.a, sMask)
+		}
+	}
 
 	// Slight luminous glow inner shadow along the bottom contour.
 	if GlowStrength > 0.001 {
@@ -129,6 +152,8 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	suGlowStrength = surfaceShader.Uniform("GlowStrength")
 	suGlowDepth    = surfaceShader.Uniform("GlowDepth")
 	suBorderWidth  = surfaceShader.Uniform("BorderWidth")
+	suStripeFrac   = surfaceShader.Uniform("StripeFrac")
+	suStripeColor  = surfaceShader.Uniform("StripeColor")
 
 	surfaceValuesPool = sync.Pool{
 		New: func() any { return surfaceShader.NewValues() },
@@ -160,7 +185,6 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 	if r <= 0 {
 		r = 16
 	}
-	r = min(r, min(box.W, box.H)*0.5)
 
 	expn := s.Exponent
 	if expn < 2 {
@@ -168,8 +192,9 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 	}
 
 	focused := s.Focused != nil && s.Focused()
-	hovered := s.HoverFill.A > 0 && p.Hovered()
-	pressed := s.PressedFill.A > 0 && p.Pressed()
+	disabled := p.Disabled()
+	hovered := !DisableHover && !disabled && s.HoverFill.A > 0 && p.Hovered()
+	pressed := !disabled && s.PressedFill.A > 0 && p.Pressed()
 
 	fill := s.Fill
 	if pressed && s.PressedFill.A > 0 {
@@ -216,7 +241,13 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 		outerRim = style.Transparent
 	}
 
-	if fill.A == 0 && border.A == 0 && s.BottomGlow <= 0 {
+	stripeFrac := min(max(s.StripeFrac, 0), 1)
+	stripeColor := style.Transparent
+	if stripeFrac > 0 && s.StripeFill.A > 0 {
+		stripeColor = t.Resolve(s.StripeFill)
+	}
+
+	if fill.A == 0 && stripeColor.A == 0 && border.A == 0 && s.BottomGlow <= 0 {
 		return
 	}
 
@@ -241,7 +272,9 @@ func (s Surface) PaintMaterial(p *ui.Painter, box ui.Rect, radii [4]float32) {
 		Color(suGlowColor, glowColor).
 		Float(suGlowStrength, glowStrength).
 		Float(suGlowDepth, glowDepth).
-		Float(suBorderWidth, bw)
+		Float(suBorderWidth, bw).
+		Float(suStripeFrac, stripeFrac).
+		Color(suStripeColor, stripeColor)
 
 	surfaceShader.Draw(p, box, shader.Options{
 		Radius: 0,

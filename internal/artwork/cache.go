@@ -26,7 +26,7 @@ const (
 	defaultMaxEntries   = 36
 	defaultDiskMaxBytes = 96 << 20
 	defaultDiskTTL      = 14 * 24 * time.Hour
-	defaultMaxSide      = 400
+	defaultMaxSide      = 1080
 	maxImageBytes       = 8 * 1024 * 1024
 	maxConcurrent       = 6
 )

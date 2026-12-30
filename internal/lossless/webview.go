@@ -3,6 +3,7 @@ package lossless
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,7 @@ const challengePreload = `(function() {
   function decorate() {
     if (document.getElementById("takt-heading")) return;
     var style = document.createElement("style");
-    style.textContent = "html,body{height:100%;margin:0;background:#fff} body{padding:14px 16px;box-sizing:border-box;font-family:system-ui,-apple-system,'Segoe UI',sans-serif} #takt-heading{font-size:13px;font-weight:600;line-height:1.4;color:#111827;margin:0 0 10px} @media (prefers-color-scheme: dark){html,body{background:#141416} #takt-heading{color:#f3f4f6}}";
+    style.textContent = "html,body{height:100%;margin:0;background:#fff} body{padding:14px 16px;box-sizing:border-box;font-family:system-ui,-apple-system,'Segoe UI',sans-serif} #takt-heading{font-size:13px;font-weight:600;line-height:1.4;color:#111827;margin:0 0 10px} @media (prefers-color-scheme: dark){html,body{background:#060608} #takt-heading{color:#f3f4f6}}";
     (document.head || document.documentElement).appendChild(style);
     var heading = document.createElement("div");
     heading.id = "takt-heading";
@@ -125,6 +126,9 @@ func openChallenge(
 ) func() {
 	ctx, cancelCtx := context.WithTimeout(context.Background(), timeout)
 	sess := mygo.NewEphemeralSession()
+	if runtime.GOOS == "android" {
+		sess = mygo.DefaultSession()
+	}
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Verify lossless playback",
 		URL:             challengeURL,
@@ -135,7 +139,7 @@ func openChallenge(
 		Hidden:          hidden,
 		SkipTaskbar:     hidden,
 		Parent:          parent,
-		BackgroundColor: "light-dark(#ffffff, #141416)",
+		BackgroundColor: "light-dark(#ffffff, #060608)",
 		Page: mygo.PageOptions{
 			Session:       sess,
 			DevTools:      mygo.DevToolsDisabled,

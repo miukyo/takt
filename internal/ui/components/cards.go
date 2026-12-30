@@ -88,7 +88,15 @@ func MoodTile(st *state.Store, item domain.ShelfItem) ui.Element {
 		Label(item.Title).
 		OnClick(func() { st.OpenShelfItem(item) }).
 		Children(func() {
-			ui.Box().Style(s.Width(4), s.Height(24), s.Radius(2), s.Background(accent), s.NoShrink(true))
+			ui.Box().
+				Style(s.Width(4), s.Height(24), s.NoShrink(true)).
+				Material(squircleglass.Surface{
+					CornerRadius: 2,
+					Fill:         accent,
+					Border:       s.Transparent,
+					BottomGlow:   0,
+				}).
+				PassThrough(true)
 			ui.Text(item.Title).Style(theme.CardTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 		})
 }
@@ -96,18 +104,37 @@ func MoodTile(st *state.Store, item domain.ShelfItem) ui.Element {
 // HorizontalShelf renders a titled section as a mood tile wrap grid, track list, or horizontal card shelf.
 // Songs and episodes always render as vertical track lists, including mixed sections and large sets.
 func HorizontalShelf(st *state.Store, sec domain.Section) ui.Element {
-	allLinks := len(sec.Items) > 0
-	var trackItems []domain.ShelfItem
-	var otherItems []domain.ShelfItem
-	for _, it := range sec.Items {
-		if it.Kind != domain.KindBrowseLink {
-			allLinks = false
-		}
-		if it.Kind == domain.KindSong || it.Kind == domain.KindEpisode {
-			trackItems = append(trackItems, it)
+	return renderShelf(st, sec, false)
+}
+
+// WrapShelf renders a titled section as a mood tile wrap grid, track list, or flex-wrap card grid.
+// Songs and episodes always render as vertical track lists, including mixed sections and large sets.
+func WrapShelf(st *state.Store, sec domain.Section) ui.Element {
+	return renderShelf(st, sec, true)
+}
+
+func renderShelf(st *state.Store, sec domain.Section, wrap bool) ui.Element {
+	allLinks, trackItems, otherItems := ClassifySectionItems(sec.Items)
+	renderCards := func(items []domain.ShelfItem) {
+		var row ui.Element
+		if wrap {
+			row = ui.Row().Style(
+				s.Wrap(true),
+				s.Align(s.Start),
+				s.Gap(10),
+				s.Padding(6, theme.ContentInsetX, 12, theme.ContentInsetX),
+				s.Width(s.Fill),
+			)
 		} else {
-			otherItems = append(otherItems, it)
+			row = theme.ApplyScrollbars(ui.Row().
+				Style(s.Overflow(s.ScrollX), s.Align(s.Start), s.Gap(10), s.Padding(6, theme.ContentInsetX, 12, theme.ContentInsetX), s.Width(s.Fill)).
+				ScrollbarInsets(s.Pad(0, theme.ContentInsetX)))
 		}
+		row.Children(func() {
+			ui.For(items, func(it domain.ShelfItem) string { return string(it.Kind) + "|" + it.ID + "|" + it.Title }, func(it domain.ShelfItem) {
+				ShelfCard(st, it)
+			})
+		})
 	}
 
 	return ui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
@@ -162,48 +189,18 @@ func HorizontalShelf(st *state.Store, sec domain.Section) ui.Element {
 			renderTrackList(st, trackItems)
 		case len(trackItems) > 0 && len(otherItems) > 0:
 			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
-				ui.Row().
-					Style(s.Overflow(s.ScrollX), s.Gap(10), s.Padding(6, theme.ContentInsetX, 12, theme.ContentInsetX), s.Width(s.Fill)).
-					ScrollbarInsets(s.Pad(0, theme.ContentInsetX)).
-					Children(func() {
-						ui.For(otherItems, func(it domain.ShelfItem) string { return string(it.Kind) + "|" + it.ID + "|" + it.Title }, func(it domain.ShelfItem) {
-							ShelfCard(st, it)
-						})
-					})
+				renderCards(otherItems)
 				renderTrackList(st, trackItems)
 			})
 		default:
-			ui.Row().
-				Style(s.Overflow(s.ScrollX), s.Gap(10), s.Padding(6, theme.ContentInsetX, 12, theme.ContentInsetX), s.Width(s.Fill)).
-				ScrollbarInsets(s.Pad(0, theme.ContentInsetX)).
-				Children(func() {
-					ui.For(sec.Items, func(it domain.ShelfItem) string { return string(it.Kind) + "|" + it.ID + "|" + it.Title }, func(it domain.ShelfItem) {
-						ShelfCard(st, it)
-					})
-				})
+			renderCards(sec.Items)
 		}
 	})
 }
 
 func renderTrackList(st *state.Store, items []domain.ShelfItem) {
 	ui.Column().Style(s.Gap(2), s.Margin(0, theme.ContentInsetX)).Children(func() {
-		tracks := make([]domain.Track, 0, len(items))
-		for _, it := range items {
-			if it.Track != nil {
-				tracks = append(tracks, *it.Track)
-			} else {
-				tracks = append(tracks, domain.Track{
-					ID:          it.ID,
-					Title:       it.Title,
-					Artists:     it.Artists,
-					Album:       it.Album,
-					Thumbnail:   it.Thumbnail,
-					DurationSec: it.DurationSec,
-					Explicit:    it.Explicit,
-					IsEpisode:   it.Kind == domain.KindEpisode,
-				})
-			}
-		}
+		tracks := ShelfItemsToTracks(items)
 		for i, tr := range tracks {
 			idx := i
 			TrackRow(st, tr, TrackRowOptions{
@@ -222,20 +219,7 @@ func renderTrackList(st *state.Store, items []domain.ShelfItem) {
 func ShelfMenuEntries(st *state.Store, item domain.ShelfItem, c *ui.Context) []MenuEntry {
 	switch item.Kind {
 	case domain.KindSong, domain.KindEpisode:
-		tr := domain.Track{
-			ID:          item.ID,
-			Title:       item.Title,
-			Artists:     item.Artists,
-			Album:       item.Album,
-			Thumbnail:   item.Thumbnail,
-			DurationSec: item.DurationSec,
-			Explicit:    item.Explicit,
-			IsEpisode:   item.Kind == domain.KindEpisode,
-		}
-		if item.Track != nil {
-			tr = *item.Track
-		}
-		return TrackMenuEntries(st, tr, c, false)
+		return TrackMenuEntries(st, item.ToTrack(), c, false)
 	case domain.KindAlbum:
 		inLib := st.IsAlbumInLibraryPeek(item.ID, item.PlaylistID)
 		label := "Add to Library"

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
+
 	"takt/internal/auth"
 	"takt/internal/domain"
 	"takt/internal/ytmusic"
@@ -53,137 +55,22 @@ func accountMenuJSON(name, email string) string {
 	}`, name, email)
 }
 
-func TestImportBrowserCookiesStoresSourceProfile(t *testing.T) {
-	sessionPath := filepath.Join(t.TempDir(), "session.enc")
-	authStore := auth.NewStore(sessionPath, &testSecretBackend{})
-	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
-	st.SetPoster(func(fn func()) { fn() }, nil)
-	st.SetAuthStore(authStore)
-
-	profile := domain.BrowserProfile{
-		ID:      `C:\Users\me\AppData\Roaming\Mozilla\Firefox\Profiles\default\cookies.sqlite`,
-		Browser: "firefox",
-		Profile: "default",
-		Label:   "Firefox · default",
-	}
-	st.SetBrowserReaders(
-		func(context.Context) []domain.BrowserProfile { return []domain.BrowserProfile{profile} },
-		func(context.Context, string) (string, string, error) {
-			return "SAPISID=test-sap; SID=test-sid", profile.Label, nil
-		},
-	)
-
-	st.ImportBrowserCookies(profile)
-	deadline := time.Now().Add(2 * time.Second)
-	for !st.IsSignedInPeek() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !st.IsSignedInPeek() {
-		t.Fatalf("expected signed-in state, err=%q", st.AuthErr.Peek())
-	}
-
-	saved, ok, err := authStore.Load()
-	if err != nil || !ok {
-		t.Fatalf("authStore.Load() ok=%v err=%v", ok, err)
-	}
-	if saved.SourceProfileID != profile.ID || saved.SourceBrowser != "firefox" || saved.Source != profile.Label {
-		t.Fatalf("saved source = profileID:%q browser:%q label:%q", saved.SourceProfileID, saved.SourceBrowser, saved.Source)
-	}
-}
-
-func TestRotateStoredCookieUpdatesPersistedSession(t *testing.T) {
-	var rotateCalls atomic.Int32
-	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host != "accounts.youtube.com" || r.URL.Path != "/RotateCookies" {
-			t.Errorf("unexpected rotation URL %s", r.URL.String())
-		}
-		if r.Method != http.MethodPost {
-			t.Errorf("rotation method = %s, want POST", r.Method)
-		}
-		if r.Header.Get("Origin") != auth.RotationOrigin || r.Header.Get("Referer") != auth.RotationOrigin {
-			t.Errorf("rotation origin/referer = %q/%q", r.Header.Get("Origin"), r.Header.Get("Referer"))
-		}
-		rotateCalls.Add(1)
-		headers := make(http.Header)
-		headers.Add("Set-Cookie", "__Secure-1PSIDTS=new-1; Domain=.youtube.com; Path=/; Max-Age=600")
-		headers.Add("Set-Cookie", "__Secure-3PSIDTS=new-3; Domain=.youtube.com; Path=/; Max-Age=600")
-		return fakeJSONResponse(http.StatusOK, `)]}'[["identity.hfcr",600],["di",9]]`, headers), nil
-	})}
-
-	yt := ytmusic.NewClientWithHTTP(hc)
-	defer yt.Close()
-	sessionPath := filepath.Join(t.TempDir(), "session.enc")
-	authStore := auth.NewStore(sessionPath, &testSecretBackend{})
-	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
-	st.SetPoster(func(fn func()) { fn() }, nil)
-	st.SetAuthStore(authStore)
-	fixedNow := time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC)
-	st.cookieRotator = auth.NewCookieRotator(auth.CookieRotatorOptions{
-		HTTPClient: hc,
-		Now:        func() time.Time { return fixedNow },
-	})
-
-	old := auth.SessionData{
-		CookieHeader:       "PREF=tz=UTC; SAPISID=sap-1; SID=sid-1; __Secure-1PSID=psid-1; __Secure-1PSIDTS=old-1; __Secure-3PSIDTS=old-3",
-		DataSyncID:         "sync-1",
-		DelegatedSessionID: "page-1",
-		AuthUser:           "0",
-		Source:             "Firefox · default",
-		SourceProfileID:    "profile-1",
-		SourceBrowser:      "firefox",
-		Account:            domain.AccountInfo{Name: "Alex", Email: "alex@example.com", Source: "Firefox · default"},
-	}
-	if err := authStore.Save(old); err != nil {
-		t.Fatalf("save initial session: %v", err)
-	}
-
-	result, err := st.rotateStoredCookie(context.Background(), st.authGen.Load(), false)
-	if err != nil {
-		t.Fatalf("rotateStoredCookie() error: %v", err)
-	}
-	if rotateCalls.Load() != 1 || len(result.Changed) != 2 {
-		t.Fatalf("rotation calls=%d changed=%v", rotateCalls.Load(), result.Changed)
-	}
-	saved, ok, err := authStore.Load()
-	if err != nil || !ok {
-		t.Fatalf("authStore.Load() ok=%v err=%v", ok, err)
-	}
-	wantHeader := "PREF=tz=UTC; SAPISID=sap-1; SID=sid-1; __Secure-1PSID=psid-1; __Secure-1PSIDTS=new-1; __Secure-3PSIDTS=new-3"
-	if saved.CookieHeader != wantHeader {
-		t.Fatalf("saved cookie header = %q, want %q", saved.CookieHeader, wantHeader)
-	}
-	if saved.DataSyncID != old.DataSyncID || saved.DelegatedSessionID != old.DelegatedSessionID || saved.AuthUser != old.AuthUser {
-		t.Fatalf("routing IDs changed: %+v", saved)
-	}
-	if saved.SourceProfileID != old.SourceProfileID || saved.SourceBrowser != old.SourceBrowser || saved.Source != old.Source {
-		t.Fatalf("source metadata changed: %+v", saved)
-	}
-	if !yt.IsAuthenticated() {
-		t.Fatal("expected live client session to be activated after rotation")
-	}
-
-	second, err := st.rotateStoredCookie(context.Background(), st.authGen.Load(), false)
-	if err != nil {
-		t.Fatalf("second rotateStoredCookie() error: %v", err)
-	}
-	if !second.Throttled || rotateCalls.Load() != 1 {
-		t.Fatalf("second rotation = %+v calls=%d, want throttled", second, rotateCalls.Load())
-	}
-}
-
-func TestVerifySessionWithRecoveryRotatesBeforeVerifying(t *testing.T) {
-	var rotateCalls, menuCalls atomic.Int32
+func TestVerifySessionWithRecoveryRefreshesViaShellScopeWithoutRotateCookies(t *testing.T) {
+	var rotateCalls, scopeCalls, menuCalls atomic.Int32
 	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.URL.Host == "accounts.youtube.com":
 			rotateCalls.Add(1)
-			headers := make(http.Header)
-			headers.Add("Set-Cookie", "__Secure-1PSIDTS=rotated-ts; Domain=.youtube.com; Path=/; Max-Age=600")
-			return fakeJSONResponse(http.StatusOK, `)]}'[["identity.hfcr",600]]`, headers), nil
+			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com":
+			scopeCalls.Add(1)
+			headers := http.Header{"Content-Type": {"text/html"}}
+			headers.Add("Set-Cookie", "__Secure-1PSIDTS=shell-ts; Domain=.youtube.com; Path=/; Max-Age=600")
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":true,"DATASYNC_ID":"acct||shell-sync","SESSION_INDEX":"1","INNERTUBE_CLIENT_VERSION":"1.20261203.00.00"});</script>`, headers), nil
 		case strings.Contains(r.URL.Path, "account/account_menu"):
 			menuCalls.Add(1)
-			if strings.Contains(r.Header.Get("Cookie"), "__Secure-1PSIDTS=rotated-ts") {
-				return fakeJSONResponse(http.StatusOK, accountMenuJSON("Rotated Listener", "rotated@example.com"), nil), nil
+			if strings.Contains(r.Header.Get("Cookie"), "__Secure-1PSIDTS=shell-ts") {
+				return fakeJSONResponse(http.StatusOK, accountMenuJSON("Shell Listener", "shell@example.com"), nil), nil
 			}
 			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
 		default:
@@ -198,10 +85,6 @@ func TestVerifySessionWithRecoveryRotatesBeforeVerifying(t *testing.T) {
 	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
 	st.SetPoster(func(fn func()) { fn() }, nil)
 	st.SetAuthStore(authStore)
-	st.cookieRotator = auth.NewCookieRotator(auth.CookieRotatorOptions{
-		HTTPClient: hc,
-		Now:        func() time.Time { return time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC) },
-	})
 
 	old := auth.SessionData{
 		CookieHeader: "SAPISID=sap-1; SID=sid-1; __Secure-1PSID=psid-1; __Secure-1PSIDTS=stale-ts",
@@ -219,18 +102,130 @@ func TestVerifySessionWithRecoveryRotatesBeforeVerifying(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verifySessionWithRecovery() error: %v", err)
 	}
-	if rotateCalls.Load() != 1 || menuCalls.Load() != 1 {
-		t.Fatalf("rotateCalls=%d menuCalls=%d, want 1/1", rotateCalls.Load(), menuCalls.Load())
+	if rotateCalls.Load() != 0 {
+		t.Fatalf("RotateCookies must never be called during session refresh, got %d calls", rotateCalls.Load())
 	}
-	if info.Account.Name != "Rotated Listener" || !strings.Contains(final.CookieHeader, "__Secure-1PSIDTS=rotated-ts") {
+	if scopeCalls.Load() != 1 || menuCalls.Load() != 1 {
+		t.Fatalf("scopeCalls=%d menuCalls=%d, want 1/1", scopeCalls.Load(), menuCalls.Load())
+	}
+	if info.Account.Name != "Shell Listener" || info.DataSyncID != "shell-sync" || !strings.Contains(final.CookieHeader, "__Secure-1PSIDTS=shell-ts") {
 		t.Fatalf("recovered final=%+v info=%+v", final, info)
 	}
 	saved, ok, err := authStore.Load()
 	if err != nil || !ok {
 		t.Fatalf("authStore.Load() ok=%v err=%v", ok, err)
 	}
-	if !strings.Contains(saved.CookieHeader, "__Secure-1PSIDTS=rotated-ts") {
-		t.Fatalf("saved rotated cookie header = %q", saved.CookieHeader)
+	if !strings.Contains(saved.CookieHeader, "__Secure-1PSIDTS=shell-ts") || saved.DataSyncID != "shell-sync" {
+		t.Fatalf("saved refreshed session = %+v", saved)
+	}
+}
+
+func TestVerifySessionWithRecoveryUsesSilentWebViewFallback(t *testing.T) {
+	freshCookie := "SAPISID=sap-wv; SID=sid-wv; __Secure-1PSIDTS=wv-ts"
+	var wvCalls atomic.Int32
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com":
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":false});</script>`, http.Header{"Content-Type": {"text/html"}}), nil
+		case strings.Contains(r.URL.Path, "account/account_menu"):
+			if strings.Contains(r.Header.Get("Cookie"), "__Secure-1PSIDTS=wv-ts") {
+				return fakeJSONResponse(http.StatusOK, accountMenuJSON("WebView Refreshed", "wv@example.com"), nil), nil
+			}
+			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
+		default:
+			return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
+		}
+	})}
+
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+	authStore := auth.NewStore(filepath.Join(t.TempDir(), "session.enc"), &testSecretBackend{})
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+	st.SetWebViewRefreshFunc(func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error) {
+		wvCalls.Add(1)
+		return auth.WebViewLoginResult{
+			CookieHeader:       freshCookie,
+			DataSyncID:         "acct||wv-sync",
+			DelegatedSessionID: "wv-page",
+			AuthUser:           "0",
+			ClientVersion:      "1.20261204.00.00",
+		}, nil
+	})
+
+	old := auth.SessionData{
+		CookieHeader: "SAPISID=sap-old; SID=sid-old; __Secure-1PSIDTS=old-ts",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Old", Source: "WebView"},
+	}
+	if err := authStore.Save(old); err != nil {
+		t.Fatalf("authStore.Save() error: %v", err)
+	}
+	if err := yt.SetAuthSession(old.CookieHeader, "", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession: %v", err)
+	}
+
+	final, info, err := st.verifySessionWithRecovery(context.Background(), st.authGen.Load(), false)
+	if err != nil {
+		t.Fatalf("verifySessionWithRecovery() error: %v", err)
+	}
+	if wvCalls.Load() != 1 {
+		t.Fatalf("expected 1 silent WebView refresh call, got %d", wvCalls.Load())
+	}
+	if final.CookieHeader != freshCookie || final.DataSyncID != "wv-page" || info.Account.Name != "WebView Refreshed" {
+		t.Fatalf("unexpected WebView recovery: final=%+v info=%+v", final, info)
+	}
+	saved, ok, err := authStore.Load()
+	if err != nil || !ok || saved.CookieHeader != freshCookie || saved.DataSyncID != "wv-page" {
+		t.Fatalf("saved session = %+v ok=%v err=%v", saved, ok, err)
+	}
+}
+
+func TestApplyVerifiedAccountPreservesRoutingIDs(t *testing.T) {
+	authStore := auth.NewStore(filepath.Join(t.TempDir(), "session.enc"), &testSecretBackend{})
+	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+
+	initial := auth.SessionData{
+		CookieHeader:       "SAPISID=sap-1; SID=sid-1",
+		DataSyncID:         "keep-sync",
+		DelegatedSessionID: "keep-page",
+		AuthUser:           "1",
+		Source:             "WebView",
+		Account:            domain.AccountInfo{Name: "Old", Source: "WebView"},
+	}
+	if err := authStore.Save(initial); err != nil {
+		t.Fatalf("authStore.Save() error: %v", err)
+	}
+
+	st.applyVerifiedAccount(initial, ytmusic.AuthSessionInfo{
+		Account: domain.AccountInfo{Name: "New Name", Email: "new@example.com"},
+	})
+	saved, ok, err := authStore.Load()
+	if err != nil || !ok {
+		t.Fatalf("authStore.Load() ok=%v err=%v", ok, err)
+	}
+	if saved.DataSyncID != "keep-sync" || saved.DelegatedSessionID != "keep-page" || saved.AuthUser != "1" {
+		t.Fatalf("applyVerifiedAccount wiped routing IDs: %+v", saved)
+	}
+	if saved.Account.Name != "New Name" {
+		t.Fatalf("expected updated account name, got %+v", saved.Account)
+	}
+}
+
+func TestPostQueuesUntilSetPoster(t *testing.T) {
+	st := NewStore(nil, nil, nil, nil, domain.LibrarySnapshot{})
+	var order []int
+	st.Post(func() { order = append(order, 1) })
+	st.Post(func() { order = append(order, 2) })
+	if len(order) != 0 {
+		t.Fatalf("callbacks ran before SetPoster: %v", order)
+	}
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	if len(order) != 2 || order[0] != 1 || order[1] != 2 {
+		t.Fatalf("queued callbacks not flushed in order: %v", order)
 	}
 }
 
@@ -251,8 +246,8 @@ func TestSaveVerifiedAccountOnlyReactivatesChangedSession(t *testing.T) {
 		DataSyncID:         "sync-1",
 		DelegatedSessionID: "page-1",
 		AuthUser:           "0",
-		Source:             "Brave · Personal",
-		Account:            domain.AccountInfo{Name: "Old", Source: "Brave · Personal"},
+		Source:             "WebView",
+		Account:            domain.AccountInfo{Name: "Old", Source: "WebView"},
 	}
 	if err := authStore.Save(session); err != nil {
 		t.Fatalf("authStore.Save() error: %v", err)
@@ -263,9 +258,9 @@ func TestSaveVerifiedAccountOnlyReactivatesChangedSession(t *testing.T) {
 	initialGeneration := yt.SessionGeneration()
 
 	refreshed := session
-	refreshed.Account = domain.AccountInfo{Name: "New", Source: "Brave · Personal"}
-	refreshed.Source = "Brave · Personal"
-	if err := st.saveVerifiedAccount(authStore, refreshed); err != nil {
+	refreshed.Account = domain.AccountInfo{Name: "New", Source: "WebView"}
+	refreshed.Source = "WebView"
+	if _, _, err := st.saveVerifiedAccount(authStore, refreshed); err != nil {
 		t.Fatalf("saveVerifiedAccount() error: %v", err)
 	}
 	if got := yt.SessionGeneration(); got != initialGeneration {
@@ -280,7 +275,7 @@ func TestSaveVerifiedAccountOnlyReactivatesChangedSession(t *testing.T) {
 	}
 
 	refreshed.DataSyncID = "sync-2"
-	if err := st.saveVerifiedAccount(authStore, refreshed); err != nil {
+	if _, _, err := st.saveVerifiedAccount(authStore, refreshed); err != nil {
 		t.Fatalf("saveVerifiedAccount(changed) error: %v", err)
 	}
 	if got := yt.SessionGeneration(); got <= initialGeneration {
@@ -288,12 +283,8 @@ func TestSaveVerifiedAccountOnlyReactivatesChangedSession(t *testing.T) {
 	}
 }
 
-func TestVerifySessionWithRecoveryReextractsBrowserCookies(t *testing.T) {
-	const browserID = `C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Network\Cookies`
-	freshHeader := "SAPISID=sap-fresh; SID=sid-fresh; __Secure-1PSID=psid-fresh; __Secure-1PSIDTS=fresh-ts"
-	oldHeader := "SAPISID=sap-old; SID=sid-old; __Secure-1PSID=psid-old; __Secure-1PSIDTS=old-ts"
-
-	var rotateCalls, menuCalls, freshMenuCalls, browserReads atomic.Int32
+func TestRestoreSavedSessionDoesNotWipeOnAuthError(t *testing.T) {
+	var rotateCalls, menuCalls atomic.Int32
 	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.URL.Host == "accounts.youtube.com":
@@ -301,12 +292,9 @@ func TestVerifySessionWithRecoveryReextractsBrowserCookies(t *testing.T) {
 			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
 		case strings.Contains(r.URL.Path, "account/account_menu"):
 			menuCalls.Add(1)
-			cookie := r.Header.Get("Cookie")
-			if strings.Contains(cookie, "SAPISID=sap-fresh") && strings.Contains(cookie, "SID=sid-fresh") {
-				freshMenuCalls.Add(1)
-				return fakeJSONResponse(http.StatusOK, accountMenuJSON("Fresh Listener", "fresh@example.com"), nil), nil
-			}
 			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
+		case r.URL.Host == "music.youtube.com" && (r.URL.Path == "/" || r.URL.Path == ""):
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":false});</script>`, http.Header{"Content-Type": {"text/html"}}), nil
 		default:
 			return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
 		}
@@ -316,71 +304,148 @@ func TestVerifySessionWithRecoveryReextractsBrowserCookies(t *testing.T) {
 	defer yt.Close()
 	sessionPath := filepath.Join(t.TempDir(), "session.enc")
 	authStore := auth.NewStore(sessionPath, &testSecretBackend{})
+	savedSession := auth.SessionData{
+		CookieHeader: "SAPISID=sap-1; SID=sid-1; __Secure-1PSID=psid-1; __Secure-1PSIDTS=ts-1",
+		Source:       "WebView",
+		Account:      domain.AccountInfo{Name: "Listener", Email: "listener@example.com", Source: "WebView"},
+	}
+	if err := authStore.Save(savedSession); err != nil {
+		t.Fatalf("authStore.Save() error: %v", err)
+	}
+
 	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
 	st.SetPoster(func(fn func()) { fn() }, nil)
 	st.SetAuthStore(authStore)
-	st.cookieRotator = auth.NewCookieRotator(auth.CookieRotatorOptions{
-		HTTPClient: hc,
-		Now:        func() time.Time { return time.Date(2026, 7, 27, 12, 0, 0, 0, time.UTC) },
-	})
-	st.SetBrowserReaders(nil, func(_ context.Context, profileID string) (string, string, error) {
-		browserReads.Add(1)
-		if profileID != browserID {
-			return "", "", fmt.Errorf("unexpected profileID %q", profileID)
+
+	st.RestoreSavedSession()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for st.AuthErr.Peek() == "" && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !st.IsSignedInPeek() {
+		t.Fatal("RestoreSavedSession must not sign the user out on startup auth error")
+	}
+	if st.AuthErr.Peek() == "" {
+		t.Fatal("expected non-destructive AuthErr notice after startup auth failure")
+	}
+	if _, ok, err := authStore.Load(); err != nil || !ok {
+		t.Fatalf("expected saved session to remain intact on disk, ok=%v err=%v", ok, err)
+	}
+	if menuCalls.Load() == 0 {
+		t.Fatal("expected AccountMenu verification to run")
+	}
+}
+
+func TestMultiAccountSwitchRemoveAndRestore(t *testing.T) {
+	hc := &http.Client{Transport: stateRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Host == "music.youtube.com":
+			return fakeJSONResponse(http.StatusOK, `<script>ytcfg.set({"LOGGED_IN":false});</script>`, http.Header{"Content-Type": {"text/html"}}), nil
+		case strings.Contains(r.URL.Path, "account/account_menu"):
+			ck := r.Header.Get("Cookie")
+			if strings.Contains(ck, "sap-a") {
+				return fakeJSONResponse(http.StatusOK, accountMenuJSON("Alice", "alice@example.com"), nil), nil
+			}
+			if strings.Contains(ck, "sap-b") {
+				return fakeJSONResponse(http.StatusOK, accountMenuJSON("Bob", "bob@example.com"), nil), nil
+			}
+			return fakeJSONResponse(http.StatusUnauthorized, `{}`, nil), nil
+		default:
+			return fakeJSONResponse(http.StatusNotFound, `{}`, nil), nil
 		}
-		return freshHeader, "Google Chrome · Default", nil
+	})}
+
+	yt := ytmusic.NewClientWithHTTP(hc)
+	defer yt.Close()
+	secrets := &testSecretBackend{}
+	sessionPath := filepath.Join(t.TempDir(), "session.enc")
+	authStore := auth.NewStore(sessionPath, secrets)
+
+	st := NewStore(yt, nil, nil, nil, domain.LibrarySnapshot{})
+	st.SetPoster(func(fn func()) { fn() }, nil)
+	st.SetAuthStore(authStore)
+
+	// Sign in Account A.
+	st.SetWebViewLoginFunc(func(_ *mygo.Window, _ func(string), onDone func(auth.WebViewLoginResult, error)) func() {
+		go onDone(auth.WebViewLoginResult{CookieHeader: "SAPISID=sap-a; SID=sid-a", DataSyncID: "sync-a"}, nil)
+		return func() {}
 	})
-
-	old := auth.SessionData{
-		CookieHeader:    oldHeader,
-		DataSyncID:      "old-sync",
-		Source:          "Google Chrome · Default",
-		SourceProfileID: browserID,
-		SourceBrowser:   "chrome",
-		Account:         domain.AccountInfo{Name: "Old Listener", Email: "old@example.com", Source: "Google Chrome · Default"},
+	st.SignInWithWebView()
+	deadline := time.Now().Add(2 * time.Second)
+	for (st.Account.Peek() == nil || st.Account.Peek().Name != "Alice") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
-	if err := authStore.Save(old); err != nil {
-		t.Fatalf("save initial session: %v", err)
-	}
-	if err := yt.SetAuthSession(oldHeader, old.DataSyncID, "", "0"); err != nil {
-		t.Fatalf("SetAuthSession: %v", err)
+	idA := st.Account.Peek().ID
+	if idA == "" || len(st.Accounts.Peek()) != 1 {
+		t.Fatalf("after Alice login: active=%+v all=%+v", st.Account.Peek(), st.Accounts.Peek())
 	}
 
-	final, info, err := st.verifySessionWithRecovery(context.Background(), st.authGen.Load(), true)
-	if err != nil {
-		t.Fatalf("verifySessionWithRecovery() error: %v", err)
+	// Sign in Account B (Alice must remain in st.Accounts).
+	st.SetWebViewLoginFunc(func(_ *mygo.Window, _ func(string), onDone func(auth.WebViewLoginResult, error)) func() {
+		go onDone(auth.WebViewLoginResult{CookieHeader: "SAPISID=sap-b; SID=sid-b", DataSyncID: "sync-b"}, nil)
+		return func() {}
+	})
+	st.SignInWithWebView()
+	deadline = time.Now().Add(2 * time.Second)
+	for (st.Account.Peek() == nil || st.Account.Peek().Name != "Bob") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
-	if browserReads.Load() != 1 || rotateCalls.Load() != 1 || freshMenuCalls.Load() == 0 {
-		t.Fatalf("browserReads=%d rotateCalls=%d freshMenuCalls=%d", browserReads.Load(), rotateCalls.Load(), freshMenuCalls.Load())
-	}
-	if menuCalls.Load() < 2 {
-		t.Fatalf("menuCalls=%d, want failed old check plus fresh checks", menuCalls.Load())
-	}
-	if final.CookieHeader != freshHeader || final.Source != "Google Chrome · Default" || final.SourceProfileID != browserID {
-		t.Fatalf("final session = %+v", final)
-	}
-	if info.Account.Name != "Fresh Listener" || info.Account.Email != "fresh@example.com" {
-		t.Fatalf("info = %+v", info)
+	idB := st.Account.Peek().ID
+	if idB == "" || idB == idA || len(st.Accounts.Peek()) != 2 {
+		t.Fatalf("after Bob login: active=%+v all=%+v", st.Account.Peek(), st.Accounts.Peek())
 	}
 
-	saved, ok, err := authStore.Load()
-	if err != nil || !ok {
-		t.Fatalf("authStore.Load() ok=%v err=%v", ok, err)
+	// Switch back to Alice.
+	st.SwitchAccount(idA)
+	if got := st.Account.Peek(); got == nil || got.ID != idA || got.Name != "Alice" {
+		t.Fatalf("after SwitchAccount(Alice): active=%+v", got)
 	}
-	if saved.CookieHeader != freshHeader || saved.Account.Name != "Fresh Listener" {
-		t.Fatalf("saved session = %+v", saved)
+
+	// Restore into a fresh Store; both accounts persist and Alice stays active.
+	restoredYT := ytmusic.NewClientWithHTTP(hc)
+	defer restoredYT.Close()
+	restored := NewStore(restoredYT, nil, nil, nil, domain.LibrarySnapshot{})
+	restored.SetPoster(func(fn func()) { fn() }, nil)
+	restored.SetAuthStore(auth.NewStore(sessionPath, secrets))
+	restored.RestoreSavedSession()
+	if got := restored.Account.Peek(); got == nil || got.ID != idA {
+		t.Fatalf("restored active account = %+v, want Alice (%s)", got, idA)
 	}
-	if saved.SourceProfileID != browserID || saved.SourceBrowser != "chrome" {
-		t.Fatalf("source profile metadata lost: %+v", saved)
+	if len(restored.Accounts.Peek()) != 2 {
+		t.Fatalf("restored accounts = %+v, want 2", restored.Accounts.Peek())
 	}
-	if !yt.IsAuthenticated() {
-		t.Fatal("expected live client session to be activated with fresh cookies")
+
+	// Hidden WebView refresh returning Bob while Alice is active must NOT overwrite Alice.
+	var mismatchTried atomic.Bool
+	restored.SetWebViewRefreshFunc(func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error) {
+		mismatchTried.Store(true)
+		return auth.WebViewLoginResult{CookieHeader: "SAPISID=sap-b; SID=sid-b", DataSyncID: "sync-b"}, nil
+	})
+	if err := restoredYT.SetAuthSession("SAPISID=expired; SID=expired", "sync-a", "", "0"); err != nil {
+		t.Fatalf("SetAuthSession(expired): %v", err)
 	}
-	live, err := yt.FetchAccountInfo(context.Background())
-	if err != nil {
-		t.Fatalf("live FetchAccountInfo after recovery: %v", err)
+	_, _, verifyErr := restored.verifySessionWithRecovery(context.Background(), restored.authGen.Load(), false)
+	if verifyErr == nil || !mismatchTried.Load() {
+		t.Fatalf("expected cross-account hidden WebView refresh rejected, tried=%v err=%v", mismatchTried.Load(), verifyErr)
 	}
-	if live.Account.Name != "Fresh Listener" {
-		t.Fatalf("live account = %+v, want Fresh Listener", live.Account)
+	vault, ok, err := authStore.LoadVault()
+	if err != nil || !ok || len(vault.Accounts) != 2 || vault.ActiveID != idA {
+		t.Fatalf("vault altered after rejected cross-account refresh: ok=%v err=%v vault=%+v", ok, err, vault)
+	}
+
+	// Removing active Alice auto-switches to Bob.
+	restored.RemoveAccount(idA)
+	if got := restored.Account.Peek(); got == nil || got.ID != idB || got.Name != "Bob" {
+		t.Fatalf("after RemoveAccount(Alice): active=%+v, want Bob", got)
+	}
+	if len(restored.Accounts.Peek()) != 1 {
+		t.Fatalf("expected 1 remaining account, got %+v", restored.Accounts.Peek())
+	}
+
+	// Removing final account Bob signs out completely.
+	restored.RemoveAccount(idB)
+	if restored.IsSignedInPeek() || len(restored.Accounts.Peek()) != 0 {
+		t.Fatalf("expected signed out after removing last account: acct=%+v all=%+v", restored.Account.Peek(), restored.Accounts.Peek())
 	}
 }

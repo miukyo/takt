@@ -6,6 +6,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"takt/internal/ui/theme"
 	"takt/plugins/squircleglass"
 )
 
@@ -90,7 +91,7 @@ func Meter(value *ui.Signal[float64], opts MeterOptions) ui.Element {
 		t := p.Theme()
 		disabled := p.Disabled()
 		pressed := p.Pressed() && !disabled
-		hovered := p.Hovered() && !disabled
+		hovered := theme.PainterHovered(p) && !disabled
 		now := p.Now()
 		reduceMotion := p.Preferences().ReduceMotion
 

@@ -1,17 +1,12 @@
 package state
 
 import (
-	"context"
-	"errors"
 	"slices"
 	"time"
 
 	"takt/internal/domain"
 	"takt/internal/storage"
-	"takt/internal/ytmusic"
 )
-
-const historyAutoSyncCooldown = 60 * time.Second
 
 // MergeHistoryTracks merges session-local plays, remote YouTube Music history,
 // and persisted local recents, deduplicating by track ID while capping at maxLen.
@@ -49,15 +44,7 @@ func MergeHistoryTracks(sessionLocal, remote, persistedLocal []domain.Track, max
 // MaybeSyncHistory refreshes listening history from YouTube Music when signed in,
 // throttling non-forced syncs to once per minute.
 func (s *Store) MaybeSyncHistory(force bool) {
-	if !s.IsSignedInPeek() || s.HistorySyncing.Peek() {
-		return
-	}
-	if !force {
-		if last := s.HistorySyncedAt.Peek(); last > 0 && time.Since(time.Unix(last, 0)) < historyAutoSyncCooldown {
-			return
-		}
-	}
-	s.SyncHistory()
+	s.maybeSync(force, s.HistorySyncing, s.HistorySyncedAt, s.SyncHistory)
 }
 
 // SyncHistory fetches remote YouTube Music listening history (FEmusic_history)
@@ -75,12 +62,7 @@ func (s *Store) SyncHistory() {
 		s.historyMu.Unlock()
 		return
 	}
-	if s.historyCancel != nil {
-		s.historyCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	s.historyCancel = cancel
-	gen := s.historyGen.Add(1)
+	gen, ctx, cancel := s.historySync.begin(20 * time.Second)
 	s.historyMu.Unlock()
 
 	s.HistorySyncing.Set(true)
@@ -93,17 +75,14 @@ func (s *Store) SyncHistory() {
 			return
 		}
 		s.Post(func() {
-			if gen != s.historyGen.Load() {
+			if !s.historySync.current(gen) {
 				return
 			}
 			s.HistorySyncing.Set(false)
 			if err != nil {
-				if errors.Is(err, ytmusic.ErrNotAuthenticated) {
-					s.HistorySyncErr.Set("Sign in again to sync YouTube Music history.")
-					s.maybeRecoverAuth()
-				} else {
-					s.HistorySyncErr.Set("Could not sync YouTube Music history.")
-				}
+				s.handleSyncErr(err, s.HistorySyncErr,
+					"Sign in again to sync YouTube Music history.",
+					"Could not sync YouTube Music history.")
 				return
 			}
 			s.historyMu.Lock()
@@ -123,14 +102,9 @@ func (s *Store) SyncHistory() {
 // ResetHistorySync cancels any active history sync and clears sync status signals.
 func (s *Store) ResetHistorySync() {
 	s.historyMu.Lock()
-	cancel := s.historyCancel
-	s.historyCancel = nil
 	s.sessionRecent = nil
-	s.historyGen.Add(1)
 	s.historyMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	s.historySync.reset()
 	s.HistorySyncing.Set(false)
 	s.HistorySyncErr.Set("")
 	s.HistorySyncedAt.Set(0)

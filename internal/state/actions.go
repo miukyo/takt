@@ -2,11 +2,16 @@ package state
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/miukyo/innertubex"
 	"github.com/miukyo/innertubex/pages"
 
 	"takt/internal/domain"
@@ -16,7 +21,41 @@ import (
 	"takt/plugins/amlyrics"
 )
 
-// LoadInitial fetches the Home feed once when the app opens.
+const transientLoadRetryDelay = 350 * time.Millisecond
+
+func isTransientLoadError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, innertubex.ErrSessionChanged) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var statusErr *innertubex.HTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode == 429 || statusErr.StatusCode >= 500
+	}
+	return false
+}
+
+func waitLoadRetry(ctx context.Context) bool {
+	t := time.NewTimer(transientLoadRetryDelay)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// LoadInitial fetches the initial route once when the app opens (using SWR cache when available).
 func (s *Store) LoadInitial() {
 	if s.YT == nil {
 		return
@@ -25,6 +64,31 @@ func (s *Store) LoadInitial() {
 		return
 	}
 	s.loadRoute(s.Route.Peek(), false)
+}
+
+// LoadInitialCachedOnly synchronously paints the cached initial route without starting
+// an unauthenticated network fetch (used on launch while auth restores off the main thread).
+func (s *Store) LoadInitialCachedOnly() bool {
+	r := s.Route.Peek()
+	switch r.Kind {
+	case domain.RouteHome, domain.RouteCharts, domain.RouteMoods, domain.RouteBrowse:
+		var cached domain.BrowseData
+		cont, ok := s.pages.Get(browseCacheKey(r), &cached)
+		if !ok {
+			return false
+		}
+		s.cancelMu.Lock()
+		s.browseCont = cont
+		s.cancelMu.Unlock()
+		s.BrowseLoadingMore.Set(false)
+		s.BrowseErr.Set("")
+		s.BrowseHasMore.Set(cont != nil)
+		s.BrowseData.Set(cached)
+		s.BrowseLoading.Set(false)
+		return true
+	default:
+		return false
+	}
 }
 
 // SidebarIDForRoute returns the sidebar highlight ID corresponding to route.
@@ -197,6 +261,12 @@ func (s *Store) RefreshCurrent() {
 		s.SyncHistory()
 		return
 	}
+	if r.Kind == domain.RouteLibrary && s.IsSignedInPeek() {
+		s.SyncFavorites()
+		s.SyncLibrary()
+		s.SyncPlaylists()
+		return
+	}
 	if r.Kind == domain.RouteFavorites && s.IsSignedInPeek() {
 		s.SyncFavorites()
 		return
@@ -236,7 +306,13 @@ func (s *Store) loadRoute(r domain.Route, forceRefresh bool) {
 		if s.YT == nil {
 			return
 		}
-		s.loadDetail(r)
+		s.loadDetail(r, forceRefresh)
+	case domain.RouteLibrary:
+		if s.IsSignedInPeek() {
+			s.MaybeSyncFavorites(forceRefresh)
+			s.MaybeSyncLibrary(forceRefresh)
+			s.MaybeSyncPlaylists(forceRefresh)
+		}
 	case domain.RouteRecent:
 		if s.IsSignedInPeek() {
 			s.MaybeSyncHistory(forceRefresh)
@@ -259,13 +335,10 @@ func (s *Store) loadRoute(r domain.Route, forceRefresh bool) {
 		}
 	case domain.RouteSpotifyPlaylist:
 		if r.ID != "" {
-			s.loadSpotifyPlaylist(r.ID, r.Title)
+			s.loadSpotifyPlaylist(r.ID, r.Title, forceRefresh)
 		}
 	case domain.RouteSettings:
 		s.RefreshCacheSizes()
-		if s.SettingsCategory.Peek() == 2 && !s.BrowserScanned.Peek() {
-			s.ScanBrowsers()
-		}
 	}
 }
 
@@ -284,25 +357,62 @@ func (s *Store) resetNavCtx() (uint64, context.Context) {
 	if s.navCancel != nil {
 		s.navCancel()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	timeout := s.navTimeout
+	if timeout <= 0 {
+		timeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	s.navCancel = cancel
 	gen := s.navGen.Add(1)
 	s.cancelMu.Unlock()
 	return gen, ctx
 }
 
+func (s *Store) fetchBrowsePage(ctx context.Context, r domain.Route) (domain.BrowseData, *pages.PageContinuation, error) {
+	switch r.Kind {
+	case domain.RouteHome:
+		return s.YT.Home(ctx, r.Params)
+	case domain.RouteCharts:
+		return s.YT.Charts(ctx, r.Params)
+	case domain.RouteMoods:
+		return s.YT.MoodsAndGenres(ctx)
+	case domain.RouteBrowse:
+		return s.YT.Browse(ctx, r.ID, r.Params, r.Title)
+	default:
+		return domain.BrowseData{}, nil, nil
+	}
+}
+
+func (s *Store) enqueueBrowseRefresh(r domain.Route) {
+	if s.YT == nil {
+		return
+	}
+	key := browseCacheKey(r)
+	s.pages.Enqueue(key, func(ctx context.Context) (any, *pages.PageContinuation, error) {
+		data, cont, err := s.fetchBrowsePage(ctx, r)
+		if err != nil {
+			return nil, nil, err
+		}
+		return data, cont, nil
+	}, nil)
+}
+
 func (s *Store) loadBrowse(r domain.Route, forceRefresh bool) {
-	if r.Kind == domain.RouteHome && !forceRefresh {
-		if entry, ok := s.getCachedHomeEntry(r.Params); ok {
+	key := browseCacheKey(r)
+	if !forceRefresh {
+		var cached domain.BrowseData
+		if cont, ok := s.pages.Get(key, &cached); ok {
 			s.cancelNavCtx()
 			s.cancelMu.Lock()
-			s.browseCont = entry.cont
+			s.browseCont = cont
 			s.cancelMu.Unlock()
 			s.BrowseLoadingMore.Set(false)
 			s.BrowseErr.Set("")
-			s.BrowseHasMore.Set(entry.cont != nil)
-			s.BrowseData.Set(entry.data)
+			s.BrowseHasMore.Set(cont != nil)
+			s.BrowseData.Set(cached)
 			s.BrowseLoading.Set(false)
+			// Queue a silent background update so the next visit shows fresh content.
+			s.enqueueBrowseRefresh(r)
 			return
 		}
 	}
@@ -323,22 +433,17 @@ func (s *Store) loadBrowse(r domain.Route, forceRefresh bool) {
 	s.BrowseLoading.Set(true)
 	s.BrowseErr.Set("")
 
+	epoch := s.pages.Epoch()
 	go func() {
-		var data domain.BrowseData
-		var cont *pages.PageContinuation
-		var err error
-		switch r.Kind {
-		case domain.RouteHome:
-			data, cont, err = s.YT.Home(ctx, r.Params)
-		case domain.RouteCharts:
-			data, cont, err = s.YT.Charts(ctx, r.Params)
-		case domain.RouteMoods:
-			data, cont, err = s.YT.MoodsAndGenres(ctx)
-		case domain.RouteBrowse:
-			data, cont, err = s.YT.Browse(ctx, r.ID, r.Params, r.Title)
+		data, cont, err := s.fetchBrowsePage(ctx, r)
+		if err != nil && ctx.Err() == nil && isTransientLoadError(err) && waitLoadRetry(ctx) {
+			data, cont, err = s.fetchBrowsePage(ctx, r)
 		}
-		if ctx.Err() != nil && err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) && err != nil {
 			return
+		}
+		if err == nil && gen == s.navGen.Load() {
+			s.pages.PutEpoch(epoch, key, data, cont)
 		}
 		s.Post(func() {
 			if gen != s.navGen.Load() {
@@ -353,9 +458,6 @@ func (s *Store) loadBrowse(r domain.Route, forceRefresh bool) {
 			s.browseCont = cont
 			s.cancelMu.Unlock()
 			s.BrowseHasMore.Set(cont != nil)
-			if r.Kind == domain.RouteHome {
-				s.setCachedHomeEntry(r.Params, data, cont)
-			}
 			s.BrowseData.Set(data)
 			s.BrowseLoading.Set(false)
 		})
@@ -401,14 +503,100 @@ func (s *Store) LoadMoreBrowse() {
 			cur.Sections = ytmusic.MergeUniqueSections(cur.Sections, sections)
 			cur.HasMore = nextCont != nil
 			s.BrowseData.Set(cur)
-			if route.Kind == domain.RouteHome {
-				s.setCachedHomeEntry(route.Params, cur, nextCont)
-			}
+			s.pages.Put(browseCacheKey(route), cur, nextCont)
 		})
 	}()
 }
 
-func (s *Store) loadDetail(r domain.Route) {
+func (s *Store) fetchDetailPage(ctx context.Context, r domain.Route) (any, error) {
+	switch r.Kind {
+	case domain.RouteAlbum:
+		return s.YT.Album(ctx, r.ID)
+	case domain.RouteArtist:
+		return s.YT.Artist(ctx, r.ID)
+	case domain.RoutePlaylist:
+		return s.YT.Playlist(ctx, r.ID)
+	case domain.RoutePodcast:
+		return s.YT.Podcast(ctx, r.ID)
+	default:
+		return nil, nil
+	}
+}
+
+func (s *Store) applyDetailData(r domain.Route, val any) {
+	s.AlbumData.Set(nil)
+	s.ArtistData.Set(nil)
+	s.PlaylistData.Set(nil)
+	s.PodcastData.Set(nil)
+	switch v := val.(type) {
+	case *domain.AlbumDetail:
+		s.AlbumData.Set(v)
+	case *domain.ArtistDetail:
+		s.ArtistData.Set(v)
+	case *domain.PlaylistDetail:
+		if v != nil {
+			cp := *v
+			cp.Editable = s.ResolvePlaylistEditable(&cp)
+			s.PlaylistData.Set(&cp)
+		}
+	case *domain.PodcastDetail:
+		s.PodcastData.Set(v)
+	}
+}
+
+func (s *Store) getCachedDetail(r domain.Route) (any, bool) {
+	key := detailCacheKey(r)
+	switch r.Kind {
+	case domain.RouteAlbum:
+		var alb domain.AlbumDetail
+		if _, ok := s.pages.Get(key, &alb); ok {
+			return &alb, true
+		}
+	case domain.RouteArtist:
+		var art domain.ArtistDetail
+		if _, ok := s.pages.Get(key, &art); ok {
+			return &art, true
+		}
+	case domain.RoutePlaylist:
+		var pl domain.PlaylistDetail
+		if _, ok := s.pages.Get(key, &pl); ok {
+			return &pl, true
+		}
+	case domain.RoutePodcast:
+		var pod domain.PodcastDetail
+		if _, ok := s.pages.Get(key, &pod); ok {
+			return &pod, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Store) enqueueDetailRefresh(r domain.Route) {
+	if s.YT == nil {
+		return
+	}
+	key := detailCacheKey(r)
+	s.pages.Enqueue(key, func(ctx context.Context) (any, *pages.PageContinuation, error) {
+		val, err := s.fetchDetailPage(ctx, r)
+		if err != nil {
+			return nil, nil, err
+		}
+		return val, nil, nil
+	}, nil)
+}
+
+func (s *Store) loadDetail(r domain.Route, forceRefresh bool) {
+	key := detailCacheKey(r)
+	if !forceRefresh {
+		if cached, ok := s.getCachedDetail(r); ok {
+			s.cancelNavCtx()
+			s.DetailErr.Set("")
+			s.applyDetailData(r, cached)
+			s.DetailLoading.Set(false)
+			s.enqueueDetailRefresh(r)
+			return
+		}
+	}
 	gen, ctx := s.resetNavCtx()
 	s.DetailLoading.Set(true)
 	s.DetailErr.Set("")
@@ -417,24 +605,17 @@ func (s *Store) loadDetail(r domain.Route) {
 	s.PlaylistData.Set(nil)
 	s.PodcastData.Set(nil)
 
+	epoch := s.pages.Epoch()
 	go func() {
-		var alb *domain.AlbumDetail
-		var art *domain.ArtistDetail
-		var pl *domain.PlaylistDetail
-		var pod *domain.PodcastDetail
-		var err error
-		switch r.Kind {
-		case domain.RouteAlbum:
-			alb, err = s.YT.Album(ctx, r.ID)
-		case domain.RouteArtist:
-			art, err = s.YT.Artist(ctx, r.ID)
-		case domain.RoutePlaylist:
-			pl, err = s.YT.Playlist(ctx, r.ID)
-		case domain.RoutePodcast:
-			pod, err = s.YT.Podcast(ctx, r.ID)
+		val, err := s.fetchDetailPage(ctx, r)
+		if err != nil && ctx.Err() == nil && isTransientLoadError(err) && waitLoadRetry(ctx) {
+			val, err = s.fetchDetailPage(ctx, r)
 		}
-		if ctx.Err() != nil && err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) && err != nil {
 			return
+		}
+		if err == nil && val != nil && gen == s.navGen.Load() {
+			s.pages.PutEpoch(epoch, key, val, nil)
 		}
 		s.Post(func() {
 			if gen != s.navGen.Load() {
@@ -445,19 +626,7 @@ func (s *Store) loadDetail(r domain.Route) {
 				s.DetailLoading.Set(false)
 				return
 			}
-			switch r.Kind {
-			case domain.RouteAlbum:
-				s.AlbumData.Set(alb)
-			case domain.RouteArtist:
-				s.ArtistData.Set(art)
-			case domain.RoutePlaylist:
-				if pl != nil {
-					pl.Editable = s.ResolvePlaylistEditable(pl)
-				}
-				s.PlaylistData.Set(pl)
-			case domain.RoutePodcast:
-				s.PodcastData.Set(pod)
-			}
+			s.applyDetailData(r, val)
 			s.DetailLoading.Set(false)
 		})
 	}()
@@ -595,7 +764,10 @@ func (s *Store) RunSearch(rawQuery string) {
 
 	go func() {
 		res, err := s.YT.Search(ctx, q, scope)
-		if ctx.Err() != nil && err != nil {
+		if err != nil && ctx.Err() == nil && isTransientLoadError(err) && waitLoadRetry(ctx) {
+			res, err = s.YT.Search(ctx, q, scope)
+		}
+		if errors.Is(ctx.Err(), context.Canceled) && err != nil {
 			return
 		}
 		s.Post(func() {
@@ -705,19 +877,8 @@ func (s *Store) recordSearch(q string) {
 func (s *Store) OpenShelfItem(item domain.ShelfItem) {
 	switch item.Kind {
 	case domain.KindSong, domain.KindEpisode:
-		if item.Track != nil && s.Player != nil {
-			s.Player.PlayTrack(*item.Track, true)
-		} else if item.ID != "" && s.Player != nil {
-			s.Player.PlayTrack(domain.Track{
-				ID:          item.ID,
-				Title:       item.Title,
-				Artists:     item.Artists,
-				Album:       item.Album,
-				Thumbnail:   item.Thumbnail,
-				DurationSec: item.DurationSec,
-				Explicit:    item.Explicit,
-				IsEpisode:   item.Kind == domain.KindEpisode,
-			}, true)
+		if s.Player != nil && (item.Track != nil || item.ID != "") {
+			s.Player.PlayTrack(item.ToTrack(), true)
 		}
 	case domain.KindAlbum:
 		s.Navigate(domain.Route{Kind: domain.RouteAlbum, ID: item.ID, Title: item.Title})

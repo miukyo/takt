@@ -3,6 +3,7 @@ package player
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"sync"
@@ -19,6 +20,10 @@ const (
 
 // ErrStreamStalled reports that a stream stopped delivering bytes past its inactivity timeout.
 var ErrStreamStalled = errors.New("player: stream stalled")
+
+// ErrStreamTruncated wraps io.ErrUnexpectedEOF so decoders that compare err == io.ErrUnexpectedEOF
+// propagate the truncation instead of converting it into a clean io.EOF.
+var ErrStreamTruncated = fmt.Errorf("player: stream truncated: %w", io.ErrUnexpectedEOF)
 
 // StreamBuffer adapts a sequential io.ReadCloser into a seekable io.ReaderAt
 // backed by a temporary disk file (falling back to RAM if temp creation fails)
@@ -150,7 +155,7 @@ func (sb *StreamBuffer) pump() {
 				sb.err = ErrStreamStalled
 			} else if err == io.EOF {
 				if sb.strictSize && sb.expectedSize > 0 && sb.written < sb.expectedSize && sb.err == nil {
-					sb.err = io.ErrUnexpectedEOF
+					sb.err = ErrStreamTruncated
 				}
 			} else if sb.err == nil {
 				sb.err = err
@@ -417,6 +422,21 @@ func (r *streamBufferSnapshotReader) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	return n, nil
+}
+
+// Cancel aborts in-flight stream reading and unblocks waiting readers immediately
+// without removing the backing temp file (Close performs file cleanup once readers stop).
+func (sb *StreamBuffer) Cancel() {
+	sb.mu.Lock()
+	if !sb.done {
+		sb.done = true
+		if sb.err == nil {
+			sb.err = io.ErrClosedPipe
+		}
+		sb.cond.Broadcast()
+	}
+	sb.mu.Unlock()
+	sb.cancel()
 }
 
 // Close cancels reading, unblocks waiters, closes and removes the backing temp file.

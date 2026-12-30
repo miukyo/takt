@@ -9,10 +9,43 @@ import (
 	"time"
 
 	"takt/internal/domain"
+	"takt/internal/integrations/spotify"
 	"takt/internal/ytmusic"
 )
 
-const libraryAutoSyncCooldown = 60 * time.Second
+// hydrateCachedLibrary immediately populates empty library/playlist signals from disk cache.
+func (s *Store) hydrateCachedLibrary() {
+	if len(s.UserPlaylists.Peek()) == 0 {
+		var pls []domain.PlaylistSummary
+		if _, ok := s.pages.Get(libPlaylistsCacheKey, &pls); ok && len(pls) > 0 {
+			s.UserPlaylists.Set(pls)
+		}
+	}
+	if len(s.LibraryAlbums.Peek()) == 0 {
+		var albs []domain.LibraryAlbum
+		if _, ok := s.pages.Get(libAlbumsCacheKey, &albs); ok && len(albs) > 0 {
+			s.LibraryAlbums.Set(albs)
+		}
+	}
+	if len(s.LibraryArtists.Peek()) == 0 {
+		var arts []domain.LibraryArtist
+		if _, ok := s.pages.Get(libArtistsCacheKey, &arts); ok && len(arts) > 0 {
+			s.LibraryArtists.Set(arts)
+		}
+	}
+	if len(s.LibrarySongs.Peek()) == 0 {
+		var songs []domain.Track
+		if _, ok := s.pages.Get(libSongsCacheKey, &songs); ok && len(songs) > 0 {
+			s.LibrarySongs.Set(songs)
+		}
+	}
+	if len(s.SpotifyPlaylists.Peek()) == 0 {
+		var sp []spotify.PlaylistSummary
+		if _, ok := s.pages.Get(libSpotifyPlaylistsKey, &sp); ok && len(sp) > 0 {
+			s.SpotifyPlaylists.Set(sp)
+		}
+	}
+}
 
 // SetLibraryFetchers overrides the YouTube Music library fetchers (primarily for tests).
 func (s *Store) SetLibraryFetchers(
@@ -48,15 +81,7 @@ func (s *Store) SetLibraryMutators(
 
 // MaybeSyncLibrary refreshes YouTube Music library collections when signed in, throttling non-forced calls.
 func (s *Store) MaybeSyncLibrary(force bool) {
-	if !s.IsSignedInPeek() || s.LibrarySyncing.Peek() {
-		return
-	}
-	if !force {
-		if last := s.LibrarySyncedAt.Peek(); last > 0 && time.Since(time.Unix(last, 0)) < libraryAutoSyncCooldown {
-			return
-		}
-	}
-	s.SyncLibrary()
+	s.maybeSync(force, s.LibrarySyncing, s.LibrarySyncedAt, s.SyncLibrary)
 }
 
 // SyncLibrary fetches Albums, Artists, and Songs from the signed-in user's YouTube Music library.
@@ -82,17 +107,13 @@ func (s *Store) SyncLibrary() {
 		s.libraryMu.Unlock()
 		return
 	}
-	if s.libraryCancel != nil {
-		s.libraryCancel()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-	s.libraryCancel = cancel
-	gen := s.libraryGen.Add(1)
+	gen, ctx, cancel := s.librarySync.begin(25 * time.Second)
 	s.libraryMu.Unlock()
 
 	s.LibrarySyncing.Set(true)
 	s.LibrarySyncErr.Set("")
 
+	epoch := s.pages.Epoch()
 	go func() {
 		defer cancel()
 		var (
@@ -129,8 +150,23 @@ func (s *Store) SyncLibrary() {
 		if ctx.Err() != nil && albErr != nil && artErr != nil && songErr != nil {
 			return
 		}
+		var deduped []domain.Track
+		if songErr == nil && songFn != nil {
+			deduped = dedupeTracks(songs)
+		}
+		if s.librarySync.current(gen) {
+			if albErr == nil && albFn != nil {
+				s.pages.PutEpoch(epoch, libAlbumsCacheKey, albums, nil)
+			}
+			if artErr == nil && artFn != nil {
+				s.pages.PutEpoch(epoch, libArtistsCacheKey, artists, nil)
+			}
+			if songErr == nil && songFn != nil {
+				s.pages.PutEpoch(epoch, libSongsCacheKey, deduped, nil)
+			}
+		}
 		s.Post(func() {
-			if gen != s.libraryGen.Load() {
+			if !s.librarySync.current(gen) {
 				return
 			}
 			s.LibrarySyncing.Set(false)
@@ -141,7 +177,7 @@ func (s *Store) SyncLibrary() {
 				s.LibraryArtists.Set(artists)
 			}
 			if songErr == nil && songFn != nil {
-				s.LibrarySongs.Set(dedupeTracks(songs))
+				s.LibrarySongs.Set(deduped)
 			}
 
 			firstErr := albErr
@@ -152,12 +188,9 @@ func (s *Store) SyncLibrary() {
 				firstErr = songErr
 			}
 			if firstErr != nil {
-				if errors.Is(firstErr, ytmusic.ErrNotAuthenticated) {
-					s.LibrarySyncErr.Set("Sign in again to sync your YouTube Music library.")
-					s.maybeRecoverAuth()
-				} else {
-					s.LibrarySyncErr.Set("Could not sync some YouTube Music library items.")
-				}
+				s.handleSyncErr(firstErr, s.LibrarySyncErr,
+					"Sign in again to sync your YouTube Music library.",
+					"Could not sync some YouTube Music library items.")
 			} else {
 				s.LibrarySyncErr.Set("")
 			}
@@ -170,14 +203,7 @@ func (s *Store) SyncLibrary() {
 
 // ResetLibrarySync cancels active library syncs and clears synced library signals on sign-out.
 func (s *Store) ResetLibrarySync() {
-	s.libraryMu.Lock()
-	cancel := s.libraryCancel
-	s.libraryCancel = nil
-	s.libraryGen.Add(1)
-	s.libraryMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
+	s.librarySync.reset()
 	s.LibraryAlbums.Set([]domain.LibraryAlbum{})
 	s.LibraryArtists.Set([]domain.LibraryArtist{})
 	s.LibrarySongs.Set([]domain.Track{})
@@ -194,13 +220,12 @@ func matchAlbum(a domain.LibraryAlbum, id, playlistID string) bool {
 	return normPL != "" && domain.NormalizePlaylistID(a.PlaylistID) == normPL
 }
 
-// IsAlbumInLibrary reports reactively whether an album is in the signed-in user's YouTube Music library.
-func (s *Store) IsAlbumInLibrary(id, playlistID string) bool {
+func containsLibraryAlbum(list []domain.LibraryAlbum, id, playlistID string) bool {
 	id = strings.TrimSpace(id)
 	if id == "" && domain.NormalizePlaylistID(playlistID) == "" {
 		return false
 	}
-	for _, a := range s.LibraryAlbums.Get() {
+	for _, a := range list {
 		if matchAlbum(a, id, playlistID) {
 			return true
 		}
@@ -208,14 +233,23 @@ func (s *Store) IsAlbumInLibrary(id, playlistID string) bool {
 	return false
 }
 
+// IsAlbumInLibrary reports reactively whether an album is in the signed-in user's YouTube Music library.
+func (s *Store) IsAlbumInLibrary(id, playlistID string) bool {
+	return containsLibraryAlbum(s.LibraryAlbums.Get(), id, playlistID)
+}
+
 // IsAlbumInLibraryPeek checks library album membership without reactive tracking.
 func (s *Store) IsAlbumInLibraryPeek(id, playlistID string) bool {
-	id = strings.TrimSpace(id)
-	if id == "" && domain.NormalizePlaylistID(playlistID) == "" {
+	return containsLibraryAlbum(s.LibraryAlbums.Peek(), id, playlistID)
+}
+
+func containsSubscribedArtist(list []domain.LibraryArtist, channelID string) bool {
+	id := ytmusic.NormalizeArtistID(channelID)
+	if id == "" {
 		return false
 	}
-	for _, a := range s.LibraryAlbums.Peek() {
-		if matchAlbum(a, id, playlistID) {
+	for _, a := range list {
+		if ytmusic.NormalizeArtistID(a.ID) == id && a.Subscribed {
 			return true
 		}
 	}
@@ -224,58 +258,22 @@ func (s *Store) IsAlbumInLibraryPeek(id, playlistID string) bool {
 
 // IsArtistSubscribed reports reactively whether the user is subscribed to channelID.
 func (s *Store) IsArtistSubscribed(channelID string) bool {
-	id := ytmusic.NormalizeArtistID(channelID)
-	if id == "" {
-		return false
-	}
-	for _, a := range s.LibraryArtists.Get() {
-		if ytmusic.NormalizeArtistID(a.ID) == id && a.Subscribed {
-			return true
-		}
-	}
-	return false
+	return containsSubscribedArtist(s.LibraryArtists.Get(), channelID)
 }
 
 // IsArtistSubscribedPeek checks artist subscription status without reactive tracking.
 func (s *Store) IsArtistSubscribedPeek(channelID string) bool {
-	id := ytmusic.NormalizeArtistID(channelID)
-	if id == "" {
-		return false
-	}
-	for _, a := range s.LibraryArtists.Peek() {
-		if ytmusic.NormalizeArtistID(a.ID) == id && a.Subscribed {
-			return true
-		}
-	}
-	return false
+	return containsSubscribedArtist(s.LibraryArtists.Peek(), channelID)
 }
 
 // IsSongInLibrary reports reactively whether videoID is in the signed-in user's library songs.
 func (s *Store) IsSongInLibrary(videoID string) bool {
-	id := strings.TrimSpace(videoID)
-	if id == "" {
-		return false
-	}
-	for _, tr := range s.LibrarySongs.Get() {
-		if tr.ID == id {
-			return true
-		}
-	}
-	return false
+	return containsTrackID(s.LibrarySongs.Get(), strings.TrimSpace(videoID))
 }
 
 // IsSongInLibraryPeek checks library song membership without reactive tracking.
 func (s *Store) IsSongInLibraryPeek(videoID string) bool {
-	id := strings.TrimSpace(videoID)
-	if id == "" {
-		return false
-	}
-	for _, tr := range s.LibrarySongs.Peek() {
-		if tr.ID == id {
-			return true
-		}
-	}
-	return false
+	return containsTrackID(s.LibrarySongs.Peek(), strings.TrimSpace(videoID))
 }
 
 // ToggleAlbumLibrary adds or removes an album in the signed-in user's YouTube Music library.
@@ -351,6 +349,7 @@ func (s *Store) ToggleAlbumLibrary(alb domain.LibraryAlbum) {
 				s.Toast("Could not update library album.")
 				return
 			}
+			s.pages.Put(libAlbumsCacheKey, s.LibraryAlbums.Peek(), nil)
 			if removing {
 				s.Toast("Removed album from Library")
 			} else {
@@ -418,6 +417,7 @@ func (s *Store) ToggleArtistSubscription(artist domain.LibraryArtist) {
 				s.Toast("Could not update artist subscription.")
 				return
 			}
+			s.pages.Put(libArtistsCacheKey, s.LibraryArtists.Peek(), nil)
 			if removing {
 				s.Toast("Unsubscribed from " + artist.Name)
 			} else {
@@ -505,6 +505,7 @@ func (s *Store) ToggleSongLibrary(track domain.Track) {
 				s.Toast("Could not update song in Library.")
 				return
 			}
+			s.pages.Put(libSongsCacheKey, s.LibrarySongs.Peek(), nil)
 			if removing {
 				s.Toast("Removed from Library")
 			} else {

@@ -52,7 +52,9 @@ func (c *Client) Search(ctx context.Context, query string, scope SearchScope) (S
 	if q == "" {
 		return SearchResult{}, nil
 	}
-	page, err := pages.GetSearchPage(ctx, c.it, q, scope.filter())
+	page, err := doWithSessionRetry(ctx, c, func() (pages.SearchPage, error) {
+		return pages.GetSearchPage(ctx, c.it, q, scope.filter())
+	})
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -64,7 +66,9 @@ func (c *Client) Search(ctx context.Context, query string, scope SearchScope) (S
 
 // MoreSearch loads the next page of search results for a continuation token.
 func (c *Client) MoreSearch(ctx context.Context, cont pages.PageContinuation) ([]domain.ShelfItem, *pages.PageContinuation, error) {
-	page, err := pages.MoreSearchResults(ctx, c.it, cont)
+	page, err := doWithSessionRetry(ctx, c, func() (pages.ItemsPage[pages.YTItem], error) {
+		return pages.MoreSearchResults(ctx, c.it, cont)
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -83,11 +87,13 @@ func (c *Client) Suggestions(ctx context.Context, input string) ([]string, error
 	if q == "" {
 		return nil, nil
 	}
-	resp, err := c.it.GetSearchSuggestions(ctx, models.ClientWebRemix, q, c.IsAuthenticated())
-	if err != nil {
-		return nil, err
-	}
-	obj, err := innertubex.ReadJSONObjectLimited(resp, 512*1024)
+	obj, err := doWithSessionRetry(ctx, c, func() (map[string]any, error) {
+		resp, err := c.it.GetSearchSuggestions(ctx, models.ClientWebRemix, q, c.IsAuthenticated())
+		if err != nil {
+			return nil, err
+		}
+		return innertubex.ReadJSONObjectLimited(resp, 512*1024)
+	})
 	if err != nil {
 		return nil, err
 	}

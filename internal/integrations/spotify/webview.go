@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,7 +129,7 @@ func OpenSpotifyLogin(
 	onDone func(spDc, cookieHeader string, canceled bool, err error),
 ) func() {
 	ctx, cancelCtx := context.WithCancel(context.Background())
-	sess := mygo.NewEphemeralSession()
+	sess := webViewSession()
 
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:           "Sign in to Spotify",
@@ -138,7 +139,7 @@ func OpenSpotifyLogin(
 		MinWidth:        420,
 		MinHeight:       540,
 		Parent:          parent,
-		BackgroundColor: "light-dark(#ffffff, #141416)",
+		BackgroundColor: "light-dark(#ffffff, #060608)",
 		Page: mygo.PageOptions{
 			Session:  sess,
 			DevTools: mygo.DevToolsDisabled,
@@ -255,7 +256,7 @@ func HarvestSpotifyToken(ctx context.Context, spDc, cookieHeader string) (TokenI
 	if strings.TrimSpace(spDc) == "" && strings.TrimSpace(cookieHeader) == "" {
 		return TokenInfo{}, errors.New("spotify: missing session cookie")
 	}
-	sess := mygo.NewEphemeralSession()
+	sess := webViewSession()
 	if strings.TrimSpace(cookieHeader) != "" {
 		for _, pair := range strings.Split(cookieHeader, ";") {
 			name, val, ok := strings.Cut(strings.TrimSpace(pair), "=")
@@ -334,6 +335,13 @@ func HarvestSpotifyToken(ctx context.Context, spDc, cookieHeader string) (TokenI
 	case <-timeoutCtx.Done():
 		return TokenInfo{}, errors.New("spotify: timed out reading Web Player access token")
 	}
+}
+
+func webViewSession() *mygo.Session {
+	if runtime.GOOS == "android" {
+		return mygo.DefaultSession()
+	}
+	return mygo.NewEphemeralSession()
 }
 
 func isSpotifyWebURL(raw string) bool {
