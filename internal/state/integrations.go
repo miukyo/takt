@@ -277,13 +277,166 @@ func (s *Store) SetLyricsBlur(on bool) {
 	s.persistCurrent()
 }
 
-// SetLyricsShowTranslations toggles lyric translations/romanization and persists the choice.
-func (s *Store) SetLyricsShowTranslations(on bool) {
-	if s.LyricsShowTranslations.Peek() == on {
+// SetLyricsDisplayMode updates the 4-way romanization/translation display mode,
+// triggers on-demand enrichment when needed, and persists the choice.
+func (s *Store) SetLyricsDisplayMode(mode domain.LyricsDisplayMode) {
+	norm := domain.NormalizeLyricsDisplayMode(string(mode))
+	if s.LyricsDisplayMode.Peek() == norm {
 		return
 	}
-	s.LyricsShowTranslations.Set(on)
+	s.LyricsDisplayMode.Set(norm)
+	s.LyricsShowTranslations.Set(norm.Enabled())
 	s.persistCurrent()
+	s.ApplyLyricsTranslations()
+}
+
+// CycleLyricsDisplayMode cycles Both -> Romanization -> Translation -> Off -> Both.
+func (s *Store) CycleLyricsDisplayMode() {
+	s.SetLyricsDisplayMode(s.LyricsDisplayMode.Peek().Next())
+}
+
+// SetLyricsTranslationLanguage sets the preferred translation target language tag
+// ("" for system default), re-translates active lyrics if enabled, and persists.
+func (s *Store) SetLyricsTranslationLanguage(code string) {
+	norm := domain.NormalizeLyricsTranslationLanguage(code)
+	if s.LyricsTranslationLanguage.Peek() == norm {
+		return
+	}
+	s.LyricsTranslationLanguage.Set(norm)
+	s.persistCurrent()
+	s.ApplyLyricsTranslations()
+}
+
+// SetLyricsShowTranslations toggles lyric translations/romanization and persists the choice.
+func (s *Store) SetLyricsShowTranslations(on bool) {
+	if on {
+		if !s.LyricsDisplayMode.Peek().Enabled() {
+			s.SetLyricsDisplayMode(domain.LyricsModeBoth)
+		}
+		return
+	}
+	s.SetLyricsDisplayMode(domain.LyricsModeOff)
+}
+
+// ApplyLyricsTranslations fetches missing romanization and/or translation lines on demand
+// for the currently displayed lyrics source according to LyricsDisplayMode and LyricsTranslationLanguage.
+func (s *Store) ApplyLyricsTranslations() {
+	tr := s.lyricsTrans()
+	if tr == nil {
+		return
+	}
+	mode := s.LyricsDisplayMode.Peek()
+	if !mode.Enabled() {
+		s.cancelLyricsTransform()
+		return
+	}
+	cur := s.LyricsState.Peek()
+	src := cur.Active()
+	if src == nil || len(src.Lines) == 0 {
+		return
+	}
+	prefLang := s.LyricsTranslationLanguage.Peek()
+	var preferred []string
+	if prefLang != "" {
+		preferred = []string{prefLang}
+	}
+	targetLang := amlyrics.ResolveTargetLanguage(preferred)
+
+	needRoman := mode.ShowRomanization() && !amlyrics.LinesHaveTransliteration(src.Lines)
+	needTrans := mode.ShowTranslation() && !amlyrics.LinesHaveTranslationFor(src.Lines, src.TranslationLanguage, targetLang)
+	if !needRoman && !needTrans {
+		return
+	}
+
+	s.cancelMu.Lock()
+	if s.lyricsTransCancel != nil {
+		s.lyricsTransCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	s.lyricsTransCancel = cancel
+	gen := s.lyricsTransGen.Add(1)
+	s.cancelMu.Unlock()
+
+	videoID := cur.VideoID
+	activeIdx := cur.ActiveIndex
+	provider := src.Provider
+	linesSnap := slices.Clone(src.Lines)
+
+	go func() {
+		defer cancel()
+		var (
+			wg       sync.WaitGroup
+			romanRes amlyrics.RomanizationResult
+			transRes amlyrics.TranslationResult
+		)
+		if needRoman {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				romanRes = tr.Romanize(ctx, videoID, linesSnap, targetLang)
+			}()
+		}
+		if needTrans {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				transRes = tr.Translate(ctx, videoID, linesSnap, targetLang)
+			}()
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return
+		}
+		gotRoman := needRoman && romanRes.Status == amlyrics.RomanizationOK && len(romanRes.Lines) == len(linesSnap)
+		gotTrans := needTrans && transRes.Status == amlyrics.TranslationOK && len(transRes.Lines) == len(linesSnap)
+		if !gotRoman && !gotTrans {
+			return
+		}
+		s.Post(func() {
+			if gen != s.lyricsTransGen.Load() {
+				return
+			}
+			now := s.LyricsState.Peek()
+			if now.VideoID != videoID || now.ActiveIndex != activeIdx {
+				return
+			}
+			active := now.Active()
+			if active == nil || active.Provider != provider || len(active.Lines) != len(linesSnap) {
+				return
+			}
+			cloned := *active
+			cloned.Lines = slices.Clone(active.Lines)
+			if gotRoman {
+				for i := range cloned.Lines {
+					if cloned.Lines[i].Transliteration == "" {
+						cloned.Lines[i].Transliteration = romanRes.Lines[i].Transliteration
+					}
+				}
+			}
+			if gotTrans {
+				cloned.TranslationLanguage = targetLang
+				for i := range cloned.Lines {
+					if transRes.Lines[i].Translation != "" {
+						cloned.Lines[i].Translation = transRes.Lines[i].Translation
+					}
+				}
+			}
+			sources := slices.Clone(now.Sources)
+			sources[activeIdx] = &cloned
+			now.Sources = sources
+			s.LyricsState.Set(now)
+		})
+	}()
+}
+
+func (s *Store) cancelLyricsTransform() {
+	s.cancelMu.Lock()
+	if s.lyricsTransCancel != nil {
+		s.lyricsTransCancel()
+		s.lyricsTransCancel = nil
+	}
+	s.lyricsTransGen.Add(1)
+	s.cancelMu.Unlock()
 }
 
 // SetLyricsProviderOrder updates preferred lyrics provider priority, re-ranks loaded sources, and persists.
@@ -342,6 +495,9 @@ func (s *Store) PruneCaches() {
 	if f := s.lyricsFetcher(); f != nil {
 		f.PruneCache()
 	}
+	if t := s.lyricsTrans(); t != nil {
+		t.PruneCache()
+	}
 	s.pages.Prune()
 	s.spotifyMatchCache.Prune()
 	if s.Player != nil {
@@ -397,11 +553,17 @@ func (s *Store) ClearArtworkCache() {
 // ClearLyricsCache deletes cached lyrics from memory and disk, then refreshes cache sizes.
 func (s *Store) ClearLyricsCache() {
 	f := s.lyricsFetcher()
+	t := s.lyricsTrans()
 	go func() {
 		if f != nil {
 			f.ClearCache()
 		} else {
 			cache.CleanDir(cache.DefaultDir("lyrics"))
+		}
+		if t != nil {
+			t.ClearCache()
+		} else {
+			cache.CleanDir(cache.DefaultDir("lyrics-translations"))
 		}
 		lyrBytes := cache.DirSize(cache.DefaultDir("lyrics"))
 		s.Post(func() {

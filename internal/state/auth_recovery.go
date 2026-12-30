@@ -320,14 +320,27 @@ func (s *Store) saveVerifiedAccount(store *auth.Store, data auth.SessionData) (a
 		return auth.SessionVault{}, data, nil
 	}
 	activeIdx := -1
-	for i := range vault.Accounts {
-		if vault.Accounts[i].ID == vault.ActiveID {
-			activeIdx = i
-			break
+	if wantID := strings.TrimSpace(data.ID); wantID != "" {
+		for i := range vault.Accounts {
+			if vault.Accounts[i].ID == wantID {
+				activeIdx = i
+				break
+			}
 		}
-	}
-	if activeIdx < 0 {
-		activeIdx = 0
+		if activeIdx < 0 {
+			// Account was removed while verification was in flight; never overwrite another account.
+			return vault, auth.SessionData{}, nil
+		}
+	} else {
+		for i := range vault.Accounts {
+			if vault.Accounts[i].ID == vault.ActiveID {
+				activeIdx = i
+				break
+			}
+		}
+		if activeIdx < 0 {
+			activeIdx = 0
+		}
 	}
 	current := vault.Accounts[activeIdx]
 	oldID := current.ID
@@ -393,11 +406,25 @@ func (s *Store) applyVerifiedAccount(final auth.SessionData, info ytmusic.AuthSe
 	refreshed.Source = source
 	refreshed.Account = updated
 	if store := s.authStoreRef(); store != nil {
-		if vault, saved, err := s.saveVerifiedAccount(store, refreshed); err == nil && len(vault.Accounts) > 0 {
-			updated = saved.Account
-			updated.ID = saved.ID
-			s.Accounts.Set(vaultAccountInfos(vault))
+		vault, saved, err := s.saveVerifiedAccount(store, refreshed)
+		if err != nil {
+			return
 		}
+		if len(vault.Accounts) == 0 {
+			return
+		}
+		if saved.ID == "" {
+			// Account was removed while verification was in flight.
+			s.Accounts.Set(vaultAccountInfos(vault))
+			return
+		}
+		if vault.ActiveID != "" && vault.ActiveID != saved.ID {
+			s.Accounts.Set(vaultAccountInfos(vault))
+			return
+		}
+		updated = saved.Account
+		updated.ID = saved.ID
+		s.Accounts.Set(vaultAccountInfos(vault))
 	}
 	if updated.ID == "" {
 		updated.ID = final.ID

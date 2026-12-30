@@ -485,7 +485,7 @@ func TestWordRowsWrapAndThemeFont(t *testing.T) {
 		}
 	}
 	var cache lineLayoutCache
-	cache.ensure(nil, ln, 200, 30, 12, 7, false, "")
+	cache.ensure(nil, ln, 200, 30, 12, 7, 0, "")
 	if math.Abs(float64(cache.totalH-measureLineStatic(ln, 200, 30, 12, 7, false, ""))) > 0.01 || math.Abs(float64(cache.leadH-leadH)) > 0.01 {
 		t.Fatalf("layout cache mismatch: totalH=%v leadH=%v", cache.totalH, cache.leadH)
 	}
@@ -504,14 +504,14 @@ func TestWordRowsWrapAndThemeFont(t *testing.T) {
 	hln := Line{Text: "Hello world", IsWordSynced: true, Syllables: hs}
 	tRows, tLeadH := layoutWordRows(hs, themeStyle, 30, 176)
 	var tc lineLayoutCache
-	tc.ensure(nil, hln, 200, 30, 12, 7, false, fonts.Family)
+	tc.ensure(nil, hln, 200, 30, 12, 7, 0, fonts.Family)
 	if tc.font != fonts.Family || tc.leadH != tLeadH || len(tc.leadRows) != len(tRows) {
 		t.Fatalf("theme cache mismatch: %+v", tc)
 	}
 	if math.Abs(float64(tc.totalH-measureLineStatic(hln, 200, 30, 12, 7, false, fonts.Family))) > 0.01 {
 		t.Fatalf("theme cache height mismatch")
 	}
-	tc.ensure(nil, hln, 200, 30, 12, 7, false, "")
+	tc.ensure(nil, hln, 200, 30, 12, 7, 0, "")
 	if tc.font != "" {
 		t.Fatalf("cache did not invalidate on font change: %q", tc.font)
 	}

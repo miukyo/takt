@@ -300,9 +300,11 @@ type LibrarySnapshot struct {
 	Repeat                 RepeatMode                   `json:"repeat"`
 	Appearance             string                       `json:"appearance,omitempty"` // "", "system", "light", "dark"
 	InsetNowPlayingArtwork bool                         `json:"insetNowPlayingArtwork,omitempty"`
-	DisableLyricsBlur      bool                         `json:"disableLyricsBlur,omitempty"`
-	HideLyricsTranslations bool                         `json:"hideLyricsTranslations,omitempty"`
-	LyricsProviderOrder    []string                     `json:"lyricsProviderOrder,omitempty"`
+	DisableLyricsBlur         bool                         `json:"disableLyricsBlur,omitempty"`
+	HideLyricsTranslations    bool                         `json:"hideLyricsTranslations,omitempty"`
+	LyricsDisplayMode         LyricsDisplayMode            `json:"lyricsDisplayMode,omitempty"`
+	LyricsTranslationLanguage string                       `json:"lyricsTranslationLanguage,omitempty"`
+	LyricsProviderOrder       []string                     `json:"lyricsProviderOrder,omitempty"`
 	LyricsSources          map[string]string            `json:"lyricsSources,omitempty"`
 	LosslessTracks         []string                     `json:"losslessTracks,omitempty"`
 	Equalizer              EqualizerSettings            `json:"equalizer,omitempty"`

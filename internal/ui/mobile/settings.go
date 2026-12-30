@@ -292,9 +292,59 @@ func Settings(st *state.Store, bottomInset ui.Reader[float32]) {
 
 							mobileHairline()
 
-							trSig := ui.NewSignal(st.LyricsShowTranslations.Peek())
-							ui.Watch(trSig.Get, func(on, _ bool) { st.SetLyricsShowTranslations(on) })
-							mobileSwitchRow("Translations & romanization", "", trSig, "Translations and romanization")
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+								ui.Text("Romanization & translation").Style(theme.Body, s.Grow(1), s.MinWidth(0))
+								btn := components.SecondaryButton(func() string {
+									return st.LyricsDisplayMode.Get().ShortLabel()
+								}, icons.Languages, nil).
+									Style(s.Height(30), s.Padding(0, 10)).
+									Label("Lyrics display mode")
+								components.AttachMenuButton(st, btn, mygo.PlacementBottomEnd, 6, func() []components.MenuEntry {
+									cur := st.LyricsDisplayMode.Peek()
+									modes := domain.AllLyricsDisplayModes()
+									items := make([]components.MenuEntry, 0, len(modes))
+									for _, m := range modes {
+										mode := m
+										label := mode.Label()
+										if mode == cur {
+											label = "✓ " + label
+										}
+										items = append(items, components.MenuEntry{
+											Label:   label,
+											OnClick: func() { st.SetLyricsDisplayMode(mode) },
+										})
+									}
+									return items
+								})
+							})
+
+							mobileHairline()
+
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+								ui.Text("Translation language").Style(theme.Body, s.Grow(1), s.MinWidth(0))
+								btn := components.SecondaryButton(func() string {
+									return domain.LyricsTranslationLanguageLabel(st.LyricsTranslationLanguage.Get())
+								}, nil, nil).
+									Style(s.Height(30), s.Padding(0, 10)).
+									Label("Translation language")
+								components.AttachMenuButton(st, btn, mygo.PlacementBottomEnd, 6, func() []components.MenuEntry {
+									cur := st.LyricsTranslationLanguage.Peek()
+									langs := domain.LyricsTranslationLanguages()
+									items := make([]components.MenuEntry, 0, len(langs))
+									for _, opt := range langs {
+										code := opt.Code
+										label := opt.Label
+										if code == cur {
+											label = "✓ " + label
+										}
+										items = append(items, components.MenuEntry{
+											Label:   label,
+											OnClick: func() { st.SetLyricsTranslationLanguage(code) },
+										})
+									}
+									return items
+								})
+							})
 
 							mobileHairline()
 

@@ -12,6 +12,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"takt/internal/domain"
 	"takt/plugins/squircleglass"
 )
 
@@ -26,25 +27,27 @@ const (
 
 // ViewOptions configures the reusable MyGo am-lyrics component.
 type ViewOptions struct {
-	State            func() State
-	PositionSec      func() float64
-	Playing          func() bool
-	DurationSec      func() float64
-	Compact          bool           // True for right inspector sidebar; false for immersive Full View.
-	FontSize         func() float32 // Optional reactive font size (e.g. window-size responsive in Full View); nil uses default.
-	OnDarkBackdrop   bool           // True when drawn over a dark cover-art shader backdrop.
-	NoBlur           bool
-	BlurEnabled      func() bool      // Optional reactive override controlling unfocused-line blur.
-	ShowTranslations *ui.Signal[bool] // Optional shared signal for translation/romanization visibility.
-	SidePadding      float32          // Optional horizontal padding around lyrics; zero uses the compact/default value.
-	BottomPad        float32
-	TopMargin        float32
-	BottomMargin     float32
-	OnSeek           func(time.Duration)
-	OnSwitchSource   func()
-	SwitchIcon       *ui.SVG
-	TranslationsIcon *ui.SVG
-	EmptyIcon        *ui.SVG
+	State              func() State
+	PositionSec        func() float64
+	Playing            func() bool
+	DurationSec        func() float64
+	Compact            bool           // True for right inspector sidebar; false for immersive Full View.
+	FontSize           func() float32 // Optional reactive font size (e.g. window-size responsive in Full View); nil uses default.
+	OnDarkBackdrop     bool           // True when drawn over a dark cover-art shader backdrop.
+	NoBlur             bool
+	BlurEnabled        func() bool                          // Optional reactive override controlling unfocused-line blur.
+	ShowTranslations   *ui.Signal[bool]                     // Legacy fallback signal for translation/romanization visibility.
+	DisplayMode        *ui.Signal[domain.LyricsDisplayMode] // Optional 4-way mode signal (both/romanization/translation/off).
+	OnCycleDisplayMode func()                               // Optional callback when clicking the footer mode pill; defaults to cycling DisplayMode.
+	SidePadding        float32                              // Optional horizontal padding around lyrics; zero uses the compact/default value.
+	BottomPad          float32
+	TopMargin          float32
+	BottomMargin       float32
+	OnSeek             func(time.Duration)
+	OnSwitchSource     func()
+	SwitchIcon         *ui.SVG
+	TranslationsIcon   *ui.SVG
+	EmptyIcon          *ui.SVG
 }
 
 type lyricPalette struct {
@@ -141,10 +144,26 @@ type visualRow struct {
 	h     float32
 }
 
+const (
+	altShowTL uint8 = 1 << iota
+	altShowTR
+)
+
+func displayModeAltMask(mode domain.LyricsDisplayMode) uint8 {
+	var mask uint8
+	if mode.ShowRomanization() {
+		mask |= altShowTL
+	}
+	if mode.ShowTranslation() {
+		mask |= altShowTR
+	}
+	return mask
+}
+
 type lineLayoutCache struct {
 	width    float32
 	fontSize float32
-	showTr   bool
+	altMask  uint8
 	padX     float32
 	padY     float32
 	font     string
@@ -588,15 +607,15 @@ func (lc *lineLayoutCache) ensure(
 	p *ui.Painter,
 	ln Line,
 	maxW, fontSize, padX, padY float32,
-	showTr bool,
+	altMask uint8,
 	font string,
 ) {
-	if lc.width == maxW && lc.fontSize == fontSize && lc.showTr == showTr && lc.padX == padX && lc.padY == padY && lc.font == font && lc.totalH > 0 {
+	if lc.width == maxW && lc.fontSize == fontSize && lc.altMask == altMask && lc.padX == padX && lc.padY == padY && lc.font == font && lc.totalH > 0 {
 		return
 	}
 	lc.width = maxW
 	lc.fontSize = fontSize
-	lc.showTr = showTr
+	lc.altMask = altMask
 	lc.padX = padX
 	lc.padY = padY
 	lc.font = font
@@ -632,12 +651,12 @@ func (lc *lineLayoutCache) ensure(
 	lc.trLayout = nil
 	lc.tlH = 0
 	lc.trH = 0
-	if showTr {
-		if ln.Transliteration != "" {
+	if altMask != 0 {
+		if altMask&altShowTL != 0 && ln.Transliteration != "" {
 			lc.tlLayout = p.ShapeText(ln.Transliteration, altStyle, availW)
 			lc.tlH = lc.tlLayout.Height
 		}
-		if ln.Translation != "" {
+		if altMask&altShowTR != 0 && ln.Translation != "" {
 			lc.trLayout = p.ShapeText(ln.Translation, altStyle, availW)
 			lc.trH = lc.trLayout.Height
 		}
@@ -804,7 +823,7 @@ const (
 type lineSpriteKey struct {
 	width    float32
 	fontSize float32
-	showTr   bool
+	altMask  uint8
 	padX     float32
 	padY     float32
 	rScale   float32
@@ -953,8 +972,10 @@ func buildLineSpriteAtlas(p *ui.Painter, lc *lineLayoutCache, key lineSpriteKey)
 	} else {
 		add(lc.bgPlain, &atlas.bgPlain)
 	}
-	if key.showTr {
+	if key.altMask&altShowTL != 0 {
 		add(lc.tlLayout, &atlas.tlCell)
+	}
+	if key.altMask&altShowTR != 0 {
 		add(lc.trLayout, &atlas.trCell)
 	}
 	if len(items) == 0 {
@@ -1052,6 +1073,7 @@ func View(opts ViewOptions) ui.Element {
 	if showTranslations == nil {
 		showTranslations = ui.NewSignal(true)
 	}
+	displayModeSig := opts.DisplayMode
 
 	clock := &lyricClock{}
 	var alive atomic.Bool
@@ -1713,7 +1735,17 @@ func View(opts ViewOptions) ui.Element {
 					atlases.clear()
 
 					hasAlt := hasAnyTranslations(lines)
-					trShown := showTranslations.Get()
+					var curMode domain.LyricsDisplayMode
+					if displayModeSig != nil {
+						curMode = displayModeSig.Get()
+					} else if showTranslations.Get() {
+						curMode = domain.LyricsModeBoth
+					} else {
+						curMode = domain.LyricsModeOff
+					}
+					altMask := displayModeAltMask(curMode)
+					showTL := altMask&altShowTL != 0
+					showTR := altMask&altShowTR != 0
 
 					colGapAttr := s.Gap(defaultLineGap)
 					if fontSizeMemo != nil {
@@ -1758,7 +1790,7 @@ func View(opts ViewOptions) ui.Element {
 							var measCapW float32
 							var measBoxW float32
 							var measBoxH float32
-							var measTr bool
+							var measAltMask uint8
 							var measFontSize float32
 							var rowHovered atomic.Bool
 
@@ -1813,15 +1845,15 @@ func View(opts ViewOptions) ui.Element {
 
 							textBox.Measure(func(maxW, _ float32) (float32, float32) {
 								fs := peekFontSize()
-								if measBoxH > 0 && measTr == trShown && measFontSize == fs && maxW >= measBoxW && maxW <= measCapW {
+								if measBoxH > 0 && measAltMask == altMask && measFontSize == fs && maxW >= measBoxW && maxW <= measCapW {
 									return measBoxW, measBoxH
 								}
 								_, px, py, _ := lyricMetricsForFont(fs, opts.Compact)
-								bw, bh := measureLineBox(line, maxW, fs, px, py, trShown, fontFamily)
+								bw, bh := measureLineBox(line, maxW, fs, px, py, altMask, fontFamily)
 								measCapW = maxW
 								measBoxW = bw
 								measBoxH = bh
-								measTr = trShown
+								measAltMask = altMask
 								measFontSize = fs
 								return bw, bh
 							})
@@ -1834,7 +1866,7 @@ func View(opts ViewOptions) ui.Element {
 								pPal := resolvePalette(p.Theme(), opts.OnDarkBackdrop)
 								fs := peekFontSize()
 								_, px, py, _ := lyricMetricsForFont(fs, opts.Compact)
-								cache.ensure(p, line, r.W, fs, px, py, trShown, fontFamily)
+								cache.ensure(p, line, r.W, fs, px, py, altMask, fontFamily)
 
 								nowMs := clock.nowMs(p.Now(), rm)
 								act := activeStateSig.Peek()
@@ -1870,7 +1902,7 @@ func View(opts ViewOptions) ui.Element {
 								atlasKey := lineSpriteKey{
 									width:    r.W,
 									fontSize: fs,
-									showTr:   trShown,
+									altMask:  altMask,
 									padX:     px,
 									padY:     py,
 									rScale:   rScale,
@@ -2046,13 +2078,13 @@ func View(opts ViewOptions) ui.Element {
 										}
 									}
 
-									if trShown && cache.tlLayout != nil && atlas.tlCell.sw > 0 {
+									if showTL && cache.tlLayout != nil && atlas.tlCell.sw > 0 {
 										y += 3
 										tx := r.X + alignRowX(line, availW, cache.tlLayout.Width, px)
 										appendSprite(atlas.tlCell, tx, y, 1, atlas.tlCell.contentW+10, 1, 0)
 										y += cache.tlH
 									}
-									if trShown && cache.trLayout != nil && atlas.trCell.sw > 0 {
+									if showTR && cache.trLayout != nil && atlas.trCell.sw > 0 {
 										y += 3
 										tx := r.X + alignRowX(line, availW, cache.trLayout.Width, px)
 										appendSprite(atlas.trCell, tx, y, 1, atlas.trCell.contentW+10, 1, 0)
@@ -2106,13 +2138,13 @@ func View(opts ViewOptions) ui.Element {
 											y += cache.bgH
 										}
 									}
-									if trShown && cache.tlLayout != nil {
+									if showTL && cache.tlLayout != nil {
 										y += 3
 										tx := r.X + alignRowX(line, availW, cache.tlLayout.Width, px)
 										p.Text(cache.tlLayout, tx, y, trTint)
 										y += cache.tlH
 									}
-									if trShown && cache.trLayout != nil {
+									if showTR && cache.trLayout != nil {
 										y += 3
 										tx := r.X + alignRowX(line, availW, cache.trLayout.Width, px)
 										p.Text(cache.trLayout, tx, y, trTint)
@@ -2161,7 +2193,7 @@ func View(opts ViewOptions) ui.Element {
 								}
 								ui.Text(badge).Style(s.FontSize(11.5), s.TextColor(pal.muted), s.Grow(1), s.MinWidth(0))
 
-								if hasAlt {
+								if hasAlt || displayModeSig != nil || opts.OnCycleDisplayMode != nil {
 									ui.ButtonBase().
 										Style(
 											s.Height(26),
@@ -2177,20 +2209,21 @@ func View(opts ViewOptions) ui.Element {
 											Border:       s.Transparent,
 											BottomGlow:   0,
 										}).
-										Label("Toggle Translations").
+										Label("Lyrics Display Mode").
 										OnClick(func() {
-											showTranslations.Set(!showTranslations.Peek())
+											if opts.OnCycleDisplayMode != nil {
+												opts.OnCycleDisplayMode()
+											} else if displayModeSig != nil {
+												displayModeSig.Set(displayModeSig.Peek().Next())
+											} else {
+												showTranslations.Set(!showTranslations.Peek())
+											}
 										}).
 										Children(func() {
 											if opts.TranslationsIcon != nil {
 												ui.Icon(opts.TranslationsIcon).Style(s.Width(12), s.Height(12), s.TextColor(pal.pillText))
 											}
-											ui.Text(func() string {
-												if trShown {
-													return "Hide Translation"
-												}
-												return "Translation"
-											}).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pal.pillText))
+											ui.Text(curMode.ShortLabel()).Style(s.FontSize(11), s.FontWeight(s.Semibold), s.TextColor(pal.pillText))
 										})
 								}
 
@@ -2400,7 +2433,7 @@ func nextBoundaryDelay(lines []Line, nowMs float64, wordSynced bool) time.Durati
 	return d
 }
 
-func measureLineBox(ln Line, maxW, fontSize, padX, padY float32, showTr bool, font string) (float32, float32) {
+func measureLineBox(ln Line, maxW, fontSize, padX, padY float32, altMask uint8, font string) (float32, float32) {
 	availW := max(maxW-padX*2, 48)
 	var maxRowW float32
 	leadStyle := lyricTextStyle(font, s.FontSize(fontSize), s.FontWeight(s.Bold), s.LineHeight(1.22))
@@ -2442,16 +2475,16 @@ func measureLineBox(ln Line, maxW, fontSize, padX, padY float32, showTr bool, fo
 		}
 		total += 4 + bgH
 	}
-	if showTr {
+	if altMask != 0 {
 		altStyle := lyricTextStyle(font, s.FontSize(max(fontSize*0.58, 11.5)), s.FontWeight(s.Medium), s.LineHeight(1.22))
-		if ln.Transliteration != "" {
+		if altMask&altShowTL != 0 && ln.Transliteration != "" {
 			l := ui.ShapeText(ln.Transliteration, altStyle, availW)
 			total += 3 + l.Height
 			if l.Width > maxRowW {
 				maxRowW = l.Width
 			}
 		}
-		if ln.Translation != "" {
+		if altMask&altShowTR != 0 && ln.Translation != "" {
 			l := ui.ShapeText(ln.Translation, altStyle, availW)
 			total += 3 + l.Height
 			if l.Width > maxRowW {
@@ -2464,7 +2497,11 @@ func measureLineBox(ln Line, maxW, fontSize, padX, padY float32, showTr bool, fo
 }
 
 func measureLineStatic(ln Line, maxW, fontSize, padX, padY float32, showTr bool, font string) float32 {
-	_, h := measureLineBox(ln, maxW, fontSize, padX, padY, showTr, font)
+	var mask uint8
+	if showTr {
+		mask = altShowTL | altShowTR
+	}
+	_, h := measureLineBox(ln, maxW, fontSize, padX, padY, mask, font)
 	return h
 }
 

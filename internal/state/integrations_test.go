@@ -135,6 +135,32 @@ func TestIntegrationsStatePersistenceAndSpotifyRouting(t *testing.T) {
 		t.Fatalf("expected default order restored with lrc.red first, got %v", got)
 	}
 
+	// 4-way lyrics display mode cycling and persistence.
+	st.SetLyricsDisplayMode(domain.LyricsModeBoth)
+	if st.LyricsDisplayMode.Peek() != domain.LyricsModeBoth || !st.LyricsShowTranslations.Peek() {
+		t.Fatalf("expected Both mode, got %v", st.LyricsDisplayMode.Peek())
+	}
+	st.CycleLyricsDisplayMode()
+	if st.LyricsDisplayMode.Peek() != domain.LyricsModeRomanization || !st.LyricsShowTranslations.Peek() {
+		t.Fatalf("expected Romanization mode, got %v", st.LyricsDisplayMode.Peek())
+	}
+	st.CycleLyricsDisplayMode()
+	if st.LyricsDisplayMode.Peek() != domain.LyricsModeTranslation || !st.LyricsShowTranslations.Peek() {
+		t.Fatalf("expected Translation mode, got %v", st.LyricsDisplayMode.Peek())
+	}
+	st.CycleLyricsDisplayMode()
+	if st.LyricsDisplayMode.Peek() != domain.LyricsModeOff || st.LyricsShowTranslations.Peek() {
+		t.Fatalf("expected Off mode, got %v", st.LyricsDisplayMode.Peek())
+	}
+	st.SetLyricsTranslationLanguage("id_ID")
+	if got := st.LyricsTranslationLanguage.Peek(); got != "id-id" {
+		t.Fatalf("expected normalized language id-id, got %q", got)
+	}
+	st.SetLyricsTranslationLanguage("in")
+	if got := st.LyricsTranslationLanguage.Peek(); got != "id" {
+		t.Fatalf("expected canonical language id, got %q", got)
+	}
+
 	// OpenPastedURL recognizes Spotify playlist links and routes to RouteSpotifyPlaylist.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`<html><body><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"state":{"data":{"entity":{"name":"Roadtrip","subtitle":"Ada","trackList":[]}}}}}}</script></body></html>`))

@@ -497,6 +497,7 @@ func ParseTTML(raw string) (*SourceResult, error) {
 	transliterations := make(map[string]string)
 	var lines []Line
 	var language string
+	var translationLang string
 	hasAnyWordSync := false
 
 	type spanFrame struct {
@@ -591,6 +592,10 @@ func ParseTTML(raw string) (*SourceResult, error) {
 				swBuf.Reset()
 			case "translations":
 				inTranslations = true
+			case "translation":
+				if inTranslations && translationLang == "" {
+					translationLang = strings.TrimSpace(attrVal(t.Attr, "lang"))
+				}
 			case "transliterations":
 				inTransliterations = true
 			case "text":
@@ -883,8 +888,9 @@ func ParseTTML(raw string) (*SourceResult, error) {
 		PlainText:    plain.String(),
 		IsWordSynced: hasAnyWordSync,
 		IsLineSynced: hasAnyWordSync || isLineSynced,
-		Songwriters:  songwriters,
-		Language:     language,
+		Songwriters:         songwriters,
+		Language:            language,
+		TranslationLanguage: translationLang,
 	}, nil
 }
 

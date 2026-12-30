@@ -403,6 +403,7 @@ func TestMultiAccountSwitchRemoveAndRestore(t *testing.T) {
 	}
 
 	// Restore into a fresh Store; both accounts persist and Alice stays active.
+	st.CancelPendingAuth()
 	restoredYT := ytmusic.NewClientWithHTTP(hc)
 	defer restoredYT.Close()
 	restored := NewStore(restoredYT, nil, nil, nil, domain.LibrarySnapshot{})
@@ -417,15 +418,19 @@ func TestMultiAccountSwitchRemoveAndRestore(t *testing.T) {
 	}
 
 	// Hidden WebView refresh returning Bob while Alice is active must NOT overwrite Alice.
+	restored.CancelPendingAuth()
+	restored.authVerifyMu.Lock()
 	var mismatchTried atomic.Bool
 	restored.SetWebViewRefreshFunc(func(context.Context, *mygo.Window) (auth.WebViewLoginResult, error) {
 		mismatchTried.Store(true)
 		return auth.WebViewLoginResult{CookieHeader: "SAPISID=sap-b; SID=sid-b", DataSyncID: "sync-b"}, nil
 	})
 	if err := restoredYT.SetAuthSession("SAPISID=expired; SID=expired", "sync-a", "", "0"); err != nil {
+		restored.authVerifyMu.Unlock()
 		t.Fatalf("SetAuthSession(expired): %v", err)
 	}
 	_, _, verifyErr := restored.verifySessionWithRecovery(context.Background(), restored.authGen.Load(), false)
+	restored.authVerifyMu.Unlock()
 	if verifyErr == nil || !mismatchTried.Load() {
 		t.Fatalf("expected cross-account hidden WebView refresh rejected, tried=%v err=%v", mismatchTried.Load(), verifyErr)
 	}

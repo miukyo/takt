@@ -905,17 +905,19 @@ func fullViewRightPane(st *state.Store, metrics ui.Reader[fullViewMetrics], topM
 				theme.InspectorTabMotion,
 			).Children(func() {
 				amlyrics.View(amlyrics.ViewOptions{
-					State:            st.ResolvedLyricsState,
-					PositionSec:      st.PositionSec.Get,
-					Playing:          st.Playing.Get,
-					DurationSec:      st.DurationSec.Get,
-					Compact:          false,
-					FontSize:         func() float32 { return metrics.Get().lyricFontSize },
-					OnDarkBackdrop:   true,
-					BlurEnabled:      st.LyricsBlur.Get,
-					ShowTranslations: st.LyricsShowTranslations,
-					TopMargin:        topMargin,
-					BottomMargin:     bottomMargin,
+					State:              st.ResolvedLyricsState,
+					PositionSec:        st.PositionSec.Get,
+					Playing:            st.Playing.Get,
+					DurationSec:        st.DurationSec.Get,
+					Compact:            false,
+					FontSize:           func() float32 { return metrics.Get().lyricFontSize },
+					OnDarkBackdrop:     true,
+					BlurEnabled:        st.LyricsBlur.Get,
+					ShowTranslations:   st.LyricsShowTranslations,
+					DisplayMode:        st.LyricsDisplayMode,
+					OnCycleDisplayMode: st.CycleLyricsDisplayMode,
+					TopMargin:          topMargin,
+					BottomMargin:       bottomMargin,
 					OnSeek: func(d time.Duration) {
 						if st.Player != nil {
 							st.Player.Seek(d)

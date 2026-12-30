@@ -38,8 +38,9 @@ type SourceResult struct {
 	PlainText    string
 	IsWordSynced bool
 	IsLineSynced bool
-	Songwriters  []string
-	Language     string
+	Songwriters         []string
+	Language            string
+	TranslationLanguage string
 }
 
 // TrackQuery describes the track to search across lyrics providers.

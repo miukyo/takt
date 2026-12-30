@@ -48,11 +48,13 @@ type Store struct {
 	searchCancel        context.CancelFunc
 	suggestCancel       context.CancelFunc
 	lyricsCancel        context.CancelFunc
+	lyricsTransCancel   context.CancelFunc
 	losslessCheckCancel context.CancelFunc
 	navGen              atomic.Uint64
 	searchGen           atomic.Uint64
 	suggestGen          atomic.Uint64
 	lyricsGen           atomic.Uint64
+	lyricsTransGen      atomic.Uint64
 	losslessCheckGen    atomic.Uint64
 	browseCont          *pages.PageContinuation
 	searchCont          *pages.PageContinuation
@@ -107,9 +109,10 @@ type Store struct {
 	editSongLibFn       func(context.Context, string) error
 	resolveSongTokensFn func(context.Context, string) (string, string, error)
 
-	lyricsFetcherMu sync.RWMutex
-	amLyricsFetcher *amlyrics.Fetcher
-	lyricsSources   map[string]string
+	lyricsFetcherMu  sync.RWMutex
+	amLyricsFetcher  *amlyrics.Fetcher
+	lyricsTranslator *amlyrics.Translator
+	lyricsSources    map[string]string
 
 	eqMu            sync.RWMutex
 	trackEqualizers map[string]domain.EqualizerSettings
@@ -247,31 +250,33 @@ type Store struct {
 	PlaylistManageErr         *ui.Signal[string]
 
 	// App Settings
-	SettingsCategory        *ui.Signal[int] // 0=General, 1=Playback & Lyrics, 2=Integrations, 3=Storage & Cache, 4=Equalizer
-	Appearance              *ui.Signal[string]
-	FullCoverArtwork        *ui.Signal[bool]
-	LyricsBlur              *ui.Signal[bool]
-	LyricsShowTranslations  *ui.Signal[bool]
-	LyricsProviderOrder     *ui.Signal[[]string]
-	ArtworkCacheBytes       *ui.Signal[int64]
-	LyricsCacheBytes        *ui.Signal[int64]
-	PageCacheBytes          *ui.Signal[int64]
-	EqualizerDialogOpen     *ui.Signal[bool]
-	EqScope                 *ui.Signal[int] // 0=All Songs (Global), 1=This Song
-	GlobalEqualizer         *ui.Signal[domain.EqualizerSettings]
-	ActiveEqualizer         *ui.Signal[domain.EqualizerSettings]
-	CurrentTrackHasCustomEq *ui.Signal[bool]
-	TrackEqualizerCount     *ui.Signal[int]
-	LoudnessNormalization   *ui.Signal[bool]
-	LoudnessTargetLUFS      *ui.Signal[float64]
-	LoudnessStatus          *ui.Signal[player.LoudnessStatus]
-	AudioOutputAvailable    *ui.Signal[bool]
-	AudioOutputDevices      *ui.Signal[[]domain.AudioOutputDevice]
-	AudioOutputStatus       *ui.Signal[domain.AudioOutputStatus]
-	AudioOutputPrefs        *ui.Signal[domain.AudioOutputPrefs]
-	AudioOutputSheetOpen    *ui.Signal[bool]
-	AppUpdate               *ui.Signal[domain.UpdateState]
-	UpdateDialogOpen        *ui.Signal[bool]
+	SettingsCategory          *ui.Signal[int] // 0=General, 1=Playback & Lyrics, 2=Integrations, 3=Storage & Cache, 4=Equalizer
+	Appearance                *ui.Signal[string]
+	FullCoverArtwork          *ui.Signal[bool]
+	LyricsBlur                *ui.Signal[bool]
+	LyricsShowTranslations    *ui.Signal[bool]
+	LyricsDisplayMode         *ui.Signal[domain.LyricsDisplayMode]
+	LyricsTranslationLanguage *ui.Signal[string]
+	LyricsProviderOrder       *ui.Signal[[]string]
+	ArtworkCacheBytes         *ui.Signal[int64]
+	LyricsCacheBytes          *ui.Signal[int64]
+	PageCacheBytes            *ui.Signal[int64]
+	EqualizerDialogOpen       *ui.Signal[bool]
+	EqScope                   *ui.Signal[int] // 0=All Songs (Global), 1=This Song
+	GlobalEqualizer           *ui.Signal[domain.EqualizerSettings]
+	ActiveEqualizer           *ui.Signal[domain.EqualizerSettings]
+	CurrentTrackHasCustomEq   *ui.Signal[bool]
+	TrackEqualizerCount       *ui.Signal[int]
+	LoudnessNormalization     *ui.Signal[bool]
+	LoudnessTargetLUFS        *ui.Signal[float64]
+	LoudnessStatus            *ui.Signal[player.LoudnessStatus]
+	AudioOutputAvailable      *ui.Signal[bool]
+	AudioOutputDevices        *ui.Signal[[]domain.AudioOutputDevice]
+	AudioOutputStatus         *ui.Signal[domain.AudioOutputStatus]
+	AudioOutputPrefs          *ui.Signal[domain.AudioOutputPrefs]
+	AudioOutputSheetOpen      *ui.Signal[bool]
+	AppUpdate                 *ui.Signal[domain.UpdateState]
+	UpdateDialogOpen          *ui.Signal[bool]
 
 	// Integrations & Spotify
 	IntegrationsStatus            *ui.Signal[string]
@@ -343,6 +348,7 @@ func NewStore(
 			progress = positionSec / durationSec
 		}
 	}
+	initialLyricsMode := domain.ResolveInitialLyricsDisplayMode(string(initial.LyricsDisplayMode), initial.HideLyricsTranslations)
 	st := &Store{
 		YT:      yt,
 		Player:  eng,
@@ -353,6 +359,7 @@ func NewStore(
 		ownedPlaylistIDs: make(map[string]struct{}),
 		favToggleGen:     make(map[string]uint64),
 		amLyricsFetcher:  amlyrics.NewFetcher(amlyrics.FetcherConfig{CacheDir: cache.DefaultDir("lyrics"), ProviderOrder: initial.LyricsProviderOrder}),
+		lyricsTranslator: amlyrics.NewTranslator(amlyrics.TranslatorConfig{CacheDir: cache.DefaultDir("lyrics-translations")}),
 		lyricsSources:    sanitizeLyricsSources(initial.LyricsSources),
 		trackEqualizers:  sanitizeTrackEqualizers(initial.TrackEqualizers),
 
@@ -469,31 +476,33 @@ func NewStore(
 		PlaylistManageBusy:        ui.NewSignal(false),
 		PlaylistManageErr:         ui.NewSignal(""),
 
-		SettingsCategory:        ui.NewSignal(0),
-		Appearance:              ui.NewSignal(normalizeAppearance(initial.Appearance)),
-		FullCoverArtwork:        ui.NewSignal(!initial.InsetNowPlayingArtwork),
-		LyricsBlur:              ui.NewSignal(!initial.DisableLyricsBlur),
-		LyricsShowTranslations:  ui.NewSignal(!initial.HideLyricsTranslations),
-		LyricsProviderOrder:     ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
-		ArtworkCacheBytes:       ui.NewSignal(int64(0)),
-		LyricsCacheBytes:        ui.NewSignal(int64(0)),
-		PageCacheBytes:          ui.NewSignal(int64(0)),
-		EqualizerDialogOpen:     ui.NewSignal(false),
-		EqScope:                 ui.NewSignal(0),
-		GlobalEqualizer:         ui.NewSignal(initial.Equalizer.Normalized()),
-		ActiveEqualizer:         ui.NewSignal(initial.Equalizer.Normalized()),
-		CurrentTrackHasCustomEq: ui.NewSignal(false),
-		TrackEqualizerCount:     ui.NewSignal(len(sanitizeTrackEqualizers(initial.TrackEqualizers))),
-		LoudnessNormalization:   ui.NewSignal(initial.LoudnessNormalization),
-		LoudnessTargetLUFS:      ui.NewSignal(domain.NormalizeLoudnessTargetLUFS(initial.LoudnessTargetLUFS)),
-		LoudnessStatus:          ui.NewSignal(player.LoudnessStatus{}),
-		AudioOutputAvailable:    ui.NewSignal(false),
-		AudioOutputDevices:      ui.NewSignalFunc([]domain.AudioOutputDevice(nil), equalAudioOutputDevices),
-		AudioOutputStatus:       ui.NewSignal(domain.AudioOutputStatus{}),
-		AudioOutputPrefs:        ui.NewSignal(initial.AndroidAudioOutput.Normalized()),
-		AudioOutputSheetOpen:    ui.NewSignal(false),
-		AppUpdate:               ui.NewSignalFunc(domain.UpdateState{}, domain.UpdateState.Equal),
-		UpdateDialogOpen:        ui.NewSignal(false),
+		SettingsCategory:          ui.NewSignal(0),
+		Appearance:                ui.NewSignal(normalizeAppearance(initial.Appearance)),
+		FullCoverArtwork:          ui.NewSignal(!initial.InsetNowPlayingArtwork),
+		LyricsBlur:                ui.NewSignal(!initial.DisableLyricsBlur),
+		LyricsShowTranslations:    ui.NewSignal(initialLyricsMode.Enabled()),
+		LyricsDisplayMode:         ui.NewSignal(initialLyricsMode),
+		LyricsTranslationLanguage: ui.NewSignal(domain.NormalizeLyricsTranslationLanguage(initial.LyricsTranslationLanguage)),
+		LyricsProviderOrder:       ui.NewSignalFunc(amlyrics.NormalizeProviderOrder(initial.LyricsProviderOrder), slices.Equal),
+		ArtworkCacheBytes:         ui.NewSignal(int64(0)),
+		LyricsCacheBytes:          ui.NewSignal(int64(0)),
+		PageCacheBytes:            ui.NewSignal(int64(0)),
+		EqualizerDialogOpen:       ui.NewSignal(false),
+		EqScope:                   ui.NewSignal(0),
+		GlobalEqualizer:           ui.NewSignal(initial.Equalizer.Normalized()),
+		ActiveEqualizer:           ui.NewSignal(initial.Equalizer.Normalized()),
+		CurrentTrackHasCustomEq:   ui.NewSignal(false),
+		TrackEqualizerCount:       ui.NewSignal(len(sanitizeTrackEqualizers(initial.TrackEqualizers))),
+		LoudnessNormalization:     ui.NewSignal(initial.LoudnessNormalization),
+		LoudnessTargetLUFS:        ui.NewSignal(domain.NormalizeLoudnessTargetLUFS(initial.LoudnessTargetLUFS)),
+		LoudnessStatus:            ui.NewSignal(player.LoudnessStatus{}),
+		AudioOutputAvailable:      ui.NewSignal(false),
+		AudioOutputDevices:        ui.NewSignalFunc([]domain.AudioOutputDevice(nil), equalAudioOutputDevices),
+		AudioOutputStatus:         ui.NewSignal(domain.AudioOutputStatus{}),
+		AudioOutputPrefs:          ui.NewSignal(initial.AndroidAudioOutput.Normalized()),
+		AudioOutputSheetOpen:      ui.NewSignal(false),
+		AppUpdate:                 ui.NewSignalFunc(domain.UpdateState{}, domain.UpdateState.Equal),
+		UpdateDialogOpen:          ui.NewSignal(false),
 
 		IntegrationsStatus:            ui.NewSignal(""),
 		IntegrationsErr:               ui.NewSignal(""),
@@ -754,6 +763,20 @@ func (s *Store) lyricsFetcher() *amlyrics.Fetcher {
 	return f
 }
 
+// SetLyricsTranslator overrides the lyrics romanization/translation client (primarily for tests).
+func (s *Store) SetLyricsTranslator(t *amlyrics.Translator) {
+	s.lyricsFetcherMu.Lock()
+	s.lyricsTranslator = t
+	s.lyricsFetcherMu.Unlock()
+}
+
+func (s *Store) lyricsTrans() *amlyrics.Translator {
+	s.lyricsFetcherMu.RLock()
+	t := s.lyricsTranslator
+	s.lyricsFetcherMu.RUnlock()
+	return t
+}
+
 // ResolvedLyricsState returns the active am-lyrics State, seamlessly converting domain.LyricsData
 // when populated directly (such as in tests or fallback paths).
 func (s *Store) ResolvedLyricsState() amlyrics.State {
@@ -879,6 +902,7 @@ func (s *Store) SwitchLyricsSource() {
 	if s.setSongLyricsSource(cur.VideoID, provider) {
 		s.persistCurrent()
 	}
+	s.ApplyLyricsTranslations()
 }
 
 // OpenFullView opens Full View on the requested tab (0 = Lyrics, 1 = Up Next).
@@ -1073,28 +1097,30 @@ func (s *Store) persistCurrent() {
 		unshuffledOrder = nil
 	}
 	snap := domain.LibrarySnapshot{
-		Favorites:              slices.Clone(s.Favorites.Peek()),
-		Recent:                 slices.Clone(s.Recent.Peek()),
-		RecentSearches:         slices.Clone(s.RecentSearches.Peek()),
-		Queue:                  queue,
-		QueueIndex:             queueIndex,
-		UnshuffledOrder:        unshuffledOrder,
-		PlaybackPositionMs:     posMs,
-		Volume:                 s.Volume.Peek(),
-		Shuffle:                shuffle,
-		Repeat:                 s.Repeat.Peek(),
-		Appearance:             normalizeAppearance(s.Appearance.Peek()),
-		InsetNowPlayingArtwork: !s.FullCoverArtwork.Peek(),
-		DisableLyricsBlur:      !s.LyricsBlur.Peek(),
-		HideLyricsTranslations: !s.LyricsShowTranslations.Peek(),
-		LyricsProviderOrder:    slices.Clone(s.LyricsProviderOrder.Peek()),
-		LyricsSources:          s.cloneLyricsSources(),
-		LosslessTracks:         s.cloneLosslessTracksSlice(),
-		Equalizer:              s.GlobalEqualizer.Peek().Normalized(),
-		TrackEqualizers:        s.cloneTrackEqualizers(),
-		LoudnessNormalization:  s.LoudnessNormalization.Peek(),
-		LoudnessTargetLUFS:     domain.NormalizeLoudnessTargetLUFS(s.LoudnessTargetLUFS.Peek()),
-		AndroidAudioOutput:     s.AudioOutputPrefs.Peek().Normalized(),
+		Favorites:                 slices.Clone(s.Favorites.Peek()),
+		Recent:                    slices.Clone(s.Recent.Peek()),
+		RecentSearches:            slices.Clone(s.RecentSearches.Peek()),
+		Queue:                     queue,
+		QueueIndex:                queueIndex,
+		UnshuffledOrder:           unshuffledOrder,
+		PlaybackPositionMs:        posMs,
+		Volume:                    s.Volume.Peek(),
+		Shuffle:                   shuffle,
+		Repeat:                    s.Repeat.Peek(),
+		Appearance:                normalizeAppearance(s.Appearance.Peek()),
+		InsetNowPlayingArtwork:    !s.FullCoverArtwork.Peek(),
+		DisableLyricsBlur:         !s.LyricsBlur.Peek(),
+		HideLyricsTranslations:    !s.LyricsDisplayMode.Peek().Enabled(),
+		LyricsDisplayMode:         s.LyricsDisplayMode.Peek(),
+		LyricsTranslationLanguage: s.LyricsTranslationLanguage.Peek(),
+		LyricsProviderOrder:       slices.Clone(s.LyricsProviderOrder.Peek()),
+		LyricsSources:             s.cloneLyricsSources(),
+		LosslessTracks:            s.cloneLosslessTracksSlice(),
+		Equalizer:                 s.GlobalEqualizer.Peek().Normalized(),
+		TrackEqualizers:           s.cloneTrackEqualizers(),
+		LoudnessNormalization:     s.LoudnessNormalization.Peek(),
+		LoudnessTargetLUFS:        domain.NormalizeLoudnessTargetLUFS(s.LoudnessTargetLUFS.Peek()),
+		AndroidAudioOutput:        s.AudioOutputPrefs.Peek().Normalized(),
 	}
 	s.playbackSavedPosMs = posMs
 	s.playbackSavedAt = time.Now()

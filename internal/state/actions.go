@@ -1095,6 +1095,7 @@ func (s *Store) LoadLyricsForTrack(track domain.Track) {
 	gen := s.lyricsGen.Add(1)
 	s.cancelMu.Unlock()
 
+	s.cancelLyricsTransform()
 	s.Lyrics.Set(domain.LyricsData{VideoID: track.ID, Loading: true})
 	s.LyricsState.Set(amlyrics.State{VideoID: track.ID, Loading: true})
 
@@ -1140,6 +1141,7 @@ func (s *Store) LoadLyricsForTrack(track domain.Track) {
 			s.LyricsState.Set(res)
 			if src := res.Active(); src != nil {
 				s.Lyrics.Set(domainLyricsFromSource(track.ID, src))
+				s.ApplyLyricsTranslations()
 			} else {
 				errMsg := res.Err
 				if errMsg == "" {

@@ -331,12 +331,56 @@ func renderPlaybackLyricsSettings(st *state.Store) {
 
 			settingsDivider()
 
-			trSig := ui.NewSignal(st.LyricsShowTranslations.Peek())
-			ui.Watch(trSig.Get, func(on, _ bool) {
-				st.SetLyricsShowTranslations(on)
+			settingsRow("Romanization & translation", "", func() {
+				btn := components.SecondaryButton(func() string {
+					return st.LyricsDisplayMode.Get().Label()
+				}, icons.Languages, nil).
+					Style(s.Height(30), s.Padding(0, 12)).
+					Label("Lyrics display mode")
+				components.AttachMenuButton(st, btn, mygo.PlacementBottomEnd, 6, func() []components.MenuEntry {
+					cur := st.LyricsDisplayMode.Peek()
+					modes := domain.AllLyricsDisplayModes()
+					items := make([]components.MenuEntry, 0, len(modes))
+					for _, m := range modes {
+						mode := m
+						label := mode.Label()
+						if mode == cur {
+							label = "✓ " + label
+						}
+						items = append(items, components.MenuEntry{
+							Label:   label,
+							OnClick: func() { st.SetLyricsDisplayMode(mode) },
+						})
+					}
+					return items
+				})
 			})
-			settingsRow("Show translations & romanization", "", func() {
-				ui.Switch(trSig, "").Label("Show translations & romanization")
+
+			settingsDivider()
+
+			settingsRow("Translation language", "", func() {
+				btn := components.SecondaryButton(func() string {
+					return domain.LyricsTranslationLanguageLabel(st.LyricsTranslationLanguage.Get())
+				}, nil, nil).
+					Style(s.Height(30), s.Padding(0, 12)).
+					Label("Translation language")
+				components.AttachMenuButton(st, btn, mygo.PlacementBottomEnd, 6, func() []components.MenuEntry {
+					cur := st.LyricsTranslationLanguage.Peek()
+					langs := domain.LyricsTranslationLanguages()
+					items := make([]components.MenuEntry, 0, len(langs))
+					for _, opt := range langs {
+						code := opt.Code
+						label := opt.Label
+						if code == cur {
+							label = "✓ " + label
+						}
+						items = append(items, components.MenuEntry{
+							Label:   label,
+							OnClick: func() { st.SetLyricsTranslationLanguage(code) },
+						})
+					}
+					return items
+				})
 			})
 		})
 

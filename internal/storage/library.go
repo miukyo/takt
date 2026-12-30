@@ -187,6 +187,10 @@ func normalizeSnapshot(in domain.LibrarySnapshot) domain.LibrarySnapshot {
 			out.UnshuffledOrder = nil
 		}
 	}
+	if out.LyricsDisplayMode != "" {
+		out.LyricsDisplayMode = domain.NormalizeLyricsDisplayMode(string(out.LyricsDisplayMode))
+	}
+	out.LyricsTranslationLanguage = domain.NormalizeLyricsTranslationLanguage(out.LyricsTranslationLanguage)
 	if len(out.LyricsSources) > 0 {
 		clean := make(map[string]string, len(out.LyricsSources))
 		for k, v := range out.LyricsSources {

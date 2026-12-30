@@ -733,18 +733,20 @@ func nowPlayingLyricsView(st *state.Store, mode *ui.Signal[int], fade func() s.A
 		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), fade()).Children(func() {
 			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Mask(mobileListFadeMask).Children(func() {
 				amlyrics.View(amlyrics.ViewOptions{
-					State:            st.ResolvedLyricsState,
-					PositionSec:      st.PositionSec.Get,
-					Playing:          st.Playing.Get,
-					DurationSec:      st.DurationSec.Get,
-					Compact:          false,
-					FontSize:         func() float32 { return mobileLyricsFontSize },
-					OnDarkBackdrop:   true,
-					BlurEnabled:      st.LyricsBlur.Get,
-					ShowTranslations: st.LyricsShowTranslations,
-					TopMargin:        36,
-					BottomMargin:     44,
-					SidePadding:      0.1,
+					State:              st.ResolvedLyricsState,
+					PositionSec:        st.PositionSec.Get,
+					Playing:            st.Playing.Get,
+					DurationSec:        st.DurationSec.Get,
+					Compact:            false,
+					FontSize:           func() float32 { return mobileLyricsFontSize },
+					OnDarkBackdrop:     true,
+					BlurEnabled:        st.LyricsBlur.Get,
+					ShowTranslations:   st.LyricsShowTranslations,
+					DisplayMode:        st.LyricsDisplayMode,
+					OnCycleDisplayMode: st.CycleLyricsDisplayMode,
+					TopMargin:          36,
+					BottomMargin:       44,
+					SidePadding:        0.1,
 					OnSeek: func(d time.Duration) {
 						if st.Player != nil {
 							st.Player.Seek(d)

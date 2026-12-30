@@ -150,16 +150,18 @@ func lyricsPanel(st *state.Store) {
 				padTop = max(tb.Height, 12)
 			}
 			amlyrics.View(amlyrics.ViewOptions{
-				State:            st.ResolvedLyricsState,
-				PositionSec:      st.PositionSec.Get,
-				Playing:          st.Playing.Get,
-				DurationSec:      st.DurationSec.Get,
-				Compact:          true,
-				OnDarkBackdrop:   false,
-				BlurEnabled:      st.LyricsBlur.Get,
-				ShowTranslations: st.LyricsShowTranslations,
-				TopMargin:        padTop,
-				BottomMargin:     theme.ContentBottomPad + safeBottom,
+				State:              st.ResolvedLyricsState,
+				PositionSec:        st.PositionSec.Get,
+				Playing:            st.Playing.Get,
+				DurationSec:        st.DurationSec.Get,
+				Compact:            true,
+				OnDarkBackdrop:     false,
+				BlurEnabled:        st.LyricsBlur.Get,
+				ShowTranslations:   st.LyricsShowTranslations,
+				DisplayMode:        st.LyricsDisplayMode,
+				OnCycleDisplayMode: st.CycleLyricsDisplayMode,
+				TopMargin:          padTop,
+				BottomMargin:       theme.ContentBottomPad + safeBottom,
 				OnSeek: func(d time.Duration) {
 					if st.Player != nil {
 						st.Player.Seek(d)
