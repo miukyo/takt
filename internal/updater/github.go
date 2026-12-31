@@ -137,7 +137,7 @@ func SelectAPKAsset(assets []ReleaseAsset, supportedABIs []string) *ReleaseAsset
 		}
 	}
 
-	// Pass 2: explicit universal APK or filename with no ABI suffix (e.g. takt-0.1.6.apk).
+	// Pass 2: explicit universal APK or filename with no ABI suffix (e.g. takt-0.1.7.apk).
 	for i := range candidates {
 		stem := strings.TrimSuffix(strings.ToLower(candidates[i].Name), ".apk")
 		if strings.HasSuffix(stem, "-universal") || strings.HasSuffix(stem, "_universal") {

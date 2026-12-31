@@ -80,33 +80,33 @@
 <h3>Windows</h3>
 <p><sub>Windows 10+</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-setup-0.1.6-amd64.exe"><img alt="Download the Windows x64 installer" src=".github/badges/windows-x64.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-setup-0.1.6-arm64.exe"><img alt="Download the Windows ARM64 installer" src=".github/badges/windows-arm64.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-setup-0.1.7-amd64.exe"><img alt="Download the Windows x64 installer" src=".github/badges/windows-x64.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-setup-0.1.7-arm64.exe"><img alt="Download the Windows ARM64 installer" src=".github/badges/windows-arm64.svg"></a>
 </p>
 
 <h3>macOS</h3>
 <p><sub>macOS 15+ · unsigned, so you need to trust it on first launch</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6-arm64.dmg"><img alt="Download the macOS DMG for Apple silicon" src=".github/badges/macos-apple-silicon.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6-amd64.dmg"><img alt="Download the macOS DMG for Intel" src=".github/badges/macos-intel.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7-arm64.dmg"><img alt="Download the macOS DMG for Apple silicon" src=".github/badges/macos-apple-silicon.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7-amd64.dmg"><img alt="Download the macOS DMG for Intel" src=".github/badges/macos-intel.svg"></a>
 </p>
 
 <h3>Linux</h3>
 <p><sub>.deb, .rpm, and .tar.gz</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt_0.1.6_amd64.deb"><img alt="Download the Linux x64 .deb " src=".github/badges/linux-x64-deb.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt_0.1.6_arm64.deb"><img alt="Download the Linux arm64 .deb " src=".github/badges/linux-arm64-deb.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6-1.x86_64.rpm"><img alt="Download the Linux x64 .rpm " src=".github/badges/linux-x64-rpm.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6-1.aarch64.rpm"><img alt="Download the Linux arm64 .rpm " src=".github/badges/linux-arm64-rpm.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6-linux-amd64.tar.gz"><img alt="Download the Linux x64 .tar.gz " src=".github/badges/linux-x64-tar.svg"></a>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6-linux-arm64.tar.gz"><img alt="Download the Linux arm64 .tar.gz " src=".github/badges/linux-arm64-tar.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt_0.1.7_amd64.deb"><img alt="Download the Linux x64 .deb " src=".github/badges/linux-x64-deb.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt_0.1.7_arm64.deb"><img alt="Download the Linux arm64 .deb " src=".github/badges/linux-arm64-deb.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7-1.x86_64.rpm"><img alt="Download the Linux x64 .rpm " src=".github/badges/linux-x64-rpm.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7-1.aarch64.rpm"><img alt="Download the Linux arm64 .rpm " src=".github/badges/linux-arm64-rpm.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7-linux-amd64.tar.gz"><img alt="Download the Linux x64 .tar.gz " src=".github/badges/linux-x64-tar.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7-linux-arm64.tar.gz"><img alt="Download the Linux arm64 .tar.gz " src=".github/badges/linux-arm64-tar.svg"></a>
 </p>
 <br/>
 
 <h3>Android</h3>
 <p><sub>Android 8.0+, Most modern android are arm64, so you'll be fine.</sub></p>
 <p>
-  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6.apk"><img alt="Download the Android APK" src=".github/badges/android-arm64.svg"></a>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.7/takt-0.1.7.apk"><img alt="Download the Android APK" src=".github/badges/android-arm64.svg"></a>
 </p>
 
 Grab the latest build for **Windows, macOS, Linux, or Android** from the [latest release](https://github.com/miukyo/takt/releases/latest).
@@ -132,7 +132,7 @@ go tool mygo build
 go tool mygo build -platform android/arm64
 ```
 
-Builds are written to `build/`. Pushing a version tag such as `v0.1.6` starts the signed release workflow.
+Builds are written to `build/`. Pushing a version tag such as `v0.1.7` starts the signed release workflow.
 
 </div>
 
