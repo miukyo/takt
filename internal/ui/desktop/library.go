@@ -43,12 +43,12 @@ func Library(st *state.Store, kind domain.RouteKind) {
 					ui.Show(st.IsSignedIn, func() {
 						syncControls(nil, "Sync Liked Music", "Syncing Liked Music", "Syncing Liked Music…", st.FavoritesSyncing.Get, st.FavoritesSyncedAt.Get, st.FavoritesSyncErr.Get, st.SyncFavorites)
 					})
-					libraryTracks(st, st.Favorites.Get, st.Favorites.Peek, icons.Heart, "No Favorites Yet", "Tap the heart on any song to save it here.")
+					libraryTracks(st, st.Favorites.Get, st.Favorites.Peek, icons.Heart, "No Favorites Yet", "Tap the heart on any song to save it here.", true)
 				case domain.RouteRecent:
 					ui.Show(st.IsSignedIn, func() {
 						syncControls(nil, "Sync History", "Syncing history", "Syncing YouTube Music history…", st.HistorySyncing.Get, st.HistorySyncedAt.Get, st.HistorySyncErr.Get, st.SyncHistory)
 					})
-					libraryTracks(st, st.Recent.Get, st.Recent.Peek, icons.Clock, "Nothing Played Yet", "Songs you listen to will appear here.")
+					libraryTracks(st, st.Recent.Get, st.Recent.Peek, icons.Clock, "Nothing Played Yet", "Songs you listen to will appear here.", false)
 				case domain.RouteLibraryAlbums:
 					libraryAlbums(st)
 				case domain.RouteLibraryArtists:
@@ -117,6 +117,7 @@ func libraryTracks(
 	peekSource func() []domain.Track,
 	emptyIcon *ui.SVG,
 	emptyTitle, emptySub string,
+	queueOnRowClick bool,
 ) {
 	filtered := func() []domain.Track {
 		return components.FilterTracks(source(), st.LibraryFilter.Get())
@@ -150,13 +151,14 @@ func libraryTracks(
 
 			ui.Column().Style(s.Gap(2), s.Width(s.Fill)).Children(func() {
 				ui.For(filtered, func(tr domain.Track) string { return tr.ID }, func(tr domain.Track) {
-					components.TrackRow(st, tr, components.TrackRowOptions{
-						ShowAlbum: true,
-						OnPlay: func() {
+					track := tr
+					var onPlay func()
+					if queueOnRowClick {
+						onPlay = func() {
 							list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 							idx := 0
 							for i, item := range list {
-								if item.ID == tr.ID {
+								if item.ID == track.ID {
 									idx = i
 									break
 								}
@@ -164,7 +166,17 @@ func libraryTracks(
 							if st.Player != nil {
 								st.Player.PlayTracks(list, idx, false)
 							}
-						},
+						}
+					} else {
+						onPlay = func() {
+							if st.Player != nil {
+								st.Player.PlayUpNext(track)
+							}
+						}
+					}
+					components.TrackRow(st, track, components.TrackRowOptions{
+						ShowAlbum: true,
+						OnPlay:    onPlay,
 					})
 				})
 			})
@@ -279,7 +291,7 @@ func librarySongs(st *state.Store) {
 		st.IsSignedIn,
 		func() {
 			librarySyncControls(st)
-			libraryTracks(st, st.LibrarySongs.Get, st.LibrarySongs.Peek, icons.MusicNote, "No Library Songs", "Songs saved to your YouTube Music library will appear here.")
+			libraryTracks(st, st.LibrarySongs.Get, st.LibrarySongs.Peek, icons.MusicNote, "No Library Songs", "Songs saved to your YouTube Music library will appear here.", false)
 		},
 		func() {
 			librarySignInState(st, icons.MusicNote, "Sign In for Songs", "Sign in with your YouTube Music account to view and play library songs.")

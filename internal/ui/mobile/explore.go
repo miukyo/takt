@@ -114,7 +114,7 @@ func Explore(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]
 													return fmt.Sprintf("%s|%s|%d", sec.Title, first, len(sec.Items))
 												},
 												func(sec domain.Section) {
-													mobileSection(st, sec)
+													mobileSection(st, sec, false)
 												},
 											)
 										})

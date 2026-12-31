@@ -287,7 +287,7 @@ func renderMobileArtist(st *state.Store, art *domain.ArtistDetail, c *ui.Context
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(24)).Children(func() {
 		for _, sec := range art.Sections {
-			mobileSection(st, sec)
+			mobileSection(st, sec, true)
 		}
 		if art.Description != "" {
 			ui.Box().Style(s.Padding(0, theme.MobilePageGutter)).Children(func() {
@@ -525,7 +525,7 @@ func renderMobileRelated(st *state.Store, sections []domain.Section, desc string
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Padding(20, 0, 0, 0), s.Gap(24)).Children(func() {
 		for _, sec := range sections {
-			mobileSection(st, sec)
+			mobileSection(st, sec, false)
 		}
 		if desc != "" {
 			ui.Box().Style(s.Padding(0, theme.MobilePageGutter)).Children(func() {

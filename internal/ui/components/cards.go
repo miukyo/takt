@@ -103,17 +103,24 @@ func MoodTile(st *state.Store, item domain.ShelfItem) ui.Element {
 
 // HorizontalShelf renders a titled section as a mood tile wrap grid, track list, or horizontal card shelf.
 // Songs and episodes always render as vertical track lists, including mixed sections and large sets.
+// Clicking a song plays only that track and fills the queue via Up Next.
 func HorizontalShelf(st *state.Store, sec domain.Section) ui.Element {
-	return renderShelf(st, sec, false)
+	return renderShelf(st, sec, false, false)
+}
+
+// HorizontalShelfWithQueue renders a titled section like HorizontalShelf, except clicking a song
+// queues the section's track list starting at the selected row (e.g. for Artist song shelves).
+func HorizontalShelfWithQueue(st *state.Store, sec domain.Section) ui.Element {
+	return renderShelf(st, sec, false, true)
 }
 
 // WrapShelf renders a titled section as a mood tile wrap grid, track list, or flex-wrap card grid.
 // Songs and episodes always render as vertical track lists, including mixed sections and large sets.
 func WrapShelf(st *state.Store, sec domain.Section) ui.Element {
-	return renderShelf(st, sec, true)
+	return renderShelf(st, sec, true, false)
 }
 
-func renderShelf(st *state.Store, sec domain.Section, wrap bool) ui.Element {
+func renderShelf(st *state.Store, sec domain.Section, wrap, queueTracks bool) ui.Element {
 	allLinks, trackItems, otherItems := ClassifySectionItems(sec.Items)
 	renderCards := func(items []domain.ShelfItem) {
 		var row ui.Element
@@ -165,10 +172,11 @@ func renderShelf(st *state.Store, sec domain.Section, wrap bool) ui.Element {
 						Label("See All " + sec.Title).
 						OnClick(func() {
 							st.Navigate(domain.Route{
-								Kind:   domain.RouteBrowse,
-								ID:     more.ID,
-								Params: more.Params,
-								Title:  sec.Title,
+								Kind:        domain.RouteBrowse,
+								ID:          more.ID,
+								Params:      more.Params,
+								Title:       sec.Title,
+								QueueTracks: queueTracks,
 							})
 						}).
 						Children(func() {
@@ -186,11 +194,11 @@ func renderShelf(st *state.Store, sec domain.Section, wrap bool) ui.Element {
 				})
 			})
 		case len(trackItems) > 0 && len(otherItems) == 0:
-			renderTrackList(st, trackItems)
+			renderTrackList(st, trackItems, queueTracks)
 		case len(trackItems) > 0 && len(otherItems) > 0:
 			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
 				renderCards(otherItems)
-				renderTrackList(st, trackItems)
+				renderTrackList(st, trackItems, queueTracks)
 			})
 		default:
 			renderCards(sec.Items)
@@ -198,18 +206,29 @@ func renderShelf(st *state.Store, sec domain.Section, wrap bool) ui.Element {
 	})
 }
 
-func renderTrackList(st *state.Store, items []domain.ShelfItem) {
+func renderTrackList(st *state.Store, items []domain.ShelfItem, queueTracks bool) {
 	ui.Column().Style(s.Gap(2), s.Margin(0, theme.ContentInsetX)).Children(func() {
 		tracks := ShelfItemsToTracks(items)
 		for i, tr := range tracks {
 			idx := i
-			TrackRow(st, tr, TrackRowOptions{
-				ShowAlbum: true,
-				OnPlay: func() {
+			track := tr
+			var onPlay func()
+			if queueTracks {
+				onPlay = func() {
 					if st.Player != nil {
 						st.Player.PlayTracks(tracks, idx, false)
 					}
-				},
+				}
+			} else {
+				onPlay = func() {
+					if st.Player != nil {
+						st.Player.PlayUpNext(track)
+					}
+				}
+			}
+			TrackRow(st, track, TrackRowOptions{
+				ShowAlbum: true,
+				OnPlay:    onPlay,
 			})
 		}
 	})

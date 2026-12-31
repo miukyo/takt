@@ -593,6 +593,49 @@ func TestEngineUpNextSkippedWhenLoopOrShuffleActive(t *testing.T) {
 	})
 }
 
+func TestEnginePlayUpNextClearsShuffleAndFillsQueue(t *testing.T) {
+	eng := newTestEngine(t, domain.LibrarySnapshot{})
+	var lastSeed atomic.Value
+	eng.mu.Lock()
+	eng.upNextCooldown = time.Millisecond
+	eng.fetchUpNext = func(_ context.Context, seedVideoID, _ string, _ *pages.PageContinuation) (upNextPage, error) {
+		lastSeed.Store(seedVideoID)
+		return upNextPage{
+			PlaylistID: "RDAMVM" + seedVideoID,
+			Tracks: []domain.Track{
+				{ID: seedVideoID, Title: "Seed"},
+				{ID: "up1", Title: "Up Next 1"},
+				{ID: "up2", Title: "Up Next 2"},
+			},
+		}, nil
+	}
+	eng.mu.Unlock()
+
+	eng.PlayTracks(makeSeqTracks("alb", 4), 0, true)
+	if !eng.Snapshot().Shuffle {
+		t.Fatal("expected shuffle=true after PlayTracks(..., true)")
+	}
+
+	eng.PlayUpNext(domain.Track{})
+	if s := eng.Snapshot(); len(s.Queue) != 4 || !s.Shuffle {
+		t.Fatalf("empty PlayUpNext mutated queue: len=%d shuffle=%v", len(s.Queue), s.Shuffle)
+	}
+
+	eng.PlayUpNext(domain.Track{ID: "home1", Title: "Home Song"})
+	waitQueueLen(t, eng, 3)
+
+	s := eng.Snapshot()
+	if s.Shuffle {
+		t.Fatal("expected PlayUpNext to clear shuffle")
+	}
+	if s.QueueIndex != 0 || s.Queue[0].ID != "home1" || s.Queue[1].ID != "up1" || s.Queue[2].ID != "up2" {
+		t.Fatalf("unexpected queue after PlayUpNext: idx=%d ids=%v", s.QueueIndex, trackIDs(s.Queue))
+	}
+	if got, _ := lastSeed.Load().(string); got != "home1" {
+		t.Fatalf("Up Next seed = %q, want %q", got, "home1")
+	}
+}
+
 func TestEngineMoveUpcomingAndShuffleOrder(t *testing.T) {
 	eng := newTestEngine(t, domain.LibrarySnapshot{})
 	orig := makeSeqTracks("t", 5)

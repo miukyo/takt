@@ -111,10 +111,10 @@ func Home(st *state.Store, route domain.Route, bottomInset ui.Reader[float32]) {
 														if len(st.BrowseData.Peek().Sections) == 1 {
 															suppress = ui.Untrack(func() string { return browsePageTitle(st, route) })
 														}
-														mobileListSection(st, sec, suppress)
+														mobileListSection(st, sec, suppress, route.QueueTracks)
 														return
 													}
-													mobileSection(st, sec)
+													mobileSection(st, sec, false)
 												},
 											)
 										})
@@ -204,7 +204,7 @@ func mobilePillChip(label string, active func() bool, onClick func()) {
 	})
 }
 
-func mobileSectionHeader(st *state.Store, sec domain.Section) {
+func mobileSectionHeader(st *state.Store, sec domain.Section, queueTracks bool) {
 	ui.Row().Style(s.Align(s.Center), s.Gap(10), s.Padding(0, theme.MobilePageGutter)).Children(func() {
 		if sec.Title != "" {
 			ui.Text(sec.Title).Style(theme.MobileSectionTitle, s.SingleLine(true), s.Grow(1), s.MinWidth(0))
@@ -226,10 +226,11 @@ func mobileSectionHeader(st *state.Store, sec domain.Section) {
 				Label("See All " + sec.Title).
 				OnClick(func() {
 					st.Navigate(domain.Route{
-						Kind:   domain.RouteBrowse,
-						ID:     more.ID,
-						Params: more.Params,
-						Title:  sec.Title,
+						Kind:        domain.RouteBrowse,
+						ID:          more.ID,
+						Params:      more.Params,
+						Title:       sec.Title,
+						QueueTracks: queueTracks,
 					})
 				}).
 				Children(func() {
@@ -239,23 +240,23 @@ func mobileSectionHeader(st *state.Store, sec domain.Section) {
 	})
 }
 
-func mobileSection(st *state.Store, sec domain.Section) {
+func mobileSection(st *state.Store, sec domain.Section, queueTracks bool) {
 	allLinks, trackItems, otherItems := components.ClassifySectionItems(sec.Items)
 
 	ui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
 		if sec.Title != "" || sec.More != nil {
-			mobileSectionHeader(st, sec)
+			mobileSectionHeader(st, sec, queueTracks)
 		}
 
 		switch {
 		case allLinks:
 			mobileMoodGrid(st, sec.Items)
 		case len(trackItems) > 0 && len(otherItems) == 0:
-			mobileTrackColumnPager(st, components.ShelfItemsToTracks(trackItems))
+			mobileTrackColumnPager(st, components.ShelfItemsToTracks(trackItems), queueTracks)
 		case len(trackItems) > 0 && len(otherItems) > 0:
 			ui.Column().Style(s.Gap(12), s.Width(s.Fill)).Children(func() {
 				mobileCardShelf(st, otherItems)
-				mobileTrackColumnPager(st, components.ShelfItemsToTracks(trackItems))
+				mobileTrackColumnPager(st, components.ShelfItemsToTracks(trackItems), queueTracks)
 			})
 		default:
 			mobileCardShelf(st, sec.Items)
@@ -263,21 +264,21 @@ func mobileSection(st *state.Store, sec domain.Section) {
 	})
 }
 
-func mobileListSection(st *state.Store, sec domain.Section, suppressTitle string) {
+func mobileListSection(st *state.Store, sec domain.Section, suppressTitle string, queueTracks bool) {
 	c := ui.Current()
 	allLinks, trackItems, otherItems := components.ClassifySectionItems(sec.Items)
 	hideHeader := sec.More == nil && (sec.Title == "" || (suppressTitle != "" && strings.EqualFold(strings.TrimSpace(sec.Title), strings.TrimSpace(suppressTitle))))
 
 	ui.Column().Style(s.Gap(10), s.Width(s.Fill)).Children(func() {
 		if !hideHeader {
-			mobileSectionHeader(st, sec)
+			mobileSectionHeader(st, sec, queueTracks)
 		}
 
 		switch {
 		case allLinks:
 			mobileMoodGrid(st, sec.Items)
 		case len(trackItems) > 0 && len(otherItems) == 0:
-			mobileTrackList(st, components.ShelfItemsToTracks(trackItems))
+			mobileTrackList(st, components.ShelfItemsToTracks(trackItems), queueTracks)
 		case len(trackItems) == 0 && len(otherItems) > 0:
 			wide := ui.NewMemo(func() bool {
 				return isTabletWidth(mobileContentWidth(c))
@@ -318,11 +319,22 @@ func mobileListSection(st *state.Store, sec domain.Section, suppressTitle string
 			renderEntry := func(e mixedEntry) {
 				if e.isTrack {
 					idx := e.trackIdx
-					mobileTrackRow(st, e.track, 0, func() {
-						if st.Player != nil {
-							st.Player.PlayTracks(tracks, idx, false)
+					track := e.track
+					var onPlay func()
+					if queueTracks {
+						onPlay = func() {
+							if st.Player != nil {
+								st.Player.PlayTracks(tracks, idx, false)
+							}
 						}
-					})
+					} else {
+						onPlay = func() {
+							if st.Player != nil {
+								st.Player.PlayUpNext(track)
+							}
+						}
+					}
+					mobileTrackRow(st, track, 0, onPlay)
 					return
 				}
 				mobileShelfItemRow(st, e.item)
@@ -477,21 +489,32 @@ func mobileCard(st *state.Store, item domain.ShelfItem, size float32) {
 	})
 }
 
-func mobileTrackList(st *state.Store, tracks []domain.Track) {
+func mobileTrackList(st *state.Store, tracks []domain.Track, queueTracks bool) {
 	c := ui.Current()
 	cols := ui.NewMemo(func() int {
 		return mobileListColumns(mobileContentWidth(c))
 	})
+	rowPlay := func(idx int, track domain.Track) func() {
+		if queueTracks {
+			return func() {
+				if st.Player != nil {
+					st.Player.PlayTracks(tracks, idx, false)
+				}
+			}
+		}
+		return func() {
+			if st.Player != nil {
+				st.Player.PlayUpNext(track)
+			}
+		}
+	}
 	ui.DynamicOn(cols.Get, func(n int) {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(0, theme.MobilePageGutter), s.Gap(2)).Children(func() {
 			if n <= 1 {
 				for i, tr := range tracks {
 					idx := i
-					mobileTrackRow(st, tr, 0, func() {
-						if st.Player != nil {
-							st.Player.PlayTracks(tracks, idx, false)
-						}
-					})
+					track := tr
+					mobileTrackRow(st, track, 0, rowPlay(idx, track))
 				}
 				return
 			}
@@ -500,13 +523,9 @@ func mobileTrackList(st *state.Store, tracks []domain.Track) {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Start)).Children(func() {
 					for j := i; j < end; j++ {
 						idx := j
-						tr := tracks[idx]
+						track := tracks[idx]
 						ui.Box().Style(s.Width(0), s.Grow(1), s.MinWidth(0)).Children(func() {
-							mobileTrackRow(st, tr, 0, func() {
-								if st.Player != nil {
-									st.Player.PlayTracks(tracks, idx, false)
-								}
-							})
+							mobileTrackRow(st, track, 0, rowPlay(idx, track))
 						})
 					}
 					for k := end - i; k < n; k++ {
@@ -519,10 +538,10 @@ func mobileTrackList(st *state.Store, tracks []domain.Track) {
 }
 
 // mobileTrackColumnPager renders BitChord's 4-tracks-per-column horizontal scroll pager.
-func mobileTrackColumnPager(st *state.Store, tracks []domain.Track) {
+func mobileTrackColumnPager(st *state.Store, tracks []domain.Track, queueTracks bool) {
 	c := ui.Current()
 	if len(tracks) <= 4 {
-		mobileTrackList(st, tracks)
+		mobileTrackList(st, tracks, queueTracks)
 		return
 	}
 
@@ -545,11 +564,22 @@ func mobileTrackColumnPager(st *state.Store, tracks []domain.Track) {
 					Children(func() {
 						for j, tr := range chunk {
 							idx := colStart + j
-							mobileTrackRow(st, tr, 0, func() {
-								if st.Player != nil {
-									st.Player.PlayTracks(tracks, idx, false)
+							track := tr
+							var onPlay func()
+							if queueTracks {
+								onPlay = func() {
+									if st.Player != nil {
+										st.Player.PlayTracks(tracks, idx, false)
+									}
 								}
-							})
+							} else {
+								onPlay = func() {
+									if st.Player != nil {
+										st.Player.PlayUpNext(track)
+									}
+								}
+							}
+							mobileTrackRow(st, track, 0, onPlay)
 						}
 					})
 			}
@@ -562,7 +592,7 @@ func mobileTrackRow(st *state.Store, track domain.Track, index int, onPlay func(
 	if onPlay == nil {
 		onPlay = func() {
 			if st.Player != nil {
-				st.Player.PlayTrack(track, true)
+				st.Player.PlayUpNext(track)
 			}
 		}
 	}

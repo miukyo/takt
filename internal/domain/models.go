@@ -235,10 +235,11 @@ const (
 
 // Route uniquely identifies a navigable screen and is comparable for signals/history.
 type Route struct {
-	Kind   RouteKind
-	ID     string
-	Params string
-	Title  string
+	Kind        RouteKind
+	ID          string
+	Params      string
+	Title       string
+	QueueTracks bool
 }
 
 // LibraryAlbum represents an album saved in the signed-in user's YouTube Music library.
@@ -288,30 +289,30 @@ func (a LibraryArtist) ShelfItem() ShelfItem {
 
 // LibrarySnapshot is the JSON-persisted local user library and player preferences.
 type LibrarySnapshot struct {
-	Favorites              []Track                      `json:"favorites"`
-	Recent                 []Track                      `json:"recent"`
-	RecentSearches         []string                     `json:"recentSearches"`
-	Queue                  []Track                      `json:"queue,omitempty"`
-	QueueIndex             int                          `json:"queueIndex,omitempty"`
-	UnshuffledOrder        []int                        `json:"unshuffledOrder,omitempty"`
-	PlaybackPositionMs     int64                        `json:"playbackPositionMs,omitempty"`
-	Volume                 float64                      `json:"volume"`
-	Shuffle                bool                         `json:"shuffle"`
-	Repeat                 RepeatMode                   `json:"repeat"`
-	Appearance             string                       `json:"appearance,omitempty"` // "", "system", "light", "dark"
-	InsetNowPlayingArtwork bool                         `json:"insetNowPlayingArtwork,omitempty"`
+	Favorites                 []Track                      `json:"favorites"`
+	Recent                    []Track                      `json:"recent"`
+	RecentSearches            []string                     `json:"recentSearches"`
+	Queue                     []Track                      `json:"queue,omitempty"`
+	QueueIndex                int                          `json:"queueIndex,omitempty"`
+	UnshuffledOrder           []int                        `json:"unshuffledOrder,omitempty"`
+	PlaybackPositionMs        int64                        `json:"playbackPositionMs,omitempty"`
+	Volume                    float64                      `json:"volume"`
+	Shuffle                   bool                         `json:"shuffle"`
+	Repeat                    RepeatMode                   `json:"repeat"`
+	Appearance                string                       `json:"appearance,omitempty"` // "", "system", "light", "dark"
+	InsetNowPlayingArtwork    bool                         `json:"insetNowPlayingArtwork,omitempty"`
 	DisableLyricsBlur         bool                         `json:"disableLyricsBlur,omitempty"`
 	HideLyricsTranslations    bool                         `json:"hideLyricsTranslations,omitempty"`
 	LyricsDisplayMode         LyricsDisplayMode            `json:"lyricsDisplayMode,omitempty"`
 	LyricsTranslationLanguage string                       `json:"lyricsTranslationLanguage,omitempty"`
 	LyricsProviderOrder       []string                     `json:"lyricsProviderOrder,omitempty"`
-	LyricsSources          map[string]string            `json:"lyricsSources,omitempty"`
-	LosslessTracks         []string                     `json:"losslessTracks,omitempty"`
-	Equalizer              EqualizerSettings            `json:"equalizer,omitempty"`
-	TrackEqualizers        map[string]EqualizerSettings `json:"trackEqualizers,omitempty"`
-	LoudnessNormalization  bool                         `json:"loudnessNormalization,omitempty"`
-	LoudnessTargetLUFS     float64                      `json:"loudnessTargetLufs,omitempty"`
-	AndroidAudioOutput     AudioOutputPrefs             `json:"androidAudioOutput,omitempty"`
+	LyricsSources             map[string]string            `json:"lyricsSources,omitempty"`
+	LosslessTracks            []string                     `json:"losslessTracks,omitempty"`
+	Equalizer                 EqualizerSettings            `json:"equalizer,omitempty"`
+	TrackEqualizers           map[string]EqualizerSettings `json:"trackEqualizers,omitempty"`
+	LoudnessNormalization     bool                         `json:"loudnessNormalization,omitempty"`
+	LoudnessTargetLUFS        float64                      `json:"loudnessTargetLufs,omitempty"`
+	AndroidAudioOutput        AudioOutputPrefs             `json:"androidAudioOutput,omitempty"`
 }
 
 // AccountInfo holds non-sensitive profile metadata for a signed-in YouTube Music account.

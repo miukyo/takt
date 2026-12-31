@@ -102,6 +102,10 @@ func Browse(st *state.Store, route domain.Route) {
 											func() []domain.Section { return st.BrowseData.Get().Sections },
 											components.SectionKey,
 											func(sec domain.Section) {
+												if route.Kind == domain.RouteBrowse && route.QueueTracks {
+													components.HorizontalShelfWithQueue(st, sec)
+													return
+												}
 												components.HorizontalShelf(st, sec)
 											},
 										)

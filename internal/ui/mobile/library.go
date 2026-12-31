@@ -51,10 +51,10 @@ func Library(st *state.Store, kind domain.RouteKind, bottomInset ui.Reader[float
 					switch kind {
 					case domain.RouteFavorites:
 						mobileSyncRow(st.IsSignedIn, st.FavoritesSyncing.Get, st.FavoritesSyncErr.Get, "Sync Liked Music", st.SyncFavorites)
-						mobileLibraryTracks(st, st.Favorites.Get, st.Favorites.Peek, icons.Heart, "No Favorites Yet", "Tap the heart on any song to save it here.")
+						mobileLibraryTracks(st, st.Favorites.Get, st.Favorites.Peek, icons.Heart, "No Favorites Yet", "Tap the heart on any song to save it here.", true)
 					case domain.RouteRecent:
 						mobileSyncRow(st.IsSignedIn, st.HistorySyncing.Get, st.HistorySyncErr.Get, "Sync History", st.SyncHistory)
-						mobileLibraryTracks(st, st.Recent.Get, st.Recent.Peek, icons.Clock, "Nothing Played Yet", "Songs you listen to will appear here.")
+						mobileLibraryTracks(st, st.Recent.Get, st.Recent.Peek, icons.Clock, "Nothing Played Yet", "Songs you listen to will appear here.", false)
 					case domain.RouteLibraryAlbums:
 						mobileLibraryAlbums(st, c)
 					case domain.RouteLibraryArtists:
@@ -64,7 +64,7 @@ func Library(st *state.Store, kind domain.RouteKind, bottomInset ui.Reader[float
 							st.IsSignedIn,
 							func() {
 								mobileSyncRow(st.IsSignedIn, st.LibrarySyncing.Get, st.LibrarySyncErr.Get, "Sync Library", st.SyncLibrary)
-								mobileLibraryTracks(st, st.LibrarySongs.Get, st.LibrarySongs.Peek, icons.MusicNote, "No Library Songs", "Songs saved to your library appear here.")
+								mobileLibraryTracks(st, st.LibrarySongs.Get, st.LibrarySongs.Peek, icons.MusicNote, "No Library Songs", "Songs saved to your library appear here.", false)
 							},
 							func() {
 								components.EmptyState(icons.MusicNote, "Sign In for Songs", "Sign in with YouTube Music to view library songs.", "Sign In", st.OpenAuthDialog)
@@ -340,6 +340,7 @@ func mobileLibraryTracks(
 	peekSource func() []domain.Track,
 	emptyIcon *ui.SVG,
 	emptyTitle, emptySub string,
+	queueOnRowClick bool,
 ) {
 	filtered := func() []domain.Track {
 		return components.FilterTracks(source(), st.LibraryFilter.Get())
@@ -373,6 +374,13 @@ func mobileLibraryTracks(
 				return mobileListColumns(mobileContentWidth(c))
 			})
 			playTrack := func(tr domain.Track) {
+				if st.Player == nil {
+					return
+				}
+				if !queueOnRowClick {
+					st.Player.PlayUpNext(tr)
+					return
+				}
 				list := components.FilterTracks(peekSource(), st.LibraryFilter.Peek())
 				idx := 0
 				for i, item := range list {
@@ -381,9 +389,7 @@ func mobileLibraryTracks(
 						break
 					}
 				}
-				if st.Player != nil {
-					st.Player.PlayTracks(list, idx, false)
-				}
+				st.Player.PlayTracks(list, idx, false)
 			}
 			ui.DynamicOn(cols.Get, func(n int) {
 				if n <= 1 {

@@ -1297,3 +1297,79 @@ func TestMobileTabletColumnsAndDesktopFullView(t *testing.T) {
 	}
 	checkMobileHygiene(t, tt)
 }
+
+func TestMobileQueueUsesUpNextForPageListsAndKeepsCollections(t *testing.T) {
+	st, tt := newMobileTester(t, true)
+	t1 := domain.Track{ID: "q1", Title: "Page Song 1", Artists: []domain.ArtistRef{{Name: "A1"}}}
+	t2 := domain.Track{ID: "q2", Title: "Page Song 2", Artists: []domain.ArtistRef{{Name: "A2"}}}
+	t3 := domain.Track{ID: "q3", Title: "Page Song 3", Artists: []domain.ArtistRef{{Name: "A3"}}}
+	more := domain.BrowseLink{ID: "VL_SONGS", Params: "songs-1"}
+	sec := domain.Section{
+		Title: "Top Picks",
+		More:  &more,
+		Items: []domain.ShelfItem{
+			{Kind: domain.KindSong, ID: t1.ID, Title: t1.Title, Subtitle: "A1", Track: &t1},
+			{Kind: domain.KindSong, ID: t2.ID, Title: t2.Title, Subtitle: "A2", Track: &t2},
+			{Kind: domain.KindSong, ID: t3.ID, Title: t3.Title, Subtitle: "A3", Track: &t3},
+		},
+	}
+
+	// 1. Home page song list queues only the tapped track and clears shuffle so Up Next runs.
+	st.BrowseData.Set(domain.BrowseData{Title: "Home", Sections: []domain.Section{sec}})
+	st.Navigate(domain.Route{Kind: domain.RouteHome, Title: "Home"})
+	tt.Advance(320 * time.Millisecond)
+	st.Player.PlayTracks([]domain.Track{t1, t2, t3}, 0, true)
+	mustClick(t, tt, "Page Song 2")
+	tt.Advance(32 * time.Millisecond)
+	if snap := st.Player.Snapshot(); len(snap.Queue) != 1 || snap.Queue[0].ID != "q2" || snap.Shuffle {
+		t.Fatalf("Home tap queue = len=%d idx=%d shuffle=%v, want [q2] shuffle=false", len(snap.Queue), snap.QueueIndex, snap.Shuffle)
+	}
+	mustClick(t, tt, "See All Top Picks")
+	tt.Advance(32 * time.Millisecond)
+	if r := st.Route.Peek(); r.Kind != domain.RouteBrowse || r.QueueTracks {
+		t.Fatalf("Home See All route = %+v, want QueueTracks=false", r)
+	}
+
+	// 2. Artist songs section queues the artist's list and propagates QueueTracks=true on See All.
+	st.ArtistData.Set(&domain.ArtistDetail{
+		ID: "UC1", Name: "Neon Pulse",
+		Sections: []domain.Section{sec},
+	})
+	st.Navigate(domain.Route{Kind: domain.RouteArtist, ID: "UC1", Title: "Neon Pulse"})
+	tt.Advance(320 * time.Millisecond)
+	mustClick(t, tt, "Page Song 2")
+	tt.Advance(32 * time.Millisecond)
+	if snap := st.Player.Snapshot(); len(snap.Queue) != 3 || snap.QueueIndex != 1 || snap.Queue[1].ID != "q2" {
+		t.Fatalf("Artist tap queue = len=%d idx=%d, want len=3 idx=1", len(snap.Queue), snap.QueueIndex)
+	}
+	mustClick(t, tt, "See All Top Picks")
+	tt.Advance(32 * time.Millisecond)
+	if r := st.Route.Peek(); r.Kind != domain.RouteBrowse || !r.QueueTracks {
+		t.Fatalf("Artist See All route = %+v, want QueueTracks=true", r)
+	}
+
+	// 3. Library Recently Played / Library Songs use Up Next on row click; Play All & Favorites queue the list.
+	st.Recent.Set([]domain.Track{t1, t2, t3})
+	st.Navigate(domain.Route{Kind: domain.RouteRecent, Title: "Recently Played"})
+	tt.Advance(320 * time.Millisecond)
+	mustClick(t, tt, "Page Song 3")
+	tt.Advance(32 * time.Millisecond)
+	if snap := st.Player.Snapshot(); len(snap.Queue) != 1 || snap.Queue[0].ID != "q3" {
+		t.Fatalf("Recent tap queue = len=%d, want [q3]", len(snap.Queue))
+	}
+	mustClick(t, tt, "Play All")
+	tt.Advance(32 * time.Millisecond)
+	if snap := st.Player.Snapshot(); len(snap.Queue) != 3 || snap.QueueIndex != 0 {
+		t.Fatalf("Recent Play All queue = len=%d idx=%d, want len=3 idx=0", len(snap.Queue), snap.QueueIndex)
+	}
+
+	st.Favorites.Set([]domain.Track{t1, t2, t3})
+	st.Navigate(domain.Route{Kind: domain.RouteFavorites, Title: "Favorites"})
+	tt.Advance(320 * time.Millisecond)
+	mustClick(t, tt, "Page Song 2")
+	tt.Advance(32 * time.Millisecond)
+	if snap := st.Player.Snapshot(); len(snap.Queue) != 3 || snap.QueueIndex != 1 || snap.Queue[1].ID != "q2" {
+		t.Fatalf("Favorites tap queue = len=%d idx=%d, want len=3 idx=1", len(snap.Queue), snap.QueueIndex)
+	}
+	checkMobileHygiene(t, tt)
+}

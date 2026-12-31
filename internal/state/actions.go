@@ -878,7 +878,7 @@ func (s *Store) OpenShelfItem(item domain.ShelfItem) {
 	switch item.Kind {
 	case domain.KindSong, domain.KindEpisode:
 		if s.Player != nil && (item.Track != nil || item.ID != "") {
-			s.Player.PlayTrack(item.ToTrack(), true)
+			s.Player.PlayUpNext(item.ToTrack())
 		}
 	case domain.KindAlbum:
 		s.Navigate(domain.Route{Kind: domain.RouteAlbum, ID: item.ID, Title: item.Title})
@@ -918,10 +918,10 @@ func (s *Store) OpenPastedURL(raw string) bool {
 	s.OpenURLInput.Set("")
 	if target.IsVideo {
 		if s.Player != nil {
-			s.Player.PlayTrack(domain.Track{
+			s.Player.PlayUpNext(domain.Track{
 				ID:    target.VideoID,
 				Title: target.VideoID,
-			}, true)
+			})
 		}
 		return true
 	}

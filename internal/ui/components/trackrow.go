@@ -72,7 +72,7 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 	if play == nil {
 		play = func() {
 			if st.Player != nil {
-				st.Player.PlayTrack(track, true)
+				st.Player.PlayUpNext(track)
 			}
 		}
 	}
@@ -220,23 +220,23 @@ func TrackRow(st *state.Store, track domain.Track, opts TrackRowOptions) ui.Elem
 			return "Add to Favorites"
 		})
 		favBtn.Children(func() {
-				ui.Icon(func() *ui.SVG {
+			ui.Icon(func() *ui.SVG {
+				if st.IsFavorite(track.ID) {
+					return icons.HeartFill
+				}
+				return icons.Heart
+			}).Style(
+				s.Width(14),
+				s.Height(14),
+				ui.Animate(theme.ColorTransition),
+				s.Dynamic(func() s.Attr {
 					if st.IsFavorite(track.ID) {
-						return icons.HeartFill
+						return s.TextColor(theme.AccentLink)
 					}
-					return icons.Heart
-				}).Style(
-					s.Width(14),
-					s.Height(14),
-					ui.Animate(theme.ColorTransition),
-					s.Dynamic(func() s.Attr {
-						if st.IsFavorite(track.ID) {
-							return s.TextColor(theme.AccentLink)
-						}
-						return s.TextColor(s.Palette.TextMuted)
-					}),
-				)
-			})
+					return s.TextColor(s.Palette.TextMuted)
+				}),
+			)
+		})
 
 		// Overflow menu button (squircle surface material).
 		moreBtn := ui.ButtonBase().
@@ -290,7 +290,7 @@ func TrackMenuEntries(st *state.Store, track domain.Track, c *ui.Context, includ
 			Label: "Play Now",
 			OnClick: func() {
 				if st.Player != nil {
-					st.Player.PlayTrack(track, true)
+					st.Player.PlayUpNext(track)
 				}
 			},
 		},
@@ -316,7 +316,7 @@ func TrackMenuEntries(st *state.Store, track domain.Track, c *ui.Context, includ
 			Label: "Start Radio",
 			OnClick: func() {
 				if st.Player != nil {
-					st.Player.PlayTrack(track, true)
+					st.Player.PlayUpNext(track)
 				}
 			},
 		},
@@ -394,7 +394,7 @@ func NowPlayingMenuEntries(st *state.Store, track domain.Track, c *ui.Context) [
 			Label: "Start Radio",
 			OnClick: func() {
 				if st.Player != nil {
-					st.Player.PlayTrack(track, true)
+					st.Player.PlayUpNext(track)
 				}
 			},
 		},

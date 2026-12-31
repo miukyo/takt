@@ -785,6 +785,15 @@ func (e *Engine) PlayTrack(track domain.Track, autoRadio bool) {
 	e.startLoad(gen, track)
 }
 
+// PlayUpNext plays a single track immediately with shuffle disabled and populates
+// the queue via YouTube Music Up Next recommendations.
+func (e *Engine) PlayUpNext(track domain.Track) {
+	if track.ID == "" {
+		return
+	}
+	e.PlayTracks([]domain.Track{track}, 0, false)
+}
+
 // PlayTracks replaces the queue with tracks, optionally shuffling while keeping startIdx first.
 func (e *Engine) PlayTracks(tracks []domain.Track, startIdx int, shuffle bool) {
 	if len(tracks) == 0 {

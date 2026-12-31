@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"takt/internal/domain"
+	"takt/internal/player"
 	"takt/internal/state"
 	"takt/internal/ui/theme"
 )
@@ -661,6 +662,69 @@ func TestAttachInfiniteScroll(t *testing.T) {
 	tt.Advance(64 * time.Millisecond)
 	if loads != 3 {
 		t.Fatalf("expected 3rd load after scrolling back up, got %d (y=%.1f maxY=%.1f)", loads, scroll.Y(), scroll.MaxY())
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked reads: %v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %v", se)
+	}
+}
+
+func TestShelfQueueBehaviorAndSeeAllPropagation(t *testing.T) {
+	eng := player.NewEngine(nil, nil, domain.LibrarySnapshot{Volume: 0.75})
+	defer eng.Close()
+	st := state.NewStore(nil, eng, nil, nil, domain.LibrarySnapshot{})
+	defer st.CloseIntegrations()
+
+	quickItems := []domain.ShelfItem{
+		{Kind: domain.KindSong, ID: "q1", Title: "Quick One", Subtitle: "Artist"},
+		{Kind: domain.KindSong, ID: "q2", Title: "Quick Two", Subtitle: "Artist"},
+		{Kind: domain.KindSong, ID: "q3", Title: "Quick Three", Subtitle: "Artist"},
+	}
+	artistItems := []domain.ShelfItem{
+		{Kind: domain.KindSong, ID: "a1", Title: "Artist One", Subtitle: "Artist"},
+		{Kind: domain.KindSong, ID: "a2", Title: "Artist Two", Subtitle: "Artist"},
+		{Kind: domain.KindSong, ID: "a3", Title: "Artist Three", Subtitle: "Artist"},
+	}
+	more := domain.BrowseLink{ID: "VL_MORE", Params: "p1"}
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(640), s.Gap(24)).Children(func() {
+			HorizontalShelf(st, domain.Section{Title: "Quick Picks", Items: quickItems, More: &more})
+			HorizontalShelfWithQueue(st, domain.Section{Title: "Artist Songs", Items: artistItems, More: &more})
+		})
+	}, 640, 600)
+	tt.Advance(32 * time.Millisecond)
+
+	// Default HorizontalShelf clicks play only that track (Up Next) and keep QueueTracks=false on See All.
+	eng.PlayTracks([]domain.Track{{ID: "alb1", Title: "Alb 1"}, {ID: "alb2", Title: "Alb 2"}}, 0, true)
+	if err := tt.Click("Quick One"); err != nil {
+		t.Fatalf("click Quick One in HorizontalShelf: %v", err)
+	}
+	if snap := eng.Snapshot(); len(snap.Queue) != 1 || snap.Queue[0].ID != "q1" || snap.Shuffle {
+		t.Fatalf("HorizontalShelf queue = len=%d idx=%d shuffle=%v, want [q1] shuffle=false", len(snap.Queue), snap.QueueIndex, snap.Shuffle)
+	}
+	if err := tt.Click("See All Quick Picks"); err != nil {
+		t.Fatalf("click See All Quick Picks: %v", err)
+	}
+	if r := st.Route.Peek(); r.Kind != domain.RouteBrowse || r.QueueTracks {
+		t.Fatalf("Quick Picks See All route = %+v, want RouteBrowse with QueueTracks=false", r)
+	}
+
+	// HorizontalShelfWithQueue keeps the full shelf list starting at the clicked track and propagates QueueTracks=true.
+	if err := tt.Click("Artist Two"); err != nil {
+		t.Fatalf("click Artist Two in HorizontalShelfWithQueue: %v", err)
+	}
+	if snap := eng.Snapshot(); len(snap.Queue) != 3 || snap.QueueIndex != 1 || snap.Queue[1].ID != "a2" {
+		t.Fatalf("HorizontalShelfWithQueue queue = len=%d idx=%d cur=%+v, want len=3 idx=1 a2", len(snap.Queue), snap.QueueIndex, snap.Current)
+	}
+	if err := tt.Click("See All Artist Songs"); err != nil {
+		t.Fatalf("click See All Artist Songs: %v", err)
+	}
+	if r := st.Route.Peek(); r.Kind != domain.RouteBrowse || !r.QueueTracks {
+		t.Fatalf("Artist Songs See All route = %+v, want RouteBrowse with QueueTracks=true", r)
 	}
 
 	if u := tt.Untracked(); len(u) > 0 {

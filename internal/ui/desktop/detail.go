@@ -158,7 +158,7 @@ func renderArtist(st *state.Store, art *domain.ArtistDetail) {
 			})
 		})
 	})
-	renderRelated(st, art.Sections)
+	renderArtistSections(st, art.Sections)
 }
 
 func renderPlaylist(st *state.Store, pl *domain.PlaylistDetail) {
@@ -306,12 +306,24 @@ func heroHeader(
 }
 
 func renderRelated(st *state.Store, sections []domain.Section) {
+	renderSections(st, sections, false)
+}
+
+func renderArtistSections(st *state.Store, sections []domain.Section) {
+	renderSections(st, sections, true)
+}
+
+func renderSections(st *state.Store, sections []domain.Section, queueTracks bool) {
 	if len(sections) == 0 {
 		return
 	}
 	ui.Column().Style(s.Gap(26), s.Width(s.Fill)).Children(func() {
 		for _, sec := range sections {
-			components.HorizontalShelf(st, sec)
+			if queueTracks {
+				components.HorizontalShelfWithQueue(st, sec)
+			} else {
+				components.HorizontalShelf(st, sec)
+			}
 		}
 	})
 }

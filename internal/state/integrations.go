@@ -1382,7 +1382,7 @@ func (s *Store) PlaySpotifyTrack(index int) {
 				s.Toast("No matching YouTube Music track found.")
 				return
 			}
-			s.Player.PlayTracks([]domain.Track{matched}, 0, false)
+			s.Player.PlayUpNext(matched)
 			s.Toast("Playing " + matched.Title)
 		})
 	}()

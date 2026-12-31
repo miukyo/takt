@@ -222,10 +222,10 @@ func Search(st *state.Store, bottomInset ui.Reader[float32]) {
 											components.SectionKey,
 											func(sec domain.Section) {
 												if listMode {
-													mobileListSection(st, sec, "")
+													mobileListSection(st, sec, "", false)
 													return
 												}
-												mobileSection(st, sec)
+												mobileSection(st, sec, false)
 											},
 										)
 									})
