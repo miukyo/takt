@@ -5,19 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
   <meta name="theme-color" content="#131317" />
-  <title>Takt — Native desktop YouTube Music client</title>
-  <meta name="description" content="A native desktop YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, and Linux." />
+  <title>Takt — Native YouTube Music client</title>
+  <meta name="description" content="A native YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, Linux, and Android." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Takt" />
-  <meta property="og:title" content="Takt — Native desktop YouTube Music client" />
-  <meta property="og:description" content="A native desktop YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, and Linux." />
+  <meta property="og:title" content="Takt — Native YouTube Music client" />
+  <meta property="og:description" content="A native YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, Linux, and Android." />
   <meta property="og:image" content="https://raw.githubusercontent.com/miukyo/takt/master/.github/banner.png" />
-  <meta property="og:image:alt" content="Takt, a native desktop YouTube Music client" />
+  <meta property="og:image:alt" content="Takt, a native YouTube Music client for desktop and Android" />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Takt — Native desktop YouTube Music client" />
-  <meta name="twitter:description" content="A native desktop YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, and Linux." />
+  <meta name="twitter:title" content="Takt — Native YouTube Music client" />
+  <meta name="twitter:description" content="A native YouTube Music client written in Pure Go with lossless FLAC playback, synced lyrics, and dynamic EQ for Windows, macOS, Linux, and Android." />
   <meta name="twitter:image" content="https://raw.githubusercontent.com/miukyo/takt/master/.github/banner.png" />
-  <meta name="twitter:image:alt" content="Takt, a native desktop YouTube Music client" />
+  <meta name="twitter:image:alt" content="Takt, a native YouTube Music client for desktop and Android" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23c81e3e'/%3E%3Crect x='16' y='36' width='12' height='12' fill='%23ffffff'/%3E%3Cpath d='M28 16h20v8H36v12h-8z' fill='%23ffffff'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -292,8 +292,8 @@
 
     .dl-grid {
       display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 24px;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.25fr) minmax(0, 1fr);
+      gap: 20px;
     }
 
     .dl-col {
@@ -468,6 +468,13 @@
       color: rgba(255, 255, 255, 0.24);
     }
 
+    @media (max-width: 1060px) {
+      .dl-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 20px;
+      }
+    }
+
     @media (max-width: 960px) {
       .header {
         flex-direction: column;
@@ -478,7 +485,9 @@
       .specs {
         align-items: flex-start;
       }
+    }
 
+    @media (max-width: 680px) {
       .dl-grid {
         grid-template-columns: 1fr;
         gap: 20px;
@@ -521,7 +530,11 @@
         gap: 8px;
       }
 
-      .btn-primary,
+      .btn-primary {
+        flex: 1 1 100%;
+        padding: 0 16px;
+      }
+
       .btn-secondary {
         flex: 1 1 auto;
         padding: 0 16px;
@@ -576,7 +589,7 @@
           />
           <span class="logo-fallback" aria-hidden="true">Takt.</span>
         </a>
-        <p class="tagline">Native desktop YouTube Music client</p>
+        <p class="tagline">Native YouTube Music client</p>
       </div>
       <div class="specs" aria-label="Key capabilities">
         <div class="spec-strip">
@@ -589,7 +602,7 @@
           <span class="spec-sep" aria-hidden="true"></span>
           <span>Dynamic EQ</span>
         </div>
-        <p class="platforms-line">Windows · macOS · Linux</p>
+        <p class="platforms-line">Windows · macOS · Linux · Android</p>
       </div>
     </header>
 
@@ -687,10 +700,19 @@
                 <span class="dl-size">—</span>
               </a>
             </div>
+
+            <div class="dl-col">
+              <p class="dl-col-head"><span>Android</span><span class="dl-col-note">Android 8.0+</span></p>
+              <a class="dl-item" data-asset="android-arm64" href="https://github.com/miukyo/takt/releases/latest">
+                <span class="dl-name">ARM64 package</span>
+                <span class="dl-fmt">.apk</span>
+                <span class="dl-size">—</span>
+              </a>
+            </div>
           </div>
 
           <div class="dl-panel-foot">
-            <span>macOS builds are unsigned — allow Takt in System Settings on first launch</span>
+            <span>macOS builds are unsigned (allow in System Settings) · Android installs directly via APK</span>
             <div class="dl-panel-links">
               <a id="checksums-link" href="https://github.com/miukyo/takt/releases/latest">SHA256SUMS</a>
               <a href="https://github.com/miukyo/takt/releases">All releases</a>
@@ -699,12 +721,12 @@
         </div>
       </section>
 
-      <section class="showcase" aria-label="Takt desktop interface preview">
+      <section class="showcase" aria-label="Takt desktop and Android interface preview">
         <div class="banner-stage">
           <img
             class="banner-art"
             src="https://raw.githubusercontent.com/miukyo/takt/master/.github/banner.png"
-            alt="Takt Home screen, Dynamic Equalizer, and Full View synced lyrics"
+            alt="Takt Home screen, Dynamic Equalizer, Full View synced lyrics, and Android mobile player"
             width="2400"
             height="1260"
           />
@@ -745,6 +767,7 @@
         "linux-arm64-rpm": /^takt-.*\.aarch64\.rpm$/i,
         "linux-amd64-tar": /^takt-.*-linux-amd64\.tar\.gz$/i,
         "linux-arm64-tar": /^takt-.*-linux-arm64\.tar\.gz$/i,
+        "android-arm64": /^takt-.*\.apk$/i,
         "checksums": /^SHA256SUMS$/
       };
 
@@ -754,13 +777,15 @@
         "darwin-arm64": { label: "Download for macOS (Apple Silicon)", icon: "apple", note: "macOS\u00a015+ · Unsigned, allow on first launch" },
         "darwin-amd64": { label: "Download for macOS (Intel)", icon: "apple", note: "macOS\u00a015+ · Unsigned, allow on first launch" },
         "linux-amd64-deb": { label: "Download for Linux (x64 .deb)", icon: "linux", note: "Also available as .rpm and .tar.gz" },
-        "linux-arm64-deb": { label: "Download for Linux (ARM64 .deb)", icon: "linux", note: "Also available as .rpm and .tar.gz" }
+        "linux-arm64-deb": { label: "Download for Linux (ARM64 .deb)", icon: "linux", note: "Also available as .rpm and .tar.gz" },
+        "android-arm64": { label: "Download for Android (APK)", icon: "android", note: "Android\u00a08.0+ · ARM64" }
       };
 
       var ICONS = {
         windows: '<svg class="icon-16" viewBox="0 0 16 16" fill="currentColor"><path d="M2 3.1 7.3 2.4v5.1H2V3.1Zm6.2-.8L14 1.5v6H8.2V2.3ZM2 8.4h5.3v5.1L2 12.8V8.4Zm6.2 0H14v6l-5.8-.8V8.4Z"/></svg>',
         apple: '<svg class="icon-16" viewBox="0 0 16 16" fill="currentColor"><path d="M11.6 8.4c0-1.6 1.3-2.4 1.4-2.4-.8-1.1-2-1.3-2.4-1.3-1-.1-2 .6-2.5.6-.5 0-1.3-.6-2.1-.6-1.1 0-2.1.6-2.6 1.6-1.1 2-.3 4.9.8 6.5.5.8 1.2 1.7 2 1.6.8 0 1.1-.5 2.1-.5s1.2.5 2.1.5c.9 0 1.4-.8 2-1.6.6-.9.9-1.8.9-1.8 0 0-1.7-.7-1.7-2.6ZM10 3.7c.4-.5.7-1.3.6-2-.7 0-1.5.5-2 1-.4.5-.7 1.2-.6 2 .7.1 1.5-.4 2-1Z"/></svg>',
         linux: '<svg class="icon-16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.2 8 2l5.5 2.2v7.6L8 14l-5.5-2.2V4.2Z"/><path d="M2.5 4.2 8 6.4l5.5-2.2"/><path d="M8 6.4V14"/></svg>',
+        android: '<svg class="icon-16" viewBox="0 0 24 24" fill="currentColor"><path d="M6.8 5.2 5.2 2.5a.5.5 0 0 1 .86-.5L7.7 4.8A8.2 8.2 0 0 1 12 3.7c1.6 0 3.1.4 4.3 1.1L17.94 2a.5.5 0 0 1 .86.5L17.2 5.2A7.8 7.8 0 0 1 20.5 11h-17A7.8 7.8 0 0 1 6.8 5.2ZM8.5 8.5a.8.8 0 1 0 0-1.6.8.8 0 0 0 0 1.6Zm7 0a.8.8 0 1 0 0-1.6.8.8 0 0 0 0 1.6ZM3.5 12.2h17v7.3a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5v-7.3Zm-2.5.3a1.25 1.25 0 0 1 2.5 0v5.5a1.25 1.25 0 0 1-2.5 0v-5.5Zm19.5 0a1.25 1.25 0 0 1 2.5 0v5.5a1.25 1.25 0 0 1-2.5 0v-5.5Z"/></svg>',
         download: '<svg class="icon-16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5v7.75"/><path d="M4.75 7.25 8 10.5l3.25-3.25"/><path d="M2.5 13h11"/></svg>'
       };
 
@@ -798,7 +823,10 @@
         var platform = navigator.platform || "";
         var touchPoints = navigator.maxTouchPoints || 0;
 
-        if (/android|iphone|ipad|ipod/i.test(ua) || (platform === "MacIntel" && touchPoints > 1)) {
+        if (/android/i.test(ua)) {
+          return "android-arm64";
+        }
+        if (/iphone|ipad|ipod/i.test(ua) || (platform === "MacIntel" && touchPoints > 1)) {
           return null;
         }
 
@@ -808,6 +836,9 @@
             var p = String(hints.platform || "").toLowerCase();
             var arch = String(hints.architecture || "").toLowerCase();
             var isArm = arch === "arm";
+            if (p.indexOf("android") !== -1) {
+              return "android-arm64";
+            }
             if (p.indexOf("win") !== -1) {
               return isArm ? "windows-arm64" : "windows-amd64";
             }
@@ -914,7 +945,7 @@
         if (info) {
           parts.push(info.note);
         } else {
-          parts.push("Desktop builds for Windows, macOS, and Linux");
+          parts.push("Builds for Windows, macOS, Linux, and Android");
         }
         dlMeta.textContent = parts.join(" · ");
 

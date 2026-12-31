@@ -5,14 +5,14 @@
 
 <img src=".github/logo.png" alt="Takt app icon" width="200" />
 
-### A Native Desktop YouTube Music Client
+### A Native YouTube Music Client
 
 <br/>
 
 [![Latest release](https://img.shields.io/github/v/release/miukyo/takt?style=for-the-badge&labelColor=0d1117)](https://github.com/miukyo/takt/releases/latest)
 [![License](https://img.shields.io/github/license/miukyo/takt?style=for-the-badge&labelColor=0d1117)](https://github.com/miukyo/takt/blob/master/LICENSE)
 <!-- [![Downloads](https://img.shields.io/github/downloads/miukyo/takt/total?style=for-the-badge&labelColor=0d1117)](https://github.com/miukyo/takt/releases) -->
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-24292f?style=for-the-badge&labelColor=0d1117)](#download)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-24292f?style=for-the-badge&labelColor=0d1117)](#download)
 
 <br/>
 
@@ -29,7 +29,7 @@
 
 <div align="center">
 
-<img src=".github/banner.png" alt="Takt home screen" width="100%" />
+<img src=".github/banner.png" alt="Takt on desktop and Android" width="100%" />
 
 <h1><a id="features"></a>Features</h1>
 
@@ -46,8 +46,8 @@
 - **Spotify integration** — connect Spotify, sync your library, and import public playlists into YouTube Music.
 
 #### Connectivity
-- **Discord Rich Presence** — configurable activity type and status display, with an optional "Listen on YT Music" button.
-- **Automatic updates** — signed updates delivered through GitHub Releases, with manual checks from the menu and Settings.
+- **Discord Rich Presence** — configurable activity type and status display on desktop, with an optional "Listen on YT Music" button.
+- **Automatic updates** — signed desktop updates and in-app Android APK updates delivered through GitHub Releases, with manual checks from the menu and Settings.
 - **Local caches** — artwork and lyrics caches plus recent search history.
 
     </td>
@@ -59,10 +59,11 @@
 - **Lyrics providers** — lrc.red, BetterLyrics, BiniLyrics, LyricsPlus, SimpMusic, Unison, LRCLIB, KuGou, Megalobiz, Genius, and YouTube Music fallback.
 - **Themes** — light, dark, or follow the system appearance.
 
-#### Native Desktop Experience
+#### Native Cross-Platform Experience
 - **Built with Go and MyGo** — fast native UI with no webview required.
-- **Cross-platform** — Windows, macOS, and Linux builds.
-- **Keyboard shortcuts** — menu accelerators for navigation, search, playback, and volume.
+- **Cross-platform** — Windows, macOS, Linux, and Android (phones & tablets).
+- **Android mobile shell** — touch-first floating navigation, full-bleed Now Playing with swipe gestures, keep-screen-on lyrics, and USB/Bluetooth high-res audio output controls.
+- **Keyboard shortcuts** — desktop menu accelerators for navigation, search, playback, and volume.
 
     </td>
   </tr>
@@ -102,7 +103,13 @@
 </p>
 <br/>
 
-Grab the latest build for **Windows, macOS, or Linux** from the [latest release](https://github.com/miukyo/takt/releases/latest).
+<h3>Android</h3>
+<p><sub>Android 8.0+, Most modern android are arm64, so you'll be fine.</sub></p>
+<p>
+  <a href="https://github.com/miukyo/takt/releases/download/v0.1.6/takt-0.1.6.apk"><img alt="Download the Android APK" src=".github/badges/android-arm64.svg"></a>
+</p>
+
+Grab the latest build for **Windows, macOS, Linux, or Android** from the [latest release](https://github.com/miukyo/takt/releases/latest).
 
 </div>
 
@@ -118,8 +125,11 @@ Requires **Go 1.27.5 or newer**.
 # Run locally
 go run .
 
-# Build the app
+# Build for desktop
 go tool mygo build
+
+# Build for Android (requires Android SDK/NDK and JDK 21)
+go tool mygo build -platform android/arm64
 ```
 
 Builds are written to `build/`. Pushing a version tag such as `v0.1.6` starts the signed release workflow.
@@ -132,7 +142,7 @@ Builds are written to `build/`. Pushing a version tag such as `v0.1.6` starts th
 
 <h1><a id="disclaimer"></a>Disclaimer & Legal Notice</h1>
 
-Takt is an independent, community-driven desktop client. It is **not** associated with Google LLC, YouTube, YouTube Music, Spotify, or any of their parent companies.
+Takt is an independent, community-driven client. It is **not** associated with Google LLC, YouTube, YouTube Music, Spotify, or any of their parent companies.
 
 * **No Media Hosting:** Takt does not host, upload, or store copyrighted music files. It operates as an interface to stream media from public or user-authenticated APIs.
 * **Fair Use & API Usage:** This software is provided for personal use. Users are responsible for ensuring their usage complies with local copyright laws and the terms of service of any third-party platform.
